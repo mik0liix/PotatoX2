@@ -1434,6 +1434,10 @@ struct alignas(16) GSHWDrawConfig
 		/// alpha when those are clear: with them set the shader takes its software-blend branch, where
 		/// the same codes mean something else.
 		u8 clear_sw_blend : 1;
+		/// The second pass writes only the alpha the first pass left out, unblended, with no depth write
+		/// (Vulkan only). The first pass carried the blend factor in its alpha output instead, for a GPU
+		/// with no dual-source blending (GSRendererHW::EmulateBlending, blend_mix_factor_alpha_pass).
+		u8 alpha_only : 1;
 
 		/// Turns the first pass's pixel shader selector into the second pass's. Every backend that runs
 		/// the second pass takes the selector from here, so they cannot differ on what it changes.
@@ -1449,6 +1453,8 @@ struct alignas(16) GSHWDrawConfig
 				ps.blend_d = 0;
 				ps.blend_mix = 0;
 			}
+			if (alpha_only)
+				ps.blend_factor_in_alpha = 0;
 		}
 	};
 	static_assert(sizeof(BlendMultiPass) == 8, "blend multi pass is 8 bytes");

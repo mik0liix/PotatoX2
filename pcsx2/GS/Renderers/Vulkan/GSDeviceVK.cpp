@@ -1857,6 +1857,8 @@ std::atomic<u64> g_bench_present_thread_ns{0}; // time the present thread spent 
 std::atomic<u64> g_bench_split_prims[7] = {};
 std::atomic<u64> g_bench_split_draws[7] = {};
 u32 g_bench_swblend_why = 0; // set by GSRendererHW::EmulateBlending for the draw being sent
+u32 g_bench_swblend_shape = 0; // its SWB# shape (1..48), 0 if none
+std::atomic<u64> g_bench_shape_groups[49] = {}; // split groups per SWB# shape
 std::atomic<u64> g_bench_swblend_bits[14] = {}; // split prims of sw-blend draws, per reason bit
 
 bool GSDeviceVK::UsePresentThread()
@@ -11081,6 +11083,13 @@ void GSDeviceVK::DoRenderHW(GSHWDrawConfig& config)
 
 		pipe.bs = config.blend_multi_pass.blend;
 		config.blend_multi_pass.ApplyTo(pipe.ps);
+		if (config.blend_multi_pass.alpha_only)
+		{
+			// The alpha the first pass left out (it carried the blend factor there): alpha only, no
+			// depth write, the depth test as it was.
+			pipe.cms.wrgba = 0x8;
+			pipe.dss.zwe = 0;
+		}
 		if (BindDrawPipeline(pipe))
 		{
 			DeclareDrawFeedbackLoop(config, pipe);
@@ -11974,6 +11983,7 @@ void GSDeviceVK::SendHWDraw(const GSHWDrawConfig& config, GSTextureVK* draw_rt, 
 				for (u32 b = 0; b < 14; b++)
 					if (g_bench_swblend_why & (1u << b))
 						g_bench_swblend_bits[b].fetch_add(draw_list_size, std::memory_order_relaxed);
+				g_bench_shape_groups[std::min<u32>(g_bench_swblend_shape, 48)].fetch_add(draw_list_size, std::memory_order_relaxed);
 			}
 		}
 

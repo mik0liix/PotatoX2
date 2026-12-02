@@ -324,6 +324,7 @@ extern std::atomic<u64> g_bench_present_thread_ns;
 extern std::atomic<u64> g_bench_split_prims[7];
 extern std::atomic<u64> g_bench_split_draws[7];
 extern std::atomic<u64> g_bench_swblend_bits[14];
+extern std::atomic<u64> g_bench_shape_groups[49];
 
 // Perf log file for devices that cannot reach adb (a handheld played away from the PC): the bench line of every
 // update window, plus each core's clock, gathered here for the app to append to a file in Documents
@@ -658,7 +659,7 @@ void PerformanceMetrics::Update(bool gs_register_write, bool fb_blit, bool is_sk
 			s_last_tail = now_ns;
 		}
 		// Per-primitive barrier splits per frame, by cause (GSDeviceVK::SendHWDraw): "prims/draws" each.
-		char split[400];
+		char split[640];
 		{
 			static const char* const names[7] = {"date", "blend", "afail", "fbmask", "shuffle", "zfb", "other"};
 			static u64 s_last_p[7] = {}, s_last_d[7] = {};
@@ -682,6 +683,16 @@ void PerformanceMetrics::Update(bool gs_register_write, bool fb_blit, bool is_sk
 					static_cast<double>(b - s_last_b[i]) / frames);
 				s_last_b[i] = b;
 			}
+			static u64 s_last_s[49] = {};
+			pos += std::snprintf(split + pos, sizeof(split) - pos, " shp=");
+			for (int i = 0; i < 49; i++)
+			{
+				const u64 s = g_bench_shape_groups[i].load(std::memory_order_relaxed);
+				const double per = static_cast<double>(s - s_last_s[i]) / frames;
+				s_last_s[i] = s;
+				if (per >= 1.0 && pos < static_cast<int>(sizeof(split)) - 16)
+					pos += std::snprintf(split + pos, sizeof(split) - pos, "%d:%.0f,", i, per);
+			}
 		}
 		// The GPU work handed over per frame (GSPerfMon, averaged over its last 32 frames): on a tiler the passes
 		// and their area are the tile load/store bill, which no GPU timer reports where the driver lacks timestamps.
@@ -694,7 +705,7 @@ void PerformanceMetrics::Update(bool gs_register_write, bool fb_blit, bool is_sk
 			g_perfmon.Get(GSPerfMon::TextureUploads), g_perfmon.Get(GSPerfMon::Barriers),
 			g_perfmon.Get(GSPerfMon::Readbacks), g_perfmon.Get(GSPerfMon::GpuBlockingWaits),
 			g_perfmon.Get(GSPerfMon::PipelineSwitches));
-		char line[1400];
+		char line[1700];
 		std::snprintf(line, sizeof(line),
 			"fps=%.2f vps=%.2f ft_min=%.2f ft_avg=%.2f ft_max=%.2f ee_ms=%.3f gs_ms=%.3f gsb_ms=%.3f vu_ms=%.3f iop_ms=%.3f "
 			"gpu_ms=%.3f ee_pct=%.1f gs_pct=%.1f vu_pct=%.1f iop_pct=%.1f iopwait_us=%.1f iopwaits=%.2f ee_gswait_ms=%.3f ee_vuwait_ms=%.3f "

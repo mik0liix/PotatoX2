@@ -9805,6 +9805,26 @@ void GSRendererHW::EmulateBlending(const GSDrawRows::AlphaRange& rt_alpha, DATEO
 			(!m_conf.colormask.wa && (m_conf.alpha_test == GSHWDrawConfig::AlphaTestMode::NONE ||
 										 m_conf.alpha_test == GSHWDrawConfig::AlphaTestMode::KEEP)));
 
+	// Failing both of those, a draw that does write alpha can still keep the factor road by splitting off
+	// its alpha write: pass 1 blends RGB with the factor in its alpha output and writes no alpha, pass 2
+	// (blend_multi_pass.alpha_only) runs the same fragments again writing only their alpha, unblended. The
+	// GS does not blend alpha, so a pixel's alpha is the last fragment's that passed the tests, and pass 2
+	// keeps exactly those, in submission order, as long as its depth test passes the fragments pass 1 left
+	// on top (depth_ok_for_second_pass) and lets the others fail. It replaces full software blending with
+	// a barrier per primitive group -- God of War II's haze at ~6900 barriers a frame on a Mali-G52. Pass
+	// 2 never blends and reads no second output, so it differs from the one-pass result in nothing.
+	// The alpha-test second pass must not write alpha (it keeps the factor), so FB_ONLY is out.
+	const bool blend_mix_factor_alpha_pass =
+		blend_mix_factor_is_alpha && !blend_mix_factor_fits_dst_alpha && !blend_mix_factor_rides_masked_alpha &&
+		m_conf.colormask.wa && m_conf.colormask.logic_op == GSAlphaBitLogicOp::Off &&
+		g_gs_device->GetRenderAPI() == RenderAPI::Vulkan && !over_one_two_pass &&
+		(m_conf.alpha_test == GSHWDrawConfig::AlphaTestMode::NONE || m_conf.alpha_test == GSHWDrawConfig::AlphaTestMode::KEEP ||
+			(m_conf.alpha_test == GSHWDrawConfig::AlphaTestMode::PASS_THEN_FAIL &&
+				(m_cached_ctx.TEST.AFAIL == AFAIL_RGB_ONLY || m_cached_ctx.TEST.AFAIL == AFAIL_ZB_ONLY))) &&
+		!date_options.enabled && !m_conf.ps.tex_is_fb && m_conf.tex_hazard == GSHWDrawConfig::TEX_HAZARD_NONE &&
+		(!m_conf.tex || m_conf.tex != m_conf.rt) && !m_conf.ps.IsFeedbackLoopDepth() &&
+		m_conf.ps.dst_fmt == GSLocalMemory::PSM_FMT_32 && !m_context->FBA.FBA && depth_ok_for_second_pass;
+
 	// An accumulation blend (Cs*As + Cd, Cs*Af + Cd, ...) multiplies in the shader and leaves only the
 	// addition to the blend unit, as CONST_ONE + CONST_ONE (see the sw_blending branch below): it never
 	// reads the second output, so missing dual source is no reason to take it to full software blending.
@@ -9828,7 +9848,7 @@ void GSRendererHW::EmulateBlending(const GSDrawRows::AlphaRange& rt_alpha, DATEO
 		// Unless the factor can ride in the primary output's alpha instead - see above.
 		(!features.dual_source_blend && blend_path_requires_dual_source &&
 			!blend_mix_factor_fits_dst_alpha && !blend_mix_factor_rides_masked_alpha &&
-			!accumulation_without_dual_source) ||
+			!blend_mix_factor_alpha_pass && !accumulation_without_dual_source) ||
 
 		// Force SW blending with barriers.
 		GSConfig.UseDebugBlend;
@@ -9836,6 +9856,8 @@ void GSRendererHW::EmulateBlending(const GSDrawRows::AlphaRange& rt_alpha, DATEO
 	{
 		// Bench census (GSDeviceVK splits): why this draw blends in software.
 		extern u32 g_bench_swblend_why;
+		extern u32 g_bench_swblend_shape;
+		g_bench_swblend_shape = 0;
 		u32 why = 0;
 		why |= (!features.dual_source_blend && blend_path_requires_dual_source &&
 		           !blend_mix_factor_fits_dst_alpha && !blend_mix_factor_rides_masked_alpha) ? 1u : 0u; // no dual source
@@ -9866,12 +9888,20 @@ void GSRendererHW::EmulateBlending(const GSDrawRows::AlphaRange& rt_alpha, DATEO
 			                ((u64)m_conf.ps.shuffle << 44) | ((u64)static_cast<u32>(m_conf.ps.afail) << 45) |
 			                ((u64)alpha_c0_high_min_one << 49) | ((u64)alpha_c1_high_min_one << 50) | ((u64)alpha_c2_high_one << 51) |
 			                ((u64)(m_conf.ps.blend_c) << 52);
-			if (s_seen.size() < 48 && std::find(s_seen.begin(), s_seen.end(), key) == s_seen.end())
+			const auto it = std::find(s_seen.begin(), s_seen.end(), key);
+			if (it != s_seen.end())
+				g_bench_swblend_shape = static_cast<u32>(it - s_seen.begin()) + 1;
+			else if (s_seen.size() < 48)
 			{
 				s_seen.push_back(key);
-				Console.WriteLn("SWB: abcd=%u%u%u%u wa=%d mix=%d%d%d rewrites=%d spoken=%d rtas=%d canrtas=%d fmt=%u fba=%u pabe=%d "
+				g_bench_swblend_shape = static_cast<u32>(s_seen.size());
+				Console.WriteLn("SWB#%u extra: TEST.ATST=%u AFAIL=%u AREF=%u ztst=%u zwe=%d date=%d datm=%u wrgba=%x prim=%u overlap=%d",
+					g_bench_swblend_shape, m_cached_ctx.TEST.ATST, m_cached_ctx.TEST.AFAIL, m_cached_ctx.TEST.AREF,
+					static_cast<u32>(m_conf.depth.ztst), m_conf.depth.zwe ? 1 : 0, date_options.enabled ? 1 : 0,
+					m_cached_ctx.TEST.DATM, m_conf.colormask.wrgba, static_cast<u32>(m_vt.m_primclass), static_cast<int>(m_prim_overlap));
+				Console.WriteLn("SWB#%u: abcd=%u%u%u%u wa=%d mix=%d%d%d rewrites=%d spoken=%d rtas=%d canrtas=%d fmt=%u fba=%u pabe=%d "
 				                "atest=%u fbmask=%u admask=%d src=%u dst=%u shuf=%u afail=%u hi=%d%d%d prims=%u minA=%d maxA=%d",
-					m_conf.ps.blend_a, m_conf.ps.blend_b, m_conf.ps.blend_c, m_conf.ps.blend_d, m_conf.colormask.wa, blend_mix1,
+					g_bench_swblend_shape, m_conf.ps.blend_a, m_conf.ps.blend_b, m_conf.ps.blend_c, m_conf.ps.blend_d, m_conf.colormask.wa, blend_mix1,
 					blend_mix2, blend_mix3, blend_mix1_rewrites_src1, alpha_output_spoken_for, rt->m_rt_alpha_scale ? 1 : 0,
 					can_scale_rt_alpha, m_conf.ps.dst_fmt, m_context->FBA.FBA, PABE, static_cast<u32>(m_conf.alpha_test),
 					m_conf.ps.fbmask, blend_ad_alpha_masked, blend.src, blend.dst, m_conf.ps.shuffle,
@@ -10141,7 +10171,22 @@ void GSRendererHW::EmulateBlending(const GSDrawRows::AlphaRange& rt_alpha, DATEO
 				m_conf.ps.blend_d = 0;
 			}
 
-			if (blend_mix_factor_fits_dst_alpha || blend_mix_factor_rides_masked_alpha)
+			if (blend_mix_factor_alpha_pass)
+			{
+				// Pass 1 blends RGB with the factor in its alpha and writes no alpha; pass 2 writes the alpha.
+				pxAssert(m_conf.ps.blend_hw == 0);
+				m_conf.ps.blend_factor_in_alpha = 1;
+				m_conf.colormask.wa = 0;
+				m_conf.blend_multi_pass.enable = true;
+				m_conf.blend_multi_pass.alpha_only = true;
+				m_conf.blend_multi_pass.clear_sw_blend = true;
+				m_conf.blend_multi_pass.blend_hw = 0;
+				m_conf.blend_multi_pass.no_color1 = true;
+				m_conf.blend_multi_pass.dither = 0;
+				m_conf.blend_multi_pass.blend = {};
+				blend.dst = blend_mix3 ? GSDevice::SRC_ALPHA : GSDevice::INV_SRC_ALPHA;
+			}
+			else if (blend_mix_factor_fits_dst_alpha || blend_mix_factor_rides_masked_alpha)
 			{
 				// No second output on this GPU, so hand the blend unit the factor through the
 				// primary output's alpha instead.
@@ -13526,7 +13571,7 @@ __ri void GSRendererHW::DrawPrims(GSTextureCache::Target* rt, GSTextureCache::Ta
 			m_date_chain_datm = m_cached_ctx.TEST.DATM;
 		}
 		else if (target != m_date_chain_rt || m_conf.destination_alpha != GSHWDrawConfig::DestinationAlphaMode::Off ||
-				 (m_conf.colormask.wa && m_conf.colormask.logic_op == GSAlphaBitLogicOp::Off))
+				 ((m_conf.colormask.wa || m_conf.blend_multi_pass.alpha_only) && m_conf.colormask.logic_op == GSAlphaBitLogicOp::Off))
 		{
 			m_date_chain_rt = nullptr;
 		}
