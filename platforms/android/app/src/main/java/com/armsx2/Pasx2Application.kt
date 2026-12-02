@@ -33,6 +33,7 @@ class Pasx2Application : Application(), ImageLoaderFactory {
 		super.onCreate()
 		com.armsx2.bugreport.BugReport.init(this)
 		installCrashLogging()
+		PerfLogWriter.start(this)
 	}
 
 	override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {

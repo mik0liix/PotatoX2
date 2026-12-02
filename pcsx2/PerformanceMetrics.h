@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <string>
 #include "common/Threading.h"
 
 namespace PerformanceMetrics
@@ -148,6 +149,11 @@ namespace PerformanceMetrics
 	float GetVUThreadAverageTime();
 	/// True while an IOP thread is registered. Both figures below read zero when it is not.
 	bool HasIOPThread();
+#if defined(__ANDROID__)
+	/// The perf log text gathered since the last call (header and one line per update window), for the app
+	/// to append to a file the user can send (NativeApp.takePerfLog).
+	std::string TakePerfFileText();
+#endif
 	float GetIOPThreadUsage();
 	float GetIOPThreadAverageTime();
 

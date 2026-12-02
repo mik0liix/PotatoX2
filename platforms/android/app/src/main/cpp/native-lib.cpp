@@ -245,6 +245,15 @@ Java_kr_co_iefriends_pcsx2_NativeApp_dumpPgoProfile(JNIEnv*, jclass) {
 #endif
 }
 
+// Perf log text gathered since the last call (PerformanceMetrics::TakePerfFileText), for the app to append to
+// a file in Documents. Empty when no game has run since the last call.
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_kr_co_iefriends_pcsx2_NativeApp_takePerfLog(JNIEnv* env, jclass) {
+    const std::string text = PerformanceMetrics::TakePerfFileText();
+    return env->NewStringUTF(text.c_str());
+}
+
 // Save a GS dump (.gs) to EmuFolders::Snapshots — a replayable capture of the
 // GPU command stream, for diagnosing rendering bugs (replay in desktop PCSX2).
 // Mirrors the GSDumpSingleFrame/MultiFrame hotkeys (GS.cpp).

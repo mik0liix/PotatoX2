@@ -87,6 +87,9 @@ public class NativeApp {
 	// No-op in normal builds (the native impl is empty without -fprofile-generate).
 	public static native void dumpPgoProfile();
 
+	/** Perf log text gathered since the last call (empty when none); appended to Documents/ARMSX2 by PerfLogWriter. */
+	public static native String takePerfLog();
+
 	/** The tweakable parameters a .slangp preset declares, as JSON, or null if it can't be
 	 *  read (no librashader in this build, or an unreadable preset). Pure file parsing — no
 	 *  renderer or running game needed. */
