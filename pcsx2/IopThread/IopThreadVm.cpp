@@ -31,11 +31,13 @@
 #include "common/ARCADE.h"
 #include "common/Assertions.h"
 #include "common/Console.h"
+#include "common/Threading.h"
 
 #include "fmt/format.h"
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <mutex>
 #include <set>
 #include <string>
@@ -309,7 +311,9 @@ namespace IopThread
 #else
 		constexpr bool is_arm64 = false;
 #endif
-		return MakeHostInfo(is_arm64, std::thread::hardware_concurrency(), VMManager::Internal::GetPerformanceCoreMask());
+		const u64 sim_mask = Threading::GetSimulatedCpuMask(); // weak-SoC simulation: only these processors exist
+		const u32 total = sim_mask ? static_cast<u32>(std::popcount(sim_mask)) : std::thread::hardware_concurrency();
+		return MakeHostInfo(is_arm64, total, VMManager::Internal::GetPerformanceCoreMask());
 	}
 
 	VmConditions CurrentVmConditions()

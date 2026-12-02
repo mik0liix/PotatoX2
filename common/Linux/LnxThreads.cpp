@@ -160,9 +160,75 @@ u64 Threading::ThreadHandle::GetCPUTime() const
 	return m_native_handle ? get_thread_time((uptr)m_native_handle) : 0;
 }
 
+#if defined(__ANDROID__)
+#include <dirent.h>
+#include <sys/system_properties.h>
+#include <chrono>
+#include <thread>
+
+static void SimulatedCpuSweeper(u64 allowed)
+{
+	Threading::SetNameOfCurrentThread("SimCpuSweeper");
+	cpu_set_t want;
+	CPU_ZERO(&want);
+	for (u32 i = 0; i < 64; i++)
+	{
+		if (allowed & (static_cast<u64>(1) << i))
+			CPU_SET(i, &want);
+	}
+	for (;;)
+	{
+		if (DIR* dir = opendir("/proc/self/task"))
+		{
+			while (const dirent* ent = readdir(dir))
+			{
+				const pid_t tid = static_cast<pid_t>(std::atoi(ent->d_name));
+				if (tid <= 0)
+					continue;
+				cpu_set_t have;
+				CPU_ZERO(&have);
+				if (sched_getaffinity(tid, sizeof(have), &have) != 0)
+					continue;
+				cpu_set_t narrowed;
+				CPU_AND(&narrowed, &have, &want);
+				if (CPU_EQUAL(&narrowed, &have))
+					continue; // already inside
+				sched_setaffinity(tid, sizeof(want), CPU_COUNT(&narrowed) ? &narrowed : &want);
+			}
+			closedir(dir);
+		}
+		std::this_thread::sleep_for(std::chrono::seconds(1));
+	}
+}
+
+const Threading::SimulatedCpus& Threading::GetSimulatedCpus()
+{
+	static const SimulatedCpus sim = [] {
+		SimulatedCpus s;
+		char value[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.simcpus", value) <= 0)
+			return s;
+		char* colon = nullptr;
+		s.big = std::strtoull(value, &colon, 16);
+		s.little = (colon && *colon == ':') ? std::strtoull(colon + 1, nullptr, 16) : 0;
+		s.little &= ~s.big;
+		if (s.big == 0)
+			return SimulatedCpus{};
+		std::fprintf(stderr, "ARMSX2 weak-SoC simulation: big 0x%llx little 0x%llx\n",
+			static_cast<unsigned long long>(s.big), static_cast<unsigned long long>(s.little));
+		std::thread(SimulatedCpuSweeper, s.big | s.little).detach();
+		return s;
+	}();
+	return sim;
+}
+#endif
+
 bool Threading::ThreadHandle::SetAffinity(u64 processor_mask) const
 {
 #if defined(__linux__)
+	if (const u64 sim = GetSimulatedCpuMask())
+		processor_mask = (processor_mask & sim) ? (processor_mask & sim) : sim;
+
 	cpu_set_t set;
 	CPU_ZERO(&set);
 

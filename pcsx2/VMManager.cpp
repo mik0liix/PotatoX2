@@ -4847,6 +4847,10 @@ static std::vector<u32> GetProcessorWeights()
 static std::vector<IopThread::CpuCapacity> ReadCpuCapacities()
 {
 	const std::vector<u32> weights = GetProcessorWeights();
+	// Weak-SoC simulation (Threading::GetSimulatedCpus): only the simulated processors exist, and the
+	// little ones are a third of their real capacity.
+	const Threading::SimulatedCpus& sim = Threading::GetSimulatedCpus();
+	const u64 sim_mask = sim.big | sim.little;
 	std::vector<IopThread::CpuCapacity> cpus;
 	cpus.reserve(weights.size());
 	for (u32 i = 0; i < weights.size(); i++)
@@ -4854,7 +4858,16 @@ static std::vector<IopThread::CpuCapacity> ReadCpuCapacities()
 		const cpuinfo_processor* proc = cpuinfo_get_processor(i);
 		if (!proc)
 			continue;
-		cpus.push_back({GetProcessorIdForProcessor(proc), weights[i], proc->smt_id == 0});
+		const u32 id = GetProcessorIdForProcessor(proc);
+		u32 weight = weights[i];
+		if (sim_mask != 0 && id < 64)
+		{
+			if (!(sim_mask >> id & 1))
+				continue;
+			if (sim.little >> id & 1)
+				weight /= 3;
+		}
+		cpus.push_back({id, weight, proc->smt_id == 0});
 	}
 	return cpus;
 }
@@ -5140,7 +5153,9 @@ bool VMManager::Internal::CanSplitGS()
 	// and the split is withheld anyway, which errs on the side of the measured result.
 	const bool iop_thread_threaded =
 		IopThread::ResolveMode(EmuConfig, IopThread::CurrentHostInfo(), IopThread::VmConditions{}) == IopThreadMode::Threaded;
-	return IopThread::GsSplitFits(GetPerformanceCoreCount(), cpuinfo_get_processors_count(), iop_thread_threaded);
+	const u64 sim_mask = Threading::GetSimulatedCpuMask();
+	const u32 processors = sim_mask ? static_cast<u32>(std::popcount(sim_mask)) : cpuinfo_get_processors_count();
+	return IopThread::GsSplitFits(GetPerformanceCoreCount(), processors, iop_thread_threaded);
 #else
 	return false;
 #endif
@@ -5251,6 +5266,8 @@ static u64 GetIopThreadOutsideTierMask()
 		if (proc && GetProcessorIdForProcessor(proc) < 64)
 			all |= static_cast<u64>(1) << GetProcessorIdForProcessor(proc);
 	}
+	if (const u64 sim_mask = Threading::GetSimulatedCpuMask())
+		all &= sim_mask;
 	return IopThread::SlowCoresMask(GetPerformanceCoresMask(), all, IopThread::PlacesThread());
 #else
 	return 0; // no capacity source here: the tier cannot be read

@@ -31,6 +31,32 @@ namespace Threading
 	// Releases a timeslice to other threads.
 	extern void Timeslice();
 
+	/// Weak-SoC simulation (Android bench builds; off unless the debug.armsx2.simcpus property is set, e.g.
+	/// `adb shell setprop debug.armsx2.simcpus 30:0f`: big cores 0x30, little cores 0x0f). The process then only
+	/// uses those processors - every affinity this code sets is narrowed to them and a sweeper narrows the
+	/// threads it did not create (driver, audio, JVM) - and the capacity table reports the little ones at a
+	/// third of their real capacity, the way a Cortex-A55 cluster sits next to big cores. Lets one phone stand
+	/// in for a 2-big + N-little MediaTek part. GetSimulatedCpuMask() is 0 when off.
+	struct SimulatedCpus
+	{
+		u64 big = 0;
+		u64 little = 0;
+	};
+#if defined(__ANDROID__)
+	const SimulatedCpus& GetSimulatedCpus();
+#else
+	inline const SimulatedCpus& GetSimulatedCpus()
+	{
+		static const SimulatedCpus none;
+		return none;
+	}
+#endif
+	inline u64 GetSimulatedCpuMask()
+	{
+		const SimulatedCpus& s = GetSimulatedCpus();
+		return s.big | s.little;
+	}
+
 	// For use in spin/wait loops.
 	extern void SpinWait();
 
