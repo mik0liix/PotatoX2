@@ -1763,6 +1763,13 @@ namespace mVUPersist
 			}
 		}
 
+		for (size_t i = 0; i < chunks.size(); i++)
+		{
+			// Profiling map: the whole chunk, so its vu-aot regions (no block extent) are named too.
+			char sym[48];
+			std::snprintf(sym, std::size(sym), "imgchunk%zu", i);
+			(mVU.index ? Perf::vu1 : Perf::vu0).Register(chunk_base[i], chunks[i].codeSize, sym);
+		}
 		// Register every block with the program's managers. add() dedupes by
 		// pState, mirroring compile-time behavior.
 		std::vector<microBlock*> final_block(blocks.size());
@@ -1784,6 +1791,14 @@ namespace mVUPersist
 				tmp.extent = 0;
 
 			microBlock* installed = prog->block[slot]->add(mVU, &tmp);
+			// Profiling map: a block from the image never passes mVUcompile's registration.
+			if (tmp.extent)
+			{
+				char sym[48];
+				std::snprintf(sym, std::size(sym), "img%zu_%04X", static_cast<size_t>(b.chunkIndex), b.startPC);
+				(mVU.index ? Perf::vu1 : Perf::vu0)
+					.Register(tmp.x86ptrStart, mVUBlockExtent::HostBytes(tmp.extent), sym);
+			}
 			// mVUcompileJIT dereferences jumpCache unguarded (it was allocated
 			// at compile time by normJumpCompile) — restore it eagerly.
 			if ((b.jumpCacheAndExtent & kDiskJumpCacheBit) && !installed->jumpCache)

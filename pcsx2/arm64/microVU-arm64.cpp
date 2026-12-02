@@ -28,6 +28,9 @@
 
 #include <atomic>
 #include <bit>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 #include <cfloat>
 #include <cstdio>
 #include <cstdlib>

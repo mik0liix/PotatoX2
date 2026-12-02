@@ -1794,13 +1794,16 @@ perf_and_return:
 	// branch-target sub-blocks; it's only re-pointed on the dispatch/indirect-
 	// jump path). Mirrors x86 microVU_Compile.inl (a5ed24ca8) — one clean
 	// jitdump symbol per VU program rather than a symbol per linked sub-block.
-	if (mVU.regs().start_pc == startPC)
+	// Every block, named <program entry>_<block pc>, so a profile shows which program and which part
+	// of it the time goes to.
 	{
 		u8* endPtr = armGetCurrentCodePointer();
+		char sym[48];
+		std::snprintf(sym, std::size(sym), "%04X_%04X", mVU.regs().start_pc, mVUstartPC * 4);
 		if (mVU.index)
-			Perf::vu1.RegisterPC(thisPtr, static_cast<u32>(endPtr - thisPtr), startPC);
+			Perf::vu1.Register(thisPtr, static_cast<u32>(endPtr - thisPtr), sym);
 		else
-			Perf::vu0.RegisterPC(thisPtr, static_cast<u32>(endPtr - thisPtr), startPC);
+			Perf::vu0.Register(thisPtr, static_cast<u32>(endPtr - thisPtr), sym);
 	}
 	return thisPtr;
 }

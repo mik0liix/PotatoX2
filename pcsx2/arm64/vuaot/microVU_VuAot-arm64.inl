@@ -1220,6 +1220,32 @@ static void vuAotPlace(microVU& mVU, VuAotJob& j, microBlock* rootReal)
 			vixl::CodeBufferCheckScope::kNoAssert);
 		armAsm->GetBuffer()->EmitData(j.code.data(), j.code.size());
 	}
+	{
+		// Profiling map: the region's own code (its tails and exits are microVU blocks, registered as compiled).
+		char sym[48];
+		std::snprintf(sym, std::size(sym), "aot_%04X_%04X", mVU.regs().start_pc, j.root ? j.root->pc : 0u);
+		Perf::vu1.Register(base, j.code.size(), sym);
+#ifdef __ANDROID__
+		// With the profiling map on, the region's bytes as well (before fixups), for disassembly next to the profile.
+		static const bool s_dump = [] {
+			char v[PROP_VALUE_MAX] = {};
+			return __system_property_get("debug.armsx2.perfmap", v) > 0 && v[0] == '1';
+		}();
+		if (s_dump)
+		{
+			if (FILE* f = std::fopen("/sdcard/Android/data/com.armsx2/files/vuaot.bin", "ab"))
+			{
+				const u64 at = reinterpret_cast<u64>(base);
+				const u32 size = static_cast<u32>(j.code.size());
+				std::fwrite(&at, 8, 1, f);
+				std::fwrite(&size, 4, 1, f);
+				std::fwrite(sym, 1, 32, f);
+				std::fwrite(j.code.data(), 1, size, f);
+				std::fclose(f);
+			}
+		}
+#endif
+	}
 
 	for (VuAotWBlock* n : j.nodes)
 	{
