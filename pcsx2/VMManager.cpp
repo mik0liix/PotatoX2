@@ -56,6 +56,7 @@
 #include "GS/GS.h"
 #include <sys/system_properties.h>
 extern int g_android_affinity_mode;
+extern std::atomic<int> g_bench_blendfix; // GSDeviceVK.cpp
 #endif
 #include "ps2/BiosTools.h"
 #include "DEV9/ACATA.h"
@@ -4019,6 +4020,15 @@ void VMManager::Internal::VSyncOnCPUThread()
 			// Bench capture (adb shell setprop debug.armsx2.snap <value>), taken when the value changes:
 			// "d..." saves a one-frame GS dump, "p<name>" the rendered frame as snaps/bench_<name>.png. For
 			// replaying one dump on several builds and comparing the frames pixel by pixel.
+			// Bench switch for the no-dual-source blend roads (GSRendererHW::EmulateBlending): a bit mask,
+			// 1 accumulation, 2 mix3 / no-alpha-write factor, 4 split alpha pass. Empty means all on.
+			{
+				char bf[PROP_VALUE_MAX] = {};
+				__system_property_get("debug.armsx2.blendfix", bf);
+				const int v = (bf[0] >= '0' && bf[0] <= '9') ? std::atoi(bf) : 7;
+				if (g_bench_blendfix.exchange(v, std::memory_order_relaxed) != v)
+					Console.WriteLn("Bench: blendfix=%d", v);
+			}
 			static std::string s_last_snap;
 			char snap[PROP_VALUE_MAX] = {};
 			__system_property_get("debug.armsx2.snap", snap);

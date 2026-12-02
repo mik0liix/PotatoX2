@@ -1858,6 +1858,7 @@ std::atomic<u64> g_bench_split_prims[7] = {};
 std::atomic<u64> g_bench_split_draws[7] = {};
 u32 g_bench_swblend_why = 0; // set by GSRendererHW::EmulateBlending for the draw being sent
 u32 g_bench_swblend_shape = 0; // its SWB# shape (1..48), 0 if none
+std::atomic<int> g_bench_blendfix{7}; // debug.armsx2.blendfix (VMManager): which no-dual-source blend roads are on
 std::atomic<u64> g_bench_shape_groups[49] = {}; // split groups per SWB# shape
 std::atomic<u64> g_bench_swblend_bits[14] = {}; // split prims of sw-blend draws, per reason bit
 

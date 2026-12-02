@@ -9759,7 +9759,9 @@ void GSRendererHW::EmulateBlending(const GSDrawRows::AlphaRange& rt_alpha, DATEO
 	// Mix3, Cs*(1 - As) + Cd*As, takes the same road the other way round: the shader leaves Cs*(1 - As)
 	// and the unit multiplies Cd by SRC1 = As, so with the factor in the primary alpha it is SRC_ALPHA.
 	// Nothing in the mix3 branch rewrites the second output (no blend_hw type).
-	const bool blend_mix3_factor_shape = blend_mix3 && !blend_mix1 && !blend_mix2 && blend.dst == GSDevice::SRC1_COLOR;
+	extern std::atomic<int> g_bench_blendfix; // bench switch, all on by default (debug.armsx2.blendfix)
+	const int blendfix = g_bench_blendfix.load(std::memory_order_relaxed);
+	const bool blend_mix3_factor_shape = (blendfix & 2) && blend_mix3 && !blend_mix1 && !blend_mix2 && blend.dst == GSDevice::SRC1_COLOR;
 	const bool blend_mix1_factor_shape = blend_mix1 && !blend_mix2 && !blend_mix3 && !blend_mix1_rewrites_src1 &&
 	                                     blend.dst == GSDevice::INV_SRC1_COLOR;
 	const bool blend_mix_factor_road =
@@ -9802,7 +9804,7 @@ void GSRendererHW::EmulateBlending(const GSDrawRows::AlphaRange& rt_alpha, DATEO
 		blend_mix_factor_is_alpha && !blend_mix_factor_fits_dst_alpha &&
 		((m_conf.alpha_test == GSHWDrawConfig::AlphaTestMode::SPLIT_RGB_ONLY) ||
 			// A draw that writes no alpha at all, with no alpha-test pass of its own to run the shader again.
-			(!m_conf.colormask.wa && (m_conf.alpha_test == GSHWDrawConfig::AlphaTestMode::NONE ||
+			((blendfix & 2) && !m_conf.colormask.wa && (m_conf.alpha_test == GSHWDrawConfig::AlphaTestMode::NONE ||
 										 m_conf.alpha_test == GSHWDrawConfig::AlphaTestMode::KEEP)));
 
 	// Failing both of those, a draw that does write alpha can still keep the factor road by splitting off
@@ -9815,7 +9817,7 @@ void GSRendererHW::EmulateBlending(const GSDrawRows::AlphaRange& rt_alpha, DATEO
 	// 2 never blends and reads no second output, so it differs from the one-pass result in nothing.
 	// The alpha-test second pass must not write alpha (it keeps the factor), so FB_ONLY is out.
 	const bool blend_mix_factor_alpha_pass =
-		blend_mix_factor_is_alpha && !blend_mix_factor_fits_dst_alpha && !blend_mix_factor_rides_masked_alpha &&
+		(blendfix & 4) && blend_mix_factor_is_alpha && !blend_mix_factor_fits_dst_alpha && !blend_mix_factor_rides_masked_alpha &&
 		m_conf.colormask.wa && m_conf.colormask.logic_op == GSAlphaBitLogicOp::Off &&
 		g_gs_device->GetRenderAPI() == RenderAPI::Vulkan && !over_one_two_pass &&
 		(m_conf.alpha_test == GSHWDrawConfig::AlphaTestMode::NONE || m_conf.alpha_test == GSHWDrawConfig::AlphaTestMode::KEEP ||
@@ -9832,7 +9834,7 @@ void GSRendererHW::EmulateBlending(const GSDrawRows::AlphaRange& rt_alpha, DATEO
 	// barrier per primitive group -- God of War II's additive glow at ~8000 barriers a frame on a
 	// Mali-G52, against the same picture from one draw here. PABE is excluded: its accumulation form
 	// does write SRC1 (the dst factor becomes SRC1_COLOR).
-	const bool accumulation_without_dual_source = accumulation_blend && sw_blending && !PABE;
+	const bool accumulation_without_dual_source = (blendfix & 1) && accumulation_blend && sw_blending && !PABE;
 
 	const bool force_sw_blending =
 		// If we have fbfetch, use software blending when we need the fb value for anything else.
