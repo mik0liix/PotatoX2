@@ -11,6 +11,8 @@
 #endif
 
 #include <array>
+#include <cinttypes>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -29,6 +31,13 @@
 // Or define manually below for ad-hoc builds.
 #if defined(ENABLE_PERF_MAP) && !defined(ProfileWithPerf)
 #define ProfileWithPerf
+#endif
+// Android: always built in, switched on at runtime with `adb shell setprop debug.armsx2.perfmap 1` (read once,
+// at the first JIT registration, so set it before starting a game). The map goes to the app's external files
+// dir, which adb can read, since there is no /tmp.
+#if defined(__ANDROID__) && !defined(ProfileWithPerf) && !defined(ProfileWithPerfJitDump)
+#define ProfileWithPerf
+#include <sys/system_properties.h>
 #endif
 #if defined(ENABLE_PERF_JITDUMP) && !defined(ProfileWithPerfJitDump)
 #define ProfileWithPerfJitDump
@@ -54,6 +63,14 @@ namespace Perf
 	static std::mutex s_mutex;
 	static void RegisterMethod(const void* ptr, size_t size, const char* symbol)
 	{
+#ifdef __ANDROID__
+		static const bool s_enabled = [] {
+			char value[PROP_VALUE_MAX] = {};
+			return __system_property_get("debug.armsx2.perfmap", value) > 0 && value[0] == '1';
+		}();
+		if (!s_enabled)
+			return;
+#endif
 		std::unique_lock lock(s_mutex);
 
 		if (!s_map_file)
@@ -62,7 +79,11 @@ namespace Perf
 				return;
 
 			char file[256];
+#ifdef __ANDROID__
+			snprintf(file, std::size(file), "/sdcard/Android/data/com.armsx2/files/perf-%d.map", getpid());
+#else
 			snprintf(file, std::size(file), "/tmp/perf-%d.map", getpid());
+#endif
 			s_map_file = std::fopen(file, "wb");
 			s_map_file_opened = true;
 			if (!s_map_file)

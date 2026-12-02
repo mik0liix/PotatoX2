@@ -43,6 +43,11 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <cstdlib>
+
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 
 namespace IopThread
 {
@@ -247,6 +252,17 @@ namespace IopThread
 				params.sample_streams = SampleDeviceStreams;
 			params.min_slice = s_mode == IopThreadMode::Threaded ? s_min_slice : 0;
 			params.idle_spin_ns = s_idle_spin_ns;
+#if defined(__ANDROID__)
+			// Bench override, read when the thread starts (boot): adb shell setprop debug.armsx2.iopidle <us>.
+			{
+				char value[PROP_VALUE_MAX] = {};
+				if (__system_property_get("debug.armsx2.iopidle", value) > 0 && value[0] >= '0' && value[0] <= '9')
+				{
+					params.idle_spin_ns = static_cast<u32>(std::strtoul(value, nullptr, 10) * 1000u);
+					Console.WriteLn("IOP thread: idle watch %u us (debug.armsx2.iopidle)", params.idle_spin_ns / 1000u);
+				}
+			}
+#endif
 			params.start_ee_cycle = cpuRegs.cycle;
 			params.start_iop_pos = IopPosition();
 			params.iop_now = IopTimeNow;
