@@ -51,6 +51,11 @@
 #include "USB/USB.h"
 #include "Vif_Dynarec.h"
 #include "VMManager.h"
+
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+extern int g_android_affinity_mode;
+#endif
 #include "ps2/BiosTools.h"
 #include "DEV9/ACATA.h"
 #include "DEV9/ACATAPI.h"
@@ -3976,6 +3981,42 @@ void VMManager::Internal::VSyncOnCPUThread()
 	PollDiscordPresence();
 
 	AutoTune::OnVSync();
+
+#if defined(__ANDROID__)
+	// Bench override (adb shell setprop debug.armsx2.affinity <0-7>): switch the affinity mode while a game runs, to
+	// compare placements on one device in one scene without the settings screen or a restart. Clearing the property
+	// returns to the mode the settings chose. Looked at twice a second.
+	{
+		static u32 s_affinity_poll = 0;
+		static int s_affinity_settings_mode = -1; // the settings' mode while an override is in force
+		if (++s_affinity_poll >= 30)
+		{
+			s_affinity_poll = 0;
+			char value[PROP_VALUE_MAX] = {};
+			const int want = (__system_property_get("debug.armsx2.affinity", value) > 0 && value[0] >= '0' && value[0] <= '7') ?
+								 (value[0] - '0') :
+								 -1;
+			int target = -1;
+			if (want >= 0)
+			{
+				if (s_affinity_settings_mode < 0)
+					s_affinity_settings_mode = g_android_affinity_mode;
+				target = want;
+			}
+			else if (s_affinity_settings_mode >= 0)
+			{
+				target = s_affinity_settings_mode;
+				s_affinity_settings_mode = -1;
+			}
+			if (target >= 0 && target != g_android_affinity_mode)
+			{
+				g_android_affinity_mode = target;
+				Console.WriteLn("Bench: affinity mode %d", target);
+				SetEmuThreadAffinities();
+			}
+		}
+	}
+#endif
 
 #if defined(__linux__)
 	// A syscall the system's seccomp filter refused returned ENOSYS to its caller (see PageFaultHandler::Install).

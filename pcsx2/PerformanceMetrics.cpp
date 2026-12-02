@@ -316,6 +316,8 @@ static u64 s_accumulated_gpu_ps_invocations = 0;
 
 #if defined(__ANDROID__)
 extern int g_android_affinity_mode;
+extern std::atomic<u64> g_bench_gs_present_wait_ns;
+extern std::atomic<int> g_bench_vk_present_thread;
 
 // Perf log file for devices that cannot reach adb (a handheld played away from the PC): the bench line of every
 // update window, plus each core's clock, gathered here for the app to append to a file in Documents
@@ -323,6 +325,8 @@ extern int g_android_affinity_mode;
 static std::mutex s_perffile_mutex;
 static std::string s_perffile_pending;
 static std::string s_perffile_serial; // header written for this game
+static std::string s_perffile_last_cfg; // settings line last written
+static u64 s_perffile_last_frame = 0;
 
 static u32 PerfFileReadSysfsU32(const char* path)
 {
@@ -349,9 +353,13 @@ static void PerfFileAppendWindow(const char* line)
 
 	const std::string serial = VMManager::GetDiscSerial();
 	std::lock_guard<std::mutex> lock(s_perffile_mutex);
-	if (serial != s_perffile_serial)
+	// A new game, or the same one booted again (the frame count starts over).
+	const bool new_boot = s_frame_number < s_perffile_last_frame;
+	s_perffile_last_frame = s_frame_number;
+	if (serial != s_perffile_serial || new_boot)
 	{
 		s_perffile_serial = serial;
+		s_perffile_last_cfg.clear();
 		s_perffile_pending += "# game serial=" + serial + " title=" + VMManager::GetTitle(true) + "\n";
 		for (u32 i = 0; i < cpus; i++)
 		{
@@ -362,6 +370,8 @@ static void PerfFileAppendWindow(const char* line)
 			std::snprintf(row, sizeof(row), "# cpu%u capacity=%u max_mhz=%u\n", i, cap, PerfFileReadSysfsU32(path) / 1000);
 			s_perffile_pending += row;
 		}
+	}
+	{
 		char cfg[320];
 		std::snprintf(cfg, sizeof(cfg),
 			"# settings renderer=%d upscale=%.2f mtvu=%d iop_thread_setting=%d iop_thread_running=%d eecyclerate=%d "
@@ -369,7 +379,11 @@ static void PerfFileAppendWindow(const char* line)
 			static_cast<int>(EmuConfig.GS.Renderer), EmuConfig.GS.UpscaleMultiplier, EmuConfig.Speedhacks.vuThread ? 1 : 0,
 			EmuConfig.Speedhacks.iopThread ? 1 : 0, PerformanceMetrics::HasIOPThread() ? 1 : 0, static_cast<int>(EmuConfig.Speedhacks.EECycleRate),
 			static_cast<int>(EmuConfig.Speedhacks.EECycleSkip), g_android_affinity_mode, s_adpf_enabled ? 1 : 0);
-		s_perffile_pending += cfg;
+		if (s_perffile_last_cfg != cfg) // a new game, a settings change or a bench override
+		{
+			s_perffile_last_cfg = cfg;
+			s_perffile_pending += cfg;
+		}
 	}
 	char stamp[32];
 	std::snprintf(stamp, sizeof(stamp), "t=%.1f ", Common::Timer::ConvertValueToSeconds(Common::Timer::GetCurrentValue()));
@@ -617,14 +631,25 @@ void PerformanceMetrics::Update(bool gs_register_write, bool fb_blit, bool is_sk
 			iop_waits = (d(now.lag_spins, s_bench_last_iop.lag_spins) + d(now.emu_hold_requests, s_bench_last_iop.emu_hold_requests)) / f;
 			s_bench_last_iop = now;
 		}
-		char line[640];
+		// GS thread wall time per frame spent presenting (inline, or waiting for the Vulkan present thread).
+		double gs_present_ms = 0.0;
+		{
+			static u64 s_last_present = 0;
+			const u64 now_ns = g_bench_gs_present_wait_ns.load(std::memory_order_relaxed);
+			gs_present_ms = static_cast<double>(now_ns >= s_last_present ? now_ns - s_last_present : now_ns) / 1e6 /
+							std::max<double>(s_frames_since_last_update, 1.0);
+			s_last_present = now_ns;
+		}
+		char line[700];
 		std::snprintf(line, sizeof(line),
 			"fps=%.2f vps=%.2f ft_min=%.2f ft_avg=%.2f ft_max=%.2f ee_ms=%.3f gs_ms=%.3f gsb_ms=%.3f vu_ms=%.3f iop_ms=%.3f "
-			"gpu_ms=%.3f ee_pct=%.1f gs_pct=%.1f vu_pct=%.1f iop_pct=%.1f iopwait_us=%.1f iopwaits=%.2f ee_gswait_ms=%.3f ee_vuwait_ms=%.3f adpf=%.2f frame=%llu",
+			"gpu_ms=%.3f ee_pct=%.1f gs_pct=%.1f vu_pct=%.1f iop_pct=%.1f iopwait_us=%.1f iopwaits=%.2f ee_gswait_ms=%.3f ee_vuwait_ms=%.3f "
+			"gs_present_ms=%.3f vkpt=%d affinity=%d adpf=%.2f frame=%llu",
 			s_internal_fps, s_fps, s_minimum_frame_time, s_average_frame_time, s_maximum_frame_time, s_cpu_thread_time,
 			s_gs_thread_time, s_gs_back_thread_time, s_vu_thread_time, s_iop_thread_time, s_average_gpu_time,
 			s_cpu_thread_usage, s_gs_thread_usage, s_vu_thread_usage, s_iop_thread_usage, iop_wait_us, iop_waits,
-			ee_gswait_ms, ee_vuwait_ms, adpf_headroom, static_cast<unsigned long long>(s_frame_number));
+			ee_gswait_ms, ee_vuwait_ms, gs_present_ms, g_bench_vk_present_thread.load(std::memory_order_relaxed),
+			g_android_affinity_mode, adpf_headroom, static_cast<unsigned long long>(s_frame_number));
 		__android_log_print(ANDROID_LOG_INFO, "ARMSX2PERF", "%s", line);
 		PerfFileAppendWindow(line);
 	}

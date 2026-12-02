@@ -74,6 +74,10 @@ namespace
 #include "common/Threading.h"
 #include "common/Timer.h"
 
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
+
 #include "imgui.h"
 
 #ifdef ARMSX2_HAS_LIBRASHADER
@@ -1839,8 +1843,116 @@ void GSDeviceVK::WaitForFenceCounter(u64 fence_counter)
 
 void GSDeviceVK::WaitForGPUIdle()
 {
+	WaitPresentIdle();
 	g_perfmon.Put(GSPerfMon::GpuBlockingWaits, 1);
 	vkDeviceWaitIdle(m_device);
+}
+
+// Bench telemetry (PerformanceMetrics, ARMSX2PERF): wall time the GS thread spent presenting, inline in
+// vkQueuePresentKHR or waiting for the present thread, and whether the present thread is in use.
+std::atomic<u64> g_bench_gs_present_wait_ns{0};
+std::atomic<int> g_bench_vk_present_thread{0};
+
+bool GSDeviceVK::UsePresentThread()
+{
+#if defined(__ANDROID__)
+	// Bench switch: adb shell setprop debug.armsx2.vkpresent 1 (0 or empty: inline). Looked at every 30 presents.
+	if (m_present_thread_poll-- == 0)
+	{
+		m_present_thread_poll = 30;
+		char value[PROP_VALUE_MAX] = {};
+		m_use_present_thread = __system_property_get("debug.armsx2.vkpresent", value) > 0 && value[0] == '1';
+		g_bench_vk_present_thread.store(m_use_present_thread ? 1 : 0, std::memory_order_relaxed);
+	}
+	// Frame generation presents on its own, several images a frame.
+	return m_use_present_thread && !GSLsfg::IsActive();
+#else
+	return false;
+#endif
+}
+
+void GSDeviceVK::WaitPresentIdle()
+{
+	if (!m_present_thread.joinable())
+		return;
+	std::unique_lock lock(m_present_mutex);
+	if (m_present_busy)
+	{
+		const Common::Timer::Value start = Common::Timer::GetCurrentValue();
+		m_present_cv.wait(lock, [this] { return !m_present_busy; });
+		g_bench_gs_present_wait_ns.fetch_add(static_cast<u64>(
+			Common::Timer::ConvertValueToNanoseconds(Common::Timer::GetCurrentValue() - start)), std::memory_order_relaxed);
+	}
+	if (m_present_thread_resize)
+	{
+		m_present_thread_resize = false;
+		m_resize_requested = true;
+	}
+}
+
+void GSDeviceVK::StopPresentThread()
+{
+	if (!m_present_thread.joinable())
+		return;
+	{
+		std::unique_lock lock(m_present_mutex);
+		m_present_cv.wait(lock, [this] { return !m_present_busy; });
+		m_present_exit = true;
+	}
+	m_present_cv.notify_all();
+	m_present_thread.join();
+	m_present_exit = false;
+	if (m_present_thread_resize)
+	{
+		m_present_thread_resize = false;
+		m_resize_requested = true;
+	}
+}
+
+void GSDeviceVK::PresentThreadMain()
+{
+	Threading::SetNameOfCurrentThread("GS present");
+	std::unique_lock lock(m_present_mutex);
+	for (;;)
+	{
+		m_present_cv.wait(lock, [this] { return m_present_busy || m_present_exit; });
+		if (m_present_exit)
+			return;
+		const PresentJob job = m_present_job;
+		lock.unlock();
+
+		const VkPresentInfoKHR present_info = {
+			VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1, &job.wait, 1, &job.handle, &job.image, nullptr};
+		const bool stats = VKSwapChain::IsPresentStatsEnabled();
+		const Common::Timer::Value t_present_start = stats ? Common::Timer::GetCurrentValue() : 0;
+		const VkResult res = vkQueuePresentKHR(m_present_queue, &present_info);
+		if (stats)
+		{
+			VKSwapChain::NotePresent(
+				Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - t_present_start), res);
+		}
+
+		// What SubmitCommandBuffer does after an inline present.
+		bool resize = false;
+		if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR)
+		{
+			if (res == VK_ERROR_OUT_OF_DATE_KHR)
+				resize = true;
+			else
+				LOG_VULKAN_ERROR(res, "vkQueuePresentKHR failed: ");
+		}
+		else
+		{
+			if (res == VK_SUBOPTIMAL_KHR && job.swap_chain->HasSurfaceRotationChanged())
+				resize = true;
+			job.swap_chain->AcquireNextImage();
+		}
+
+		lock.lock();
+		m_present_thread_resize |= resize;
+		m_present_busy = false;
+		m_present_cv.notify_all();
+	}
 }
 
 float GSDeviceVK::GetAndResetAccumulatedGPUTime()
@@ -2096,6 +2208,9 @@ void GSDeviceVK::WaitForCommandBufferCompletion(u32 index)
 
 void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 {
+	// The queue is the present thread's until it has handed the last frame over.
+	WaitPresentIdle();
+
 	// Every submit ends the pass first, and every pass end records the rows pending: their ring data belongs to this
 	// command buffer.
 	pxAssertMsg(!m_emitter || !m_emitter->AnyPending(), "Rows are pending at a submit");
@@ -2257,9 +2372,26 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 
 		present_swap_chain->ResetImageAcquireResult();
 
+		if (UsePresentThread())
+		{
+			if (!m_present_thread.joinable())
+				m_present_thread = std::thread(&GSDeviceVK::PresentThreadMain, this);
+			{
+				std::unique_lock lock(m_present_mutex);
+				m_present_job = {present_swap_chain, *present_info.pSwapchains, *present_info.pWaitSemaphores,
+					*present_info.pImageIndices};
+				m_present_busy = true;
+			}
+			m_present_cv.notify_all();
+			return;
+		}
+
 		const bool stats = VKSwapChain::IsPresentStatsEnabled();
 		const Common::Timer::Value t_present_start = stats ? Common::Timer::GetCurrentValue() : 0;
+		const Common::Timer::Value t_bench_start = Common::Timer::GetCurrentValue();
 		res = vkQueuePresentKHR(m_present_queue, &present_info);
+		g_bench_gs_present_wait_ns.fetch_add(static_cast<u64>(
+			Common::Timer::ConvertValueToNanoseconds(Common::Timer::GetCurrentValue() - t_bench_start)), std::memory_order_relaxed);
 		if (stats)
 		{
 			const double present_elapsed_ms =
@@ -3346,6 +3478,7 @@ void GSDeviceVK::Destroy()
 #ifdef __ANDROID__
 	GSRemotePlay::g_renderer_captures.store(false, std::memory_order_release);
 #endif
+	StopPresentThread();
 
 	// Free the libretro backbuffers while the device is still alive; the
 	// frontend stopped sampling at context_destroy.
@@ -3656,6 +3789,8 @@ bool GSDeviceVK::RebuildSwapChainForFrameGeneration()
 
 GSDevice::PresentResult GSDeviceVK::DoBeginPresent(bool frame_skip)
 {
+	// The swap chain's next image is the present thread's to acquire.
+	WaitPresentIdle();
 	EndRenderPass();
 
 	// Check if the device was lost.
@@ -7561,6 +7696,7 @@ void GSDeviceVK::RenderImGui()
 
 void GSDeviceVK::RenderBlankFrame()
 {
+	WaitPresentIdle();
 	VkResult res = m_swap_chain->AcquireNextImage();
 	if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR)
 	{

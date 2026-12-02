@@ -677,6 +677,32 @@ private:
 	bool m_resize_requested = false;
 	bool m_is_presenting = false;
 
+	// Present thread. Some Mali drivers return from vkQueuePresentKHR only once the GPU has finished the frame
+	// (vkQueueSignalReleaseImageANDROID waits for it), which keeps the GS thread from starting the next frame
+	// while the GPU draws this one. With the thread, the GS thread hands the present (and the next acquire) over
+	// and goes on; before it touches the queue or the swap chain again it waits for the hand-over to finish
+	// (WaitPresentIdle), so the two never use either at once.
+	struct PresentJob
+	{
+		VKSwapChain* swap_chain;
+		VkSwapchainKHR handle;
+		VkSemaphore wait;
+		u32 image;
+	};
+	std::thread m_present_thread;
+	std::mutex m_present_mutex;
+	std::condition_variable m_present_cv;
+	PresentJob m_present_job = {};
+	bool m_present_busy = false;
+	bool m_present_exit = false;
+	bool m_present_thread_resize = false; // set by the thread, folded into m_resize_requested by WaitPresentIdle
+	bool m_use_present_thread = false;
+	u32 m_present_thread_poll = 0;
+	void PresentThreadMain();
+	void WaitPresentIdle();
+	void StopPresentThread();
+	bool UsePresentThread();
+
 	VkDescriptorSetLayout m_utility_ds_layout = VK_NULL_HANDLE;
 	VkPipelineLayout m_utility_pipeline_layout = VK_NULL_HANDLE;
 	// Cached last-set utility push constants, replayed after a command-buffer rollover restart
