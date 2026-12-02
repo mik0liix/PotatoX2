@@ -1856,18 +1856,48 @@ std::atomic<int> g_bench_vk_present_thread{0};
 bool GSDeviceVK::UsePresentThread()
 {
 #if defined(__ANDROID__)
-	// Bench switch: adb shell setprop debug.armsx2.vkpresent 1 (0 or empty: inline). Looked at every 30 presents.
+	// Bench switch: adb shell setprop debug.armsx2.vkpresent 1 (always) or 0 (never); empty is the automatic
+	// choice. Looked at every 30 presents.
 	if (m_present_thread_poll-- == 0)
 	{
 		m_present_thread_poll = 30;
 		char value[PROP_VALUE_MAX] = {};
-		m_use_present_thread = __system_property_get("debug.armsx2.vkpresent", value) > 0 && value[0] == '1';
-		g_bench_vk_present_thread.store(m_use_present_thread ? 1 : 0, std::memory_order_relaxed);
+		m_present_thread_override = -1;
+		if (__system_property_get("debug.armsx2.vkpresent", value) > 0 && (value[0] == '0' || value[0] == '1'))
+			m_present_thread_override = value[0] - '0';
 	}
+	const bool use = (m_present_thread_override >= 0) ? (m_present_thread_override == 1) : m_present_thread_auto;
+	g_bench_vk_present_thread.store(use ? 1 : 0, std::memory_order_relaxed);
 	// Frame generation presents on its own, several images a frame.
-	return m_use_present_thread && !GSLsfg::IsActive();
+	return use && !GSLsfg::IsActive();
 #else
 	return false;
+#endif
+}
+
+// An inline present has been timed: decide whether this device's driver holds the GS thread long enough in it for
+// the present thread to pay. Where vkQueuePresentKHR returns at once (0.65 ms a frame on a Mali-G720) the thread buys
+// nothing; where it waits for the GPU to finish the frame (14 ms on a Mali-G52, Unisoc T618) it gives the GS thread
+// that time back. The windows are 120 presents, so a menu or a loading screen does not decide for the whole game.
+void GSDeviceVK::NoteInlinePresent(u64 ns)
+{
+#if defined(__ANDROID__)
+	static constexpr u64 kPresentThreadThresholdNs = 2'000'000; // 2 ms a frame
+	static constexpr u32 kPresentWindow = 120;
+	if (m_present_thread_auto || m_present_thread_override >= 0)
+		return;
+	m_inline_present_ns += ns;
+	if (++m_inline_presents < kPresentWindow)
+		return;
+	const u64 avg = m_inline_present_ns / m_inline_presents;
+	m_inline_present_ns = 0;
+	m_inline_presents = 0;
+	if (avg > kPresentThreadThresholdNs)
+	{
+		m_present_thread_auto = true;
+		Console.WriteLn("VK: presents average %.2f ms on this driver; presenting from a thread of its own.",
+			static_cast<double>(avg) / 1e6);
+	}
 #endif
 }
 
@@ -2390,8 +2420,10 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 		const Common::Timer::Value t_present_start = stats ? Common::Timer::GetCurrentValue() : 0;
 		const Common::Timer::Value t_bench_start = Common::Timer::GetCurrentValue();
 		res = vkQueuePresentKHR(m_present_queue, &present_info);
-		g_bench_gs_present_wait_ns.fetch_add(static_cast<u64>(
-			Common::Timer::ConvertValueToNanoseconds(Common::Timer::GetCurrentValue() - t_bench_start)), std::memory_order_relaxed);
+		const u64 present_ns = static_cast<u64>(
+			Common::Timer::ConvertValueToNanoseconds(Common::Timer::GetCurrentValue() - t_bench_start));
+		g_bench_gs_present_wait_ns.fetch_add(present_ns, std::memory_order_relaxed);
+		NoteInlinePresent(present_ns);
 		if (stats)
 		{
 			const double present_elapsed_ms =

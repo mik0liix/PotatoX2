@@ -696,12 +696,18 @@ private:
 	bool m_present_busy = false;
 	bool m_present_exit = false;
 	bool m_present_thread_resize = false; // set by the thread, folded into m_resize_requested by WaitPresentIdle
-	bool m_use_present_thread = false;
+	int m_present_thread_override = -1; // bench property: -1 automatic, 0 off, 1 on
 	u32 m_present_thread_poll = 0;
+	// Automatic choice: the thread is taken once the inline presents of a window average more than
+	// kPresentThreadThresholdNs, and kept from then on (with it in use the inline cost can no longer be seen).
+	bool m_present_thread_auto = false;
+	u64 m_inline_present_ns = 0;
+	u32 m_inline_presents = 0;
 	void PresentThreadMain();
 	void WaitPresentIdle();
 	void StopPresentThread();
 	bool UsePresentThread();
+	void NoteInlinePresent(u64 ns);
 
 	VkDescriptorSetLayout m_utility_ds_layout = VK_NULL_HANDLE;
 	VkPipelineLayout m_utility_pipeline_layout = VK_NULL_HANDLE;
