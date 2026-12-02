@@ -15,6 +15,7 @@
 #include "PerformanceMetrics.h"
 
 #include "GS.h"
+#include "GS/GSPerfMon.h"
 #include "IopThread/IopPlacement.h"
 #include "MTGS.h"
 #include "MTVU.h"
@@ -319,6 +320,10 @@ extern int g_android_affinity_mode;
 extern std::atomic<u64> g_bench_gs_present_wait_ns;
 extern std::atomic<int> g_bench_vk_present_thread;
 extern std::atomic<int> g_bench_vk_images;
+extern std::atomic<u64> g_bench_present_thread_ns;
+extern std::atomic<u64> g_bench_split_prims[7];
+extern std::atomic<u64> g_bench_split_draws[7];
+extern std::atomic<u64> g_bench_swblend_bits[14];
 
 // Perf log file for devices that cannot reach adb (a handheld played away from the PC): the bench line of every
 // update window, plus each core's clock, gathered here for the app to append to a file in Documents
@@ -373,13 +378,16 @@ static void PerfFileAppendWindow(const char* line)
 		}
 	}
 	{
-		char cfg[320];
+		char cfg[480];
 		std::snprintf(cfg, sizeof(cfg),
 			"# settings renderer=%d upscale=%.2f mtvu=%d iop_thread_setting=%d iop_thread_running=%d eecyclerate=%d "
-			"eecycleskip=%d affinity_mode=%d adpf=%d\n",
+			"eecycleskip=%d affinity_mode=%d adpf=%d blend=%d filter=%d trilinear=%d aniso=%d mipmap=%d aa1=%d dither=%d\n",
 			static_cast<int>(EmuConfig.GS.Renderer), EmuConfig.GS.UpscaleMultiplier, EmuConfig.Speedhacks.vuThread ? 1 : 0,
 			EmuConfig.Speedhacks.iopThread ? 1 : 0, PerformanceMetrics::HasIOPThread() ? 1 : 0, static_cast<int>(EmuConfig.Speedhacks.EECycleRate),
-			static_cast<int>(EmuConfig.Speedhacks.EECycleSkip), g_android_affinity_mode, s_adpf_enabled ? 1 : 0);
+			static_cast<int>(EmuConfig.Speedhacks.EECycleSkip), g_android_affinity_mode, s_adpf_enabled ? 1 : 0,
+			static_cast<int>(EmuConfig.GS.AccurateBlendingUnit), static_cast<int>(EmuConfig.GS.TextureFiltering),
+			static_cast<int>(EmuConfig.GS.TriFilter), static_cast<int>(EmuConfig.GS.MaxAnisotropy),
+			EmuConfig.GS.HWMipmap ? 1 : 0, EmuConfig.GS.HWAA1 ? 1 : 0, static_cast<int>(EmuConfig.GS.Dithering));
 		if (s_perffile_last_cfg != cfg) // a new game, a settings change or a bench override
 		{
 			s_perffile_last_cfg = cfg;
@@ -641,16 +649,61 @@ void PerformanceMetrics::Update(bool gs_register_write, bool fb_blit, bool is_sk
 							std::max<double>(s_frames_since_last_update, 1.0);
 			s_last_present = now_ns;
 		}
-		char line[700];
+		double gpu_tail_ms = 0.0; // the present thread's time in vkQueuePresentKHR, per frame
+		{
+			static u64 s_last_tail = 0;
+			const u64 now_ns = g_bench_present_thread_ns.load(std::memory_order_relaxed);
+			gpu_tail_ms = static_cast<double>(now_ns >= s_last_tail ? now_ns - s_last_tail : now_ns) / 1e6 /
+						  std::max<double>(s_frames_since_last_update, 1.0);
+			s_last_tail = now_ns;
+		}
+		// Per-primitive barrier splits per frame, by cause (GSDeviceVK::SendHWDraw): "prims/draws" each.
+		char split[400];
+		{
+			static const char* const names[7] = {"date", "blend", "afail", "fbmask", "shuffle", "zfb", "other"};
+			static u64 s_last_p[7] = {}, s_last_d[7] = {};
+			const double frames = std::max<double>(s_frames_since_last_update, 1.0);
+			int pos = 0;
+			for (int i = 0; i < 7; i++)
+			{
+				const u64 p = g_bench_split_prims[i].load(std::memory_order_relaxed);
+				const u64 d = g_bench_split_draws[i].load(std::memory_order_relaxed);
+				pos += std::snprintf(split + pos, sizeof(split) - pos, " sp_%s=%.0f/%.1f", names[i],
+					static_cast<double>(p - s_last_p[i]) / frames, static_cast<double>(d - s_last_d[i]) / frames);
+				s_last_p[i] = p;
+				s_last_d[i] = d;
+			}
+			static u64 s_last_b[14] = {};
+			pos += std::snprintf(split + pos, sizeof(split) - pos, " swb=");
+			for (int i = 0; i < 14; i++)
+			{
+				const u64 b = g_bench_swblend_bits[i].load(std::memory_order_relaxed);
+				pos += std::snprintf(split + pos, sizeof(split) - pos, "%s%.0f", i ? "," : "",
+					static_cast<double>(b - s_last_b[i]) / frames);
+				s_last_b[i] = b;
+			}
+		}
+		// The GPU work handed over per frame (GSPerfMon, averaged over its last 32 frames): on a tiler the passes
+		// and their area are the tile load/store bill, which no GPU timer reports where the driver lacks timestamps.
+		char gpu_work[256];
+		std::snprintf(gpu_work, sizeof(gpu_work),
+			" gpu_tail_ms=%.3f dc=%.0f rp=%.1f rpmpix=%.2f tcopy=%.1f tup=%.1f bar=%.1f rb=%.2f gpuw=%.2f pipesw=%.0f",
+			gpu_tail_ms,
+			g_perfmon.Get(GSPerfMon::DrawCalls), g_perfmon.Get(GSPerfMon::RenderPasses),
+			g_perfmon.Get(GSPerfMon::RenderPassAreaPixels) / 1e6, g_perfmon.Get(GSPerfMon::TextureCopies),
+			g_perfmon.Get(GSPerfMon::TextureUploads), g_perfmon.Get(GSPerfMon::Barriers),
+			g_perfmon.Get(GSPerfMon::Readbacks), g_perfmon.Get(GSPerfMon::GpuBlockingWaits),
+			g_perfmon.Get(GSPerfMon::PipelineSwitches));
+		char line[1400];
 		std::snprintf(line, sizeof(line),
 			"fps=%.2f vps=%.2f ft_min=%.2f ft_avg=%.2f ft_max=%.2f ee_ms=%.3f gs_ms=%.3f gsb_ms=%.3f vu_ms=%.3f iop_ms=%.3f "
 			"gpu_ms=%.3f ee_pct=%.1f gs_pct=%.1f vu_pct=%.1f iop_pct=%.1f iopwait_us=%.1f iopwaits=%.2f ee_gswait_ms=%.3f ee_vuwait_ms=%.3f "
-			"gs_present_ms=%.3f vkpt=%d vkimg=%d affinity=%d adpf=%.2f frame=%llu",
+			"gs_present_ms=%.3f vkpt=%d vkimg=%d affinity=%d adpf=%.2f frame=%llu%s%s",
 			s_internal_fps, s_fps, s_minimum_frame_time, s_average_frame_time, s_maximum_frame_time, s_cpu_thread_time,
 			s_gs_thread_time, s_gs_back_thread_time, s_vu_thread_time, s_iop_thread_time, s_average_gpu_time,
 			s_cpu_thread_usage, s_gs_thread_usage, s_vu_thread_usage, s_iop_thread_usage, iop_wait_us, iop_waits,
 			ee_gswait_ms, ee_vuwait_ms, gs_present_ms, g_bench_vk_present_thread.load(std::memory_order_relaxed),
-			g_bench_vk_images.load(std::memory_order_relaxed), g_android_affinity_mode, adpf_headroom, static_cast<unsigned long long>(s_frame_number));
+			g_bench_vk_images.load(std::memory_order_relaxed), g_android_affinity_mode, adpf_headroom, static_cast<unsigned long long>(s_frame_number), gpu_work, split);
 		__android_log_print(ANDROID_LOG_INFO, "ARMSX2PERF", "%s", line);
 		PerfFileAppendWindow(line);
 	}

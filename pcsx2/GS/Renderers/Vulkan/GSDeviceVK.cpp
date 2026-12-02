@@ -1852,6 +1852,12 @@ void GSDeviceVK::WaitForGPUIdle()
 // vkQueuePresentKHR or waiting for the present thread, and whether the present thread is in use.
 std::atomic<u64> g_bench_gs_present_wait_ns{0};
 std::atomic<int> g_bench_vk_present_thread{0};
+std::atomic<u64> g_bench_present_thread_ns{0}; // time the present thread spent inside vkQueuePresentKHR
+// Per-primitive barrier splits by cause: date, sw blend, afail, fbmask, shuffle/tex_is_fb, depth feedback, other.
+std::atomic<u64> g_bench_split_prims[7] = {};
+std::atomic<u64> g_bench_split_draws[7] = {};
+u32 g_bench_swblend_why = 0; // set by GSRendererHW::EmulateBlending for the draw being sent
+std::atomic<u64> g_bench_swblend_bits[14] = {}; // split prims of sw-blend draws, per reason bit
 
 bool GSDeviceVK::UsePresentThread()
 {
@@ -1967,8 +1973,12 @@ void GSDeviceVK::PresentThreadMain()
 		const VkPresentInfoKHR present_info = {
 			VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1, &job.wait, 1, &job.handle, &job.image, nullptr};
 		const bool stats = VKSwapChain::IsPresentStatsEnabled();
-		const Common::Timer::Value t_present_start = stats ? Common::Timer::GetCurrentValue() : 0;
+		const Common::Timer::Value t_present_start = Common::Timer::GetCurrentValue();
 		const VkResult res = vkQueuePresentKHR(m_present_queue, &present_info);
+		// Where the driver holds the present until the GPU finishes (Mali-G52), this is how far the GPU trails
+		// the GS thread's submit: the nearest thing to a GPU frame time on a driver with no timestamps.
+		g_bench_present_thread_ns.fetch_add(static_cast<u64>(
+			Common::Timer::ConvertValueToNanoseconds(Common::Timer::GetCurrentValue() - t_present_start)), std::memory_order_relaxed);
 		if (stats)
 		{
 			VKSwapChain::NotePresent(
@@ -4718,6 +4728,7 @@ void GSDeviceVK::ResolveFeatureTable()
 	// gsrunner -no-dual-source reports the feature absent to the renderer while the device keeps it
 	// enabled, which is what a driver without it looks like from GSRendererHW's side.
 	m_features.dual_source_blend = m_device_features.dualSrcBlend && !g_gs_measurement_overrides.no_dual_source;
+	Console.WriteLn("VK bench: dualSrcBlend=%d", m_features.dual_source_blend ? 1 : 0);
 
 	// A driver that ignores the blend constant cannot be asked for a constant-colour blend factor at
 	// all, so a fixed (AFIX) factor travels through the second fragment output instead. Read from the
@@ -11947,6 +11958,24 @@ void GSDeviceVK::SendHWDraw(const GSHWDrawConfig& config, GSTextureVK* draw_rt, 
 
 		GL_PUSH("Split the draw");
 		g_perfmon.Put(GSPerfMon::Barriers, n_barriers * static_cast<u32>(draw_list_size));
+		{
+			// Bench census: which shader feature asked for the per-primitive split (first match wins).
+			const auto& ps = m_pipeline_selector.ps;
+			const int why = ps.date ? 0 :
+			                (ps.blend_a || ps.blend_b || ps.blend_c || ps.blend_d) ? 1 :
+			                (static_cast<u32>(ps.afail) != 0) ? 2 :
+			                ps.fbmask ? 3 :
+			                (ps.shuffle || ps.tex_is_fb) ? 4 :
+			                config.IsFeedbackLoopDepth(ps) ? 5 : 6;
+			g_bench_split_prims[why].fetch_add(draw_list_size, std::memory_order_relaxed);
+			g_bench_split_draws[why].fetch_add(1, std::memory_order_relaxed);
+			if (why == 1)
+			{
+				for (u32 b = 0; b < 14; b++)
+					if (g_bench_swblend_why & (1u << b))
+						g_bench_swblend_bits[b].fetch_add(draw_list_size, std::memory_order_relaxed);
+			}
+		}
 
 		for (u32 n = 0, p = 0; n < draw_list_size; n++)
 		{

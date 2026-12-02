@@ -9796,6 +9796,15 @@ void GSRendererHW::EmulateBlending(const GSDrawRows::AlphaRange& rt_alpha, DATEO
 		blend_mix_factor_is_alpha && !blend_mix_factor_fits_dst_alpha &&
 		(m_conf.alpha_test == GSHWDrawConfig::AlphaTestMode::SPLIT_RGB_ONLY);
 
+	// An accumulation blend (Cs*As + Cd, Cs*Af + Cd, ...) multiplies in the shader and leaves only the
+	// addition to the blend unit, as CONST_ONE + CONST_ONE (see the sw_blending branch below): it never
+	// reads the second output, so missing dual source is no reason to take it to full software blending.
+	// Full software blending reads the target, and a draw whose own primitives overlap then pays a
+	// barrier per primitive group -- God of War II's additive glow at ~8000 barriers a frame on a
+	// Mali-G52, against the same picture from one draw here. PABE is excluded: its accumulation form
+	// does write SRC1 (the dst factor becomes SRC1_COLOR).
+	const bool accumulation_without_dual_source = accumulation_blend && sw_blending && !PABE;
+
 	const bool force_sw_blending =
 		// If we have fbfetch, use software blending when we need the fb value for anything else.
 		// This saves outputting the second color when it's not needed.
@@ -9809,10 +9818,59 @@ void GSRendererHW::EmulateBlending(const GSDrawRows::AlphaRange& rt_alpha, DATEO
 		// SRC1 equations in-shader for exactly the draws that need it, at any accuracy level.
 		// Unless the factor can ride in the primary output's alpha instead - see above.
 		(!features.dual_source_blend && blend_path_requires_dual_source &&
-			!blend_mix_factor_fits_dst_alpha && !blend_mix_factor_rides_masked_alpha) ||
+			!blend_mix_factor_fits_dst_alpha && !blend_mix_factor_rides_masked_alpha &&
+			!accumulation_without_dual_source) ||
 
 		// Force SW blending with barriers.
 		GSConfig.UseDebugBlend;
+
+	{
+		// Bench census (GSDeviceVK splits): why this draw blends in software.
+		extern u32 g_bench_swblend_why;
+		u32 why = 0;
+		why |= (!features.dual_source_blend && blend_path_requires_dual_source &&
+		           !blend_mix_factor_fits_dst_alpha && !blend_mix_factor_rides_masked_alpha) ? 1u : 0u; // no dual source
+		why |= (features.framebuffer_fetch && (one_barrier || m_conf.require_full_barrier)) ? 2u : 0u;
+		why |= blend_requires_barrier ? 4u : 0u;
+		why |= prefer_sw_blend ? 8u : 0u;
+		why |= free_blend ? 16u : 0u;
+		why |= blend_mix_alpha_over_one ? 32u : 0u;
+		why |= (blend_flag & BLEND_A_MAX) ? 64u : 0u;
+		why |= (blend_ad && no_prim_overlap) ? 128u : 0u;
+		why |= (GSConfig.AccurateBlendingUnit >= AccBlendLevel::Medium) ? 256u : 0u;
+		why |= m_conf.require_full_barrier ? 512u : 0u; // already full barrier before blending
+		why |= (m_prim_overlap == PRIM_OVERLAP_NO) ? 1024u : (m_prim_overlap == PRIM_OVERLAP_YES ? 2048u : 0u);
+		why |= blend_mix ? 4096u : 0u;
+		why |= (m_vt.m_primclass == GS_SPRITE_CLASS) ? 8192u : 0u;
+		g_bench_swblend_why = why;
+
+		// Bench: describe each distinct shape of the draws forced to software blending for want of dual source.
+		if (why & 1u)
+		{
+			static std::vector<u64> s_seen;
+			const u64 key = (u64)blend_index | ((u64)m_conf.colormask.wa << 8) | ((u64)blend_mix1 << 9) | ((u64)blend_mix2 << 10) |
+			                ((u64)blend_mix3 << 11) | ((u64)blend_mix1_rewrites_src1 << 12) | ((u64)alpha_output_spoken_for << 13) |
+			                ((u64)(rt->m_rt_alpha_scale ? 1 : 0) << 14) | ((u64)can_scale_rt_alpha << 15) |
+			                ((u64)m_conf.ps.dst_fmt << 16) | ((u64)m_context->FBA.FBA << 20) | ((u64)PABE << 21) |
+			                ((u64)static_cast<u32>(m_conf.alpha_test) << 22) | ((u64)m_conf.ps.fbmask << 26) |
+			                ((u64)blend_ad_alpha_masked << 27) | ((u64)(blend.dst) << 28) | ((u64)(blend.src) << 36) |
+			                ((u64)m_conf.ps.shuffle << 44) | ((u64)static_cast<u32>(m_conf.ps.afail) << 45) |
+			                ((u64)alpha_c0_high_min_one << 49) | ((u64)alpha_c1_high_min_one << 50) | ((u64)alpha_c2_high_one << 51) |
+			                ((u64)(m_conf.ps.blend_c) << 52);
+			if (s_seen.size() < 48 && std::find(s_seen.begin(), s_seen.end(), key) == s_seen.end())
+			{
+				s_seen.push_back(key);
+				Console.WriteLn("SWB: abcd=%u%u%u%u wa=%d mix=%d%d%d rewrites=%d spoken=%d rtas=%d canrtas=%d fmt=%u fba=%u pabe=%d "
+				                "atest=%u fbmask=%u admask=%d src=%u dst=%u shuf=%u afail=%u hi=%d%d%d prims=%u minA=%d maxA=%d",
+					m_conf.ps.blend_a, m_conf.ps.blend_b, m_conf.ps.blend_c, m_conf.ps.blend_d, m_conf.colormask.wa, blend_mix1,
+					blend_mix2, blend_mix3, blend_mix1_rewrites_src1, alpha_output_spoken_for, rt->m_rt_alpha_scale ? 1 : 0,
+					can_scale_rt_alpha, m_conf.ps.dst_fmt, m_context->FBA.FBA, PABE, static_cast<u32>(m_conf.alpha_test),
+					m_conf.ps.fbmask, blend_ad_alpha_masked, blend.src, blend.dst, m_conf.ps.shuffle,
+					static_cast<u32>(m_conf.ps.afail), alpha_c0_high_min_one, alpha_c1_high_min_one, alpha_c2_high_one,
+					m_index->tail / 3, GetAlphaMinMax().min, GetAlphaMinMax().max);
+			}
+		}
+	}
 
 	if (force_sw_blending)
 	{
