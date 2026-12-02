@@ -1861,6 +1861,13 @@ u32 g_bench_swblend_shape = 0; // its SWB# shape (1..48), 0 if none
 std::atomic<int> g_bench_blendfix{7}; // debug.armsx2.blendfix (VMManager): which no-dual-source blend roads are on
 std::atomic<u64> g_bench_shape_groups[49] = {}; // split groups per SWB# shape
 std::atomic<u64> g_bench_swblend_bits[14] = {}; // split prims of sw-blend draws, per reason bit
+#if defined(__ANDROID__)
+#include <dlfcn.h>
+// Bench: render pass ends per caller (EndRenderPass), GS thread only. debug.armsx2.rpcensus=1.
+static bool g_bench_rpcensus = false;
+static std::unordered_map<uintptr_t, std::pair<u64, u64>> g_bench_rp_causes;
+static u32 g_bench_rp_frames = 0;
+#endif
 
 bool GSDeviceVK::UsePresentThread()
 {
@@ -1886,6 +1893,29 @@ bool GSDeviceVK::UsePresentThread()
 			s_last_images = images;
 			if (!first)
 				m_resize_requested = true;
+		}
+	}
+	if (m_present_thread_poll == 30)
+	{
+		char rc[PROP_VALUE_MAX] = {};
+		__system_property_get("debug.armsx2.rpcensus", rc);
+		const bool on = rc[0] == '1';
+		if (on != g_bench_rpcensus)
+		{
+			g_bench_rpcensus = on;
+			g_bench_rp_causes.clear();
+			g_bench_rp_frames = 0;
+		}
+	}
+	if (g_bench_rpcensus && ++g_bench_rp_frames % 300 == 0)
+	{
+		if (FILE* f = std::fopen("/sdcard/Android/data/com.armsx2/files/rpcause.txt", "w"))
+		{
+			std::fprintf(f, "frames %u\n", g_bench_rp_frames);
+			for (const auto& [off, e] : g_bench_rp_causes)
+				std::fprintf(f, "%zx %.2f %.0f\n", static_cast<size_t>(off), static_cast<double>(e.first) / g_bench_rp_frames,
+					static_cast<double>(e.second) / g_bench_rp_frames);
+			std::fclose(f);
 		}
 	}
 	const bool use = (m_present_thread_override >= 0) ? (m_present_thread_override == 1) : m_present_thread_auto;
@@ -6295,6 +6325,16 @@ void GSDeviceVK::OMSetRenderTargets(
 		m_current_framebuffer == VK_NULL_HANDLE)
 	{
 		// framebuffer change or feedback loop enabled/disabled
+#ifdef __ANDROID__
+		if (g_bench_rpcensus && InRenderPass())
+		{
+			// pseudo callers 1..4: rt changed, only ds changed, only the feedback flags changed (rt and ds the same)
+			const uintptr_t why = (m_current_render_target != vkRt) ? 1 : (m_current_depth_target != vkDs) ? 2 : 3;
+			auto& e = g_bench_rp_causes[why | (static_cast<uintptr_t>(m_current_framebuffer_feedback_loop) << 4) |
+				(static_cast<uintptr_t>(feedback_loop) << 8)];
+			e.first++;
+		}
+#endif
 		EndRenderPass();
 
 		if (vkRt)
@@ -9605,6 +9645,20 @@ void GSDeviceVK::EndRenderPass()
 {
 	if (m_current_render_pass == VK_NULL_HANDLE)
 		return;
+
+#ifdef __ANDROID__
+	// Bench: who ends render passes, and over how many pixels (debug.armsx2.rpcensus=1). Written to
+	// files/rpcause.txt every 300 presents as "<library offset of the caller> <passes> <pixels>" per frame.
+	if (g_bench_rpcensus)
+	{
+		Dl_info info = {};
+		const void* ra = __builtin_return_address(0);
+		const uintptr_t off = dladdr(ra, &info) ? reinterpret_cast<uintptr_t>(ra) - reinterpret_cast<uintptr_t>(info.dli_fbase) : 0;
+		auto& e = g_bench_rp_causes[off];
+		e.first++;
+		e.second += static_cast<u64>(m_current_render_pass_area.width()) * static_cast<u64>(m_current_render_pass_area.height());
+	}
+#endif
 
 	// Every row pending was decided for this pass: it is recorded in it, and the base is forgotten (GSRowEmitter.h).
 	FlushDeferredRows();
