@@ -37,6 +37,9 @@ namespace Threading
 	/// threads it did not create (driver, audio, JVM) - and the capacity table reports the little ones at a
 	/// third of their real capacity, the way a Cortex-A55 cluster sits next to big cores. Lets one phone stand
 	/// in for a 2-big + N-little MediaTek part. GetSimulatedCpuMask() is 0 when off.
+	/// An optional third field (`30:0f:2`) starts that many busy threads on each little core, so the scheduler's
+	/// fair share leaves the emulator 1/(N+1) of it: a little core that much slower in capacity (not in how it
+	/// executes - it is still the host's core, now time-sliced).
 	struct SimulatedCpus
 	{
 		u64 big = 0;

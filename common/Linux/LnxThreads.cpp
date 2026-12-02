@@ -163,6 +163,7 @@ u64 Threading::ThreadHandle::GetCPUTime() const
 #if defined(__ANDROID__)
 #include <dirent.h>
 #include <sys/system_properties.h>
+#include <algorithm>
 #include <chrono>
 #include <thread>
 
@@ -201,6 +202,20 @@ static void SimulatedCpuSweeper(u64 allowed)
 	}
 }
 
+// Takes its share of one processor forever. With N of these on a little core, the scheduler's fair share leaves
+// a thread of ours 1/(N+1) of that core, which is how much slower the simulated little core is.
+static void SimulatedCpuBurner(u32 cpu)
+{
+	Threading::SetNameOfCurrentThread("SimCpuBurner");
+	cpu_set_t one;
+	CPU_ZERO(&one);
+	CPU_SET(cpu, &one);
+	sched_setaffinity(0, sizeof(one), &one);
+	for (volatile u64 spin = 0;; spin = spin + 1)
+	{
+	}
+}
+
 const Threading::SimulatedCpus& Threading::GetSimulatedCpus()
 {
 	static const SimulatedCpus sim = [] {
@@ -208,15 +223,26 @@ const Threading::SimulatedCpus& Threading::GetSimulatedCpus()
 		char value[PROP_VALUE_MAX] = {};
 		if (__system_property_get("debug.armsx2.simcpus", value) <= 0)
 			return s;
+		// <big hex>:<little hex>[:<burners per little core>]
 		char* colon = nullptr;
 		s.big = std::strtoull(value, &colon, 16);
-		s.little = (colon && *colon == ':') ? std::strtoull(colon + 1, nullptr, 16) : 0;
+		char* colon2 = nullptr;
+		s.little = (colon && *colon == ':') ? std::strtoull(colon + 1, &colon2, 16) : 0;
+		const u32 burners = (colon2 && *colon2 == ':') ? static_cast<u32>(std::strtoul(colon2 + 1, nullptr, 10)) : 0;
 		s.little &= ~s.big;
 		if (s.big == 0)
 			return SimulatedCpus{};
-		std::fprintf(stderr, "ARMSX2 weak-SoC simulation: big 0x%llx little 0x%llx\n",
-			static_cast<unsigned long long>(s.big), static_cast<unsigned long long>(s.little));
+		std::fprintf(stderr, "ARMSX2 weak-SoC simulation: big 0x%llx little 0x%llx, %u burners per little core\n",
+			static_cast<unsigned long long>(s.big), static_cast<unsigned long long>(s.little), burners);
 		std::thread(SimulatedCpuSweeper, s.big | s.little).detach();
+		for (u32 cpu = 0; cpu < 64; cpu++)
+		{
+			if (s.little >> cpu & 1)
+			{
+				for (u32 i = 0; i < std::min<u32>(burners, 4); i++)
+					std::thread(SimulatedCpuBurner, cpu).detach();
+			}
+		}
 		return s;
 	}();
 	return sim;

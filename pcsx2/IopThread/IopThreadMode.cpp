@@ -7,6 +7,10 @@
 
 #include <algorithm>
 
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
+
 IopThreadMode IopThread::s_mode = IopThreadMode::Off;
 
 namespace
@@ -48,6 +52,16 @@ IopThreadMode IopThread::ResolveMode(const Pcsx2Config& config, const HostCpuInf
 	if (!config.Speedhacks.iopThread)
 		return IopThreadMode::Off;
 
+#if defined(__ANDROID__)
+	// Bench override (adb shell setprop debug.armsx2.iopthread 0): run the IOP on the EE thread whatever the
+	// setting says, to compare the two on one device without going through the settings screen.
+	{
+		char value[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.iopthread", value) > 0 && value[0] == '0')
+			return IopThreadMode::Off;
+	}
+#endif
+
 	// Conditions about the VM apply to both modes: with any of them the IOP cannot run on a
 	// thread of its own, whatever the host.
 	if (vm.ps1_mode || vm.arcade || vm.gs_dump_replay || vm.iop_breakpoints || vm.recompiler_test_harness)
@@ -75,6 +89,5 @@ IopThreadMode IopThread::ResolveMode(const Pcsx2Config& config, const HostCpuInf
 	// count alone: four alike cores (RK3566) are Off, eight alike cores are Threaded.
 	if (host.performance_cores < kMinPerformanceCores || host.total_cores < threads + spare_cores_for_the_rest)
 		return IopThreadMode::Off;
-
 	return IopThreadMode::Threaded;
 }
