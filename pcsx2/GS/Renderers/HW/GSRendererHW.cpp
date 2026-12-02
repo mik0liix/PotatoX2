@@ -9756,11 +9756,17 @@ void GSRendererHW::EmulateBlending(const GSDrawRows::AlphaRange& rt_alpha, DATEO
 	const bool blend_mix1_rewrites_src1 =
 		(m_conf.ps.blend_b == m_conf.ps.blend_d && (alpha_c0_high_min_one || alpha_c1_high_min_one || alpha_c2_high_one)) ||
 		(m_conf.ps.blend_a == m_conf.ps.blend_d);
+	// Mix3, Cs*(1 - As) + Cd*As, takes the same road the other way round: the shader leaves Cs*(1 - As)
+	// and the unit multiplies Cd by SRC1 = As, so with the factor in the primary alpha it is SRC_ALPHA.
+	// Nothing in the mix3 branch rewrites the second output (no blend_hw type).
+	const bool blend_mix3_factor_shape = blend_mix3 && !blend_mix1 && !blend_mix2 && blend.dst == GSDevice::SRC1_COLOR;
+	const bool blend_mix1_factor_shape = blend_mix1 && !blend_mix2 && !blend_mix3 && !blend_mix1_rewrites_src1 &&
+	                                     blend.dst == GSDevice::INV_SRC1_COLOR;
 	const bool blend_mix_factor_road =
-		!features.dual_source_blend && blend_mix && blend_mix1 && !blend_mix2 && !blend_mix3 &&
-		!blend_mix1_rewrites_src1 && !blend_ad_alpha_masked && !PABE &&
+		!features.dual_source_blend && blend_mix && (blend_mix1_factor_shape || blend_mix3_factor_shape) &&
+		!blend_ad_alpha_masked && !PABE &&
 		// Only As reaches the blend unit through SRC1; Ad and Af already use DST_ALPHA/CONST_COLOR.
-		m_conf.ps.blend_c == 0 && blend.dst == GSDevice::INV_SRC1_COLOR &&
+		m_conf.ps.blend_c == 0 &&
 		// A shuffle or an fbmask gives the primary output's alpha a meaning of its own.
 		!m_conf.ps.shuffle && !m_conf.ps.fbmask &&
 		// So does an alpha test that feeds the target's old alpha back into the output.
@@ -9794,7 +9800,10 @@ void GSRendererHW::EmulateBlending(const GSDrawRows::AlphaRange& rt_alpha, DATEO
 	// alpha write has been moved into a second pass by SPLIT_RGB_ONLY.
 	const bool blend_mix_factor_rides_masked_alpha =
 		blend_mix_factor_is_alpha && !blend_mix_factor_fits_dst_alpha &&
-		(m_conf.alpha_test == GSHWDrawConfig::AlphaTestMode::SPLIT_RGB_ONLY);
+		((m_conf.alpha_test == GSHWDrawConfig::AlphaTestMode::SPLIT_RGB_ONLY) ||
+			// A draw that writes no alpha at all, with no alpha-test pass of its own to run the shader again.
+			(!m_conf.colormask.wa && (m_conf.alpha_test == GSHWDrawConfig::AlphaTestMode::NONE ||
+										 m_conf.alpha_test == GSHWDrawConfig::AlphaTestMode::KEEP)));
 
 	// An accumulation blend (Cs*As + Cd, Cs*Af + Cd, ...) multiplies in the shader and leaves only the
 	// addition to the blend unit, as CONST_ONE + CONST_ONE (see the sw_blending branch below): it never
@@ -10157,7 +10166,8 @@ void GSRendererHW::EmulateBlending(const GSDrawRows::AlphaRange& rt_alpha, DATEO
 					m_conf.ps.blend_factor_in_alpha = 1;
 				}
 
-				blend.dst = GSDevice::INV_SRC_ALPHA;
+				// Read blend_mix3 here, not blend.dst: the mix branches above may have rewritten it.
+				blend.dst = blend_mix3 ? GSDevice::SRC_ALPHA : GSDevice::INV_SRC_ALPHA;
 			}
 
 			// Elide DSB colour output if not used by dest or alpha test.
