@@ -17,6 +17,13 @@
 #include <atomic>
 #include <cmath>
 
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
+
+// Bench telemetry: the image count of the last swap chain made (PerformanceMetrics, ARMSX2PERF).
+std::atomic<int> g_bench_vk_images{0};
+
 #if defined(VK_USE_PLATFORM_XLIB_KHR)
 #include <X11/Xlib.h>
 #endif
@@ -819,9 +826,22 @@ bool VKSwapChain::CreateSwapChain()
 		desired_image_count = std::max(desired_image_count, surface_capabilities.minImageCount + extra);
 	}
 
+#if defined(__ANDROID__)
+	// Bench switch: adb shell setprop debug.armsx2.vkimages <2-4> asks for that many images (still within the
+	// surface's limits). GSDeviceVK rebuilds the swap chain when the property changes.
+	{
+		char value[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.vkimages", value) > 0 && value[0] >= '2' && value[0] <= '4')
+			desired_image_count = static_cast<u32>(value[0] - '0');
+	}
+#endif
+
 	u32 image_count = std::clamp<u32>(
 		desired_image_count, surface_capabilities.minImageCount,
 		(surface_capabilities.maxImageCount == 0) ? std::numeric_limits<u32>::max() : surface_capabilities.maxImageCount);
+	g_bench_vk_images.store(static_cast<int>(image_count), std::memory_order_relaxed);
+	Console.WriteLn("VK: swap chain with %u images (min %u, max %u), present mode %s", image_count,
+		surface_capabilities.minImageCount, surface_capabilities.maxImageCount, PresentModeToString(m_present_mode));
 
 	// How many images may be acquired BEYOND the one being presented. Zero is normal and simply
 	// means frame generation cannot run on this surface.

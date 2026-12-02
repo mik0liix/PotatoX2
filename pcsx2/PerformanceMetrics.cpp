@@ -318,6 +318,7 @@ static u64 s_accumulated_gpu_ps_invocations = 0;
 extern int g_android_affinity_mode;
 extern std::atomic<u64> g_bench_gs_present_wait_ns;
 extern std::atomic<int> g_bench_vk_present_thread;
+extern std::atomic<int> g_bench_vk_images;
 
 // Perf log file for devices that cannot reach adb (a handheld played away from the PC): the bench line of every
 // update window, plus each core's clock, gathered here for the app to append to a file in Documents
@@ -644,12 +645,12 @@ void PerformanceMetrics::Update(bool gs_register_write, bool fb_blit, bool is_sk
 		std::snprintf(line, sizeof(line),
 			"fps=%.2f vps=%.2f ft_min=%.2f ft_avg=%.2f ft_max=%.2f ee_ms=%.3f gs_ms=%.3f gsb_ms=%.3f vu_ms=%.3f iop_ms=%.3f "
 			"gpu_ms=%.3f ee_pct=%.1f gs_pct=%.1f vu_pct=%.1f iop_pct=%.1f iopwait_us=%.1f iopwaits=%.2f ee_gswait_ms=%.3f ee_vuwait_ms=%.3f "
-			"gs_present_ms=%.3f vkpt=%d affinity=%d adpf=%.2f frame=%llu",
+			"gs_present_ms=%.3f vkpt=%d vkimg=%d affinity=%d adpf=%.2f frame=%llu",
 			s_internal_fps, s_fps, s_minimum_frame_time, s_average_frame_time, s_maximum_frame_time, s_cpu_thread_time,
 			s_gs_thread_time, s_gs_back_thread_time, s_vu_thread_time, s_iop_thread_time, s_average_gpu_time,
 			s_cpu_thread_usage, s_gs_thread_usage, s_vu_thread_usage, s_iop_thread_usage, iop_wait_us, iop_waits,
 			ee_gswait_ms, ee_vuwait_ms, gs_present_ms, g_bench_vk_present_thread.load(std::memory_order_relaxed),
-			g_android_affinity_mode, adpf_headroom, static_cast<unsigned long long>(s_frame_number));
+			g_bench_vk_images.load(std::memory_order_relaxed), g_android_affinity_mode, adpf_headroom, static_cast<unsigned long long>(s_frame_number));
 		__android_log_print(ANDROID_LOG_INFO, "ARMSX2PERF", "%s", line);
 		PerfFileAppendWindow(line);
 	}

@@ -1865,6 +1865,19 @@ bool GSDeviceVK::UsePresentThread()
 		m_present_thread_override = -1;
 		if (__system_property_get("debug.armsx2.vkpresent", value) > 0 && (value[0] == '0' || value[0] == '1'))
 			m_present_thread_override = value[0] - '0';
+
+		// debug.armsx2.vkimages (VKSwapChain::CreateSwapChain) is read when the swap chain is made: rebuild it when
+		// the property changes, through the resize path the next BeginPresent takes.
+		static std::string s_last_images;
+		char images[PROP_VALUE_MAX] = {};
+		__system_property_get("debug.armsx2.vkimages", images);
+		if (s_last_images != images)
+		{
+			const bool first = s_last_images.empty() && images[0] == '\0';
+			s_last_images = images;
+			if (!first)
+				m_resize_requested = true;
+		}
 	}
 	const bool use = (m_present_thread_override >= 0) ? (m_present_thread_override == 1) : m_present_thread_auto;
 	g_bench_vk_present_thread.store(use ? 1 : 0, std::memory_order_relaxed);
