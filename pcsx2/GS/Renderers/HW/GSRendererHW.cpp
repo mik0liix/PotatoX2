@@ -26,6 +26,7 @@
 #include "common/BitUtils.h"
 #include "common/StringUtil.h"
 #include <bit>
+#include <bitset>
 #include <limits>
 
 using PS_ATST  = GSShader::PS_ATST;
@@ -14404,6 +14405,55 @@ void GSRendererHW::ClearGSLocalMemory(const GSOffset& off, const GSVector4i& r, 
 	g_texture_cache->BeforeLocalMemoryWrite(off, r,
 		GSLocalMemory::m_psm[off.psm()].depth || (m_cached_ctx.FRAME.FBMSK & 0x00FFFFFFu) == 0);
 
+	// A clear repeated with the same parameters onto pages nobody has written since it last ran stores exactly
+	// what they already hold: every path below writes (old & mask) | fill with no fill bit under the mask, which
+	// is idempotent. Games clear the same depth and colour buffers every frame, and the masked clears read every
+	// word they write - a megabyte of memory-bound read-modify-write per buffer, which costs an in-order little
+	// core (Cortex-A55) far more than the profile on a big core shows. Every store into local memory stamps its
+	// pages (GSLocalMemory write stamps; a savestate load stamps them all), so "nobody wrote" is exact. Skipped
+	// whole: no stores, no new marks (the bytes do not change, so no reader's result goes stale), no fill notes
+	// (the earlier run made them for the same bytes).
+	struct ClearMemo
+	{
+		const GSLocalMemory* mem = nullptr;
+		u32 mem_id = 0, bp = 0, bw = 0, off_psm = 0, fbw = 0, fbmsk = 0, color = 0;
+		GSVector4i r = GSVector4i::zero();
+		u64 seq = 0;
+		std::bitset<GS_MAX_PAGES> pages;
+		bool valid = false;
+	};
+	// A frame clears several buffers (depth, colour, ...), so a few clears are remembered. One clear's stores stamp
+	// the pages of any other remembered clear they overlap, which is what keeps the entries independent.
+	static constexpr u32 kClearMemos = 4;
+	static ClearMemo s_clear_memos[kClearMemos]; // the thread that executes draws only, like local memory itself
+	static u32 s_clear_memo_next = 0;
+	const auto same_clear = [&](const ClearMemo& m) {
+		return m.valid && m.mem == &m_mem && m.mem_id == m_mem.Id() && m.bp == off.bp() && m.bw == off.bw() &&
+		       m.off_psm == off.psm() && m.fbw == m_cached_ctx.FRAME.FBW && m.fbmsk == m_cached_ctx.FRAME.FBMSK &&
+		       m.color == vert_color && m.r.eq(r);
+	};
+	ClearMemo* slot = nullptr;
+	for (ClearMemo& m : s_clear_memos)
+	{
+		if (!same_clear(m))
+			continue;
+		bool untouched = true;
+		for (u32 page = 0; page < GS_MAX_PAGES && untouched; page++)
+			untouched = !m.pages[page] || m_mem.PageStamp(page) <= m.seq;
+		if (untouched)
+		{
+			return;
+		}
+		slot = &m; // same clear, pages written since: run it and remember it in the same place
+		break;
+	}
+	if (!slot)
+	{
+		slot = &s_clear_memos[s_clear_memo_next];
+		s_clear_memo_next = (s_clear_memo_next + 1) % kClearMemos;
+	}
+	slot->valid = false;
+
 	const int left = r.left;
 	const int right = r.right;
 	const int bottom = r.bottom;
@@ -14423,6 +14473,14 @@ void GSRendererHW::ClearGSLocalMemory(const GSOffset& off, const GSVector4i& r, 
 	u32 filled_first_page = 0, filled_rows = 0, filled_word = 0;
 	bool filled_constant = false;
 
+	// The fast path's page rows, for the clear memo at the end.
+	u32 memo_fast_first_page = 0, memo_fast_rows = 0;
+	const auto mark_fast_row = [&](u32 current_page) {
+		if (memo_fast_rows++ == 0)
+			memo_fast_first_page = current_page;
+		m_mem.MarkPageRangeWritten(current_page, pages_wide);
+	};
+
 	if (left == 0 && top == 0 && (right & (pgs.x - 1)) == 0 && pages_wide <= fbw)
 	{
 		const u32 pixels_per_page = pgs.x * pgs.y;
@@ -14440,7 +14498,7 @@ void GSRendererHW::ClearGSLocalMemory(const GSOffset& off, const GSVector4i& r, 
 			for (u32 current_page = off.bp() >> 5; top < page_aligned_bottom; top += pgs.y, current_page += fbw, filled_rows++)
 			{
 				current_page &= (GS_MAX_PAGES - 1);
-				m_mem.MarkPageRangeWritten(current_page, pages_wide);
+				mark_fast_row(current_page);
 				GSVector4i* ptr = reinterpret_cast<GSVector4i*>(m_mem.vm8() + current_page * GS_PAGE_SIZE);
 				GSVector4i* const ptr_end = ptr + iterations_per_page;
 				if (drawing_mask)
@@ -14470,7 +14528,7 @@ void GSRendererHW::ClearGSLocalMemory(const GSOffset& off, const GSVector4i& r, 
 			for (u32 current_page = off.bp() >> 5; top < page_aligned_bottom; top += pgs.y, current_page += fbw)
 			{
 				current_page &= (GS_MAX_PAGES - 1);
-				m_mem.MarkPageRangeWritten(current_page, pages_wide);
+				mark_fast_row(current_page);
 				GSVector4i* ptr = reinterpret_cast<GSVector4i*>(m_mem.vm8() + current_page * GS_PAGE_SIZE);
 				GSVector4i* const ptr_end = ptr + iterations_per_page;
 #if defined(__clang__)
@@ -14499,7 +14557,7 @@ void GSRendererHW::ClearGSLocalMemory(const GSOffset& off, const GSVector4i& r, 
 			for (u32 current_page = off.bp() >> 5; top < page_aligned_bottom; top += pgs.y, current_page += fbw, filled_rows++)
 			{
 				current_page &= (GS_MAX_PAGES - 1);
-				m_mem.MarkPageRangeWritten(current_page, pages_wide);
+				mark_fast_row(current_page);
 				GSVector4i* ptr = reinterpret_cast<GSVector4i*>(m_mem.vm8() + current_page * GS_PAGE_SIZE);
 				GSVector4i* const ptr_end = ptr + iterations_per_page;
 				if (converted_mask)
@@ -14574,6 +14632,31 @@ void GSRendererHW::ClearGSLocalMemory(const GSOffset& off, const GSVector4i& r, 
 	{
 		for (u32 row = 0; row < filled_rows; row++)
 			g_texture_cache->NoteBlocksFilled(m_mem, filled_first_page + row * fbw, pages_wide, filled_word);
+	}
+
+	// Remember this clear for the skip above: its parameters, the pages it stored to (the fast path's page rows
+	// and the rectangle's own pages, which is also what was marked), and the write step after its marks.
+	if (GSLocalMemory::HasPageSet(r))
+	{
+		ClearMemo& m = *slot;
+		m.pages.reset();
+		for (u32 row = 0, page = memo_fast_first_page; row < memo_fast_rows; row++, page += fbw)
+		{
+			for (u32 i = 0; i < pages_wide; i++)
+				m.pages.set((page + i) & (GS_MAX_PAGES - 1));
+		}
+		off.loopPages(r, [&m](u32 page) { m.pages.set(page & (GS_MAX_PAGES - 1)); });
+		m.mem = &m_mem;
+		m.mem_id = m_mem.Id();
+		m.bp = off.bp();
+		m.bw = off.bw();
+		m.off_psm = off.psm();
+		m.fbw = m_cached_ctx.FRAME.FBW;
+		m.fbmsk = m_cached_ctx.FRAME.FBMSK;
+		m.color = vert_color;
+		m.r = r;
+		m.seq = m_mem.WriteSeq();
+		m.valid = true;
 	}
 }
 
