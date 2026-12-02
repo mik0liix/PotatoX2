@@ -9909,6 +9909,27 @@ void GSRendererHW::EmulateBlending(const GSDrawRows::AlphaRange& rt_alpha, DATEO
 					m_conf.ps.fbmask, blend_ad_alpha_masked, blend.src, blend.dst, m_conf.ps.shuffle,
 					static_cast<u32>(m_conf.ps.afail), alpha_c0_high_min_one, alpha_c1_high_min_one, alpha_c2_high_one,
 					m_index->tail / 3, GetAlphaMinMax().min, GetAlphaMinMax().max);
+#ifdef __ANDROID__
+				// The same, kept in a file: logcat on some ROMs rotates within a minute.
+				if (FILE* f = std::fopen("/sdcard/Android/data/com.armsx2/files/swb.txt", "a"))
+				{
+					std::fprintf(f, "SWB#%u abcd=%u%u%u%u wa=%d mix=%d%d%d rew=%d spoken=%d road=%d isA=%d fits=%d rides=%d apass=%d acc=%d "
+						"dok=%d o12=%d texfb=%d haz=%d lop=%u date=%d fbmask=%u shuf=%u afail=%u atest=%u ATST=%u AFAIL=%u AREF=%u "
+						"ztst=%u zwe=%d wrgba=%x fmt=%u fba=%u pabe=%d c=%u src=%u dst=%u prim=%u overlap=%d minA=%d maxA=%d\n",
+						g_bench_swblend_shape, m_conf.ps.blend_a, m_conf.ps.blend_b, m_conf.ps.blend_c, m_conf.ps.blend_d,
+						m_conf.colormask.wa, blend_mix1, blend_mix2, blend_mix3, blend_mix1_rewrites_src1, alpha_output_spoken_for,
+						blend_mix_factor_road, blend_mix_factor_is_alpha, blend_mix_factor_fits_dst_alpha,
+						blend_mix_factor_rides_masked_alpha, blend_mix_factor_alpha_pass, accumulation_without_dual_source,
+						depth_ok_for_second_pass, over_one_two_pass, m_conf.ps.tex_is_fb, static_cast<int>(m_conf.tex_hazard),
+						static_cast<u32>(m_conf.colormask.logic_op), date_options.enabled ? 1 : 0, m_conf.ps.fbmask, m_conf.ps.shuffle,
+						static_cast<u32>(m_conf.ps.afail), static_cast<u32>(m_conf.alpha_test), m_cached_ctx.TEST.ATST,
+						m_cached_ctx.TEST.AFAIL, m_cached_ctx.TEST.AREF, static_cast<u32>(m_conf.depth.ztst), m_conf.depth.zwe ? 1 : 0,
+						m_conf.colormask.wrgba, m_conf.ps.dst_fmt, m_context->FBA.FBA, PABE, m_conf.ps.blend_c, blend.src, blend.dst,
+						static_cast<u32>(m_vt.m_primclass), static_cast<int>(m_prim_overlap), GetAlphaMinMax().min,
+						GetAlphaMinMax().max);
+					std::fclose(f);
+				}
+#endif
 			}
 		}
 	}
