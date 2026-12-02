@@ -53,6 +53,7 @@
 #include "VMManager.h"
 
 #if defined(__ANDROID__)
+#include "GS/GS.h"
 #include <sys/system_properties.h>
 extern int g_android_affinity_mode;
 #endif
@@ -4013,6 +4014,28 @@ void VMManager::Internal::VSyncOnCPUThread()
 				g_android_affinity_mode = target;
 				Console.WriteLn("Bench: affinity mode %d", target);
 				SetEmuThreadAffinities();
+			}
+
+			// Bench capture (adb shell setprop debug.armsx2.snap <value>), taken when the value changes:
+			// "d..." saves a one-frame GS dump, "p<name>" the rendered frame as snaps/bench_<name>.png. For
+			// replaying one dump on several builds and comparing the frames pixel by pixel.
+			static std::string s_last_snap;
+			char snap[PROP_VALUE_MAX] = {};
+			__system_property_get("debug.armsx2.snap", snap);
+			if (s_last_snap != snap)
+			{
+				s_last_snap = snap;
+				if (snap[0] == 'd')
+				{
+					Console.WriteLn("Bench: GS dump");
+					MTGS::RunOnGSThread([]() { GSQueueSnapshot(std::string(), 1); });
+				}
+				else if (snap[0] == 'p' && snap[1] != '\0')
+				{
+					std::string path = Path::Combine(EmuFolders::Snapshots, fmt::format("bench_{}.png", snap + 1));
+					Console.WriteLn("Bench: frame to %s", path.c_str());
+					MTGS::RunOnGSThread([path = std::move(path)]() { GSQueueSnapshot(path, 0); });
+				}
 			}
 		}
 	}
