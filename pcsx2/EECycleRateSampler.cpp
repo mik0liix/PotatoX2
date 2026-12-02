@@ -511,13 +511,23 @@ EECycleRateWindowSample EECycleRateSampler::BuildWindowSample(const WindowInputs
 	return out;
 }
 
+// Bench diagnostics (read by PerformanceMetrics' ARMSX2PERF line): why wait sites were not timed.
+std::atomic<u64> g_bench_wait_calls{0}, g_bench_wait_off{0}, g_bench_wait_notcpu{0};
+
 u64 EECycleRateSampler::BeginWait()
 {
+	g_bench_wait_calls.fetch_add(1, std::memory_order_relaxed);
 	if (!s_measuring_waits.load(std::memory_order_relaxed))
+	{
+		g_bench_wait_off.fetch_add(1, std::memory_order_relaxed);
 		return 0;
+	}
 
 	if (!VMManager::Internal::IsOnCPUThread())
+	{
+		g_bench_wait_notcpu.fetch_add(1, std::memory_order_relaxed);
 		return 0;
+	}
 
 	return GetCPUTicks();
 }

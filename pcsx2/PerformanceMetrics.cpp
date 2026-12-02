@@ -28,6 +28,16 @@
 #include <dlfcn.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <android/log.h>
+#include "IopThread/IopThreadVm.h"
+#include "EECycleRateSampler.h"
+// Bench telemetry: the EE thread's waits on the GS and VU1 threads, published by the CPU thread at
+// every frame end (the tally is CPU-thread owned) and read by the GS thread in Update().
+static std::atomic<u64> s_bench_ee_gs_wait_ticks{0};
+static std::atomic<u64> s_bench_ee_vu_wait_ticks{0};
+static std::atomic<u64> s_bench_tally_frames{0};
+static std::atomic<int> s_bench_tally_ok{-1}; // -1 never asked, 0 GetTally refused, 1 got it
+extern std::atomic<u64> g_bench_wait_calls, g_bench_wait_off, g_bench_wait_notcpu; // EECycleRateSampler.cpp
 #endif
 
 static const float UPDATE_INTERVAL = 0.5f;
@@ -165,13 +175,61 @@ static bool s_adpf_paused = false; // reporting suspended (unlimited/vsync/inter
 static int64_t s_adpf_target_ns = 0;
 static int64_t s_adpf_work_accum_ns = 0; // this frame's segments closed so far; -1 = frame incomplete, skip it
 
-// The frame deadline in ns: emulated refresh scaled by the limiter's target speed, so turbo /
+// Headroom-adaptive deadline. Reporting the whole frame period as the target tells the governor it
+// may slow the cores until the EE's work fills the frame; on a MediaTek power HAL (POCO X8 Pro,
+// MT6899, mtkpower ADPF) that is exactly what happened: cpu7 fell from 2.34 to 1.68 GHz, EE cost
+// rose 10.0 -> 12.2 ms/frame and windows with a >20 ms frame went 12% -> 48%. Emulation load is
+// bursty, so the governor must keep slack for the heavier frames. The target is therefore a
+// fraction of the period, and that fraction adapts: a hitch (a frame over 125% of the period)
+// takes 0.10 off at once, and every 4 s without one gives 0.03 back, so a device that copes is
+// let down to lower clocks (less heat) and one that does not is held up.
+static constexpr float kAdpfHeadroomInit = 0.70f;
+static constexpr float kAdpfHeadroomMin = 0.45f;
+static constexpr float kAdpfHeadroomMax = 0.90f;
+static constexpr float kAdpfHeadroomHitchStep = 0.10f;
+static constexpr float kAdpfHeadroomRelaxStep = 0.03f;
+static constexpr u32 kAdpfHeadroomCalmWindows = 8; // update windows (0.5 s each) without a hitch
+static std::atomic<float> s_adpf_headroom{kAdpfHeadroomInit};
+static u32 s_adpf_calm_windows = 0;
+
+// The frame period in ns: emulated refresh scaled by the limiter's target speed, so turbo /
 // slow-motion move the deadline correctly. Returns 0 when there is no finite deadline (Unlimited,
 // GetTargetSpeed()==0), so the caller pauses ADPF rather than feeding a bogus/inf target.
-static int64_t AdpfTargetNs()
+static int64_t AdpfFramePeriodNs()
 {
 	const double fps = VMManager::GetFrameRate() * static_cast<double>(VMManager::GetTargetSpeed());
 	return (fps > 1.0) ? static_cast<int64_t>(1.0e9 / fps) : 0;
+}
+
+// The deadline handed to ADPF: the period scaled by the current headroom fraction.
+static int64_t AdpfTargetNs()
+{
+	const int64_t period = AdpfFramePeriodNs();
+	return static_cast<int64_t>(static_cast<double>(period) * s_adpf_headroom.load(std::memory_order_relaxed));
+}
+
+// Called once per metrics window (GS thread) with that window's worst frame time.
+static void AdpfUpdateHeadroom(float max_frame_ms)
+{
+	std::lock_guard<std::mutex> lock(s_adpf_mutex);
+	if (!s_adpf_enabled || !s_adpf_session)
+		return;
+	const int64_t period = AdpfFramePeriodNs();
+	if (period <= 0)
+		return;
+	const float budget_ms = static_cast<float>(period) / 1.0e6f;
+	float h = s_adpf_headroom.load(std::memory_order_relaxed);
+	if (max_frame_ms > budget_ms * 1.25f)
+	{
+		h = std::max(kAdpfHeadroomMin, h - kAdpfHeadroomHitchStep);
+		s_adpf_calm_windows = 0;
+	}
+	else if (++s_adpf_calm_windows >= kAdpfHeadroomCalmWindows)
+	{
+		h = std::min(kAdpfHeadroomMax, h + kAdpfHeadroomRelaxStep);
+		s_adpf_calm_windows = 0;
+	}
+	s_adpf_headroom.store(h, std::memory_order_relaxed);
 }
 
 // Must hold s_adpf_mutex. Creates the session once a perf thread has registered and a finite
@@ -447,6 +505,59 @@ void PerformanceMetrics::Update(bool gs_register_write, bool fb_blit, bool is_sk
 		thread.time = static_cast<double>(delta) * time_divider;
 	}
 
+#if defined(__ANDROID__)
+	// Bench telemetry: one machine-readable logcat line per update window (tag ARMSX2PERF), read over adb by
+	// tools/perfcap. Per-frame costs in ms are device-independent enough to compare builds; the IOP wait is how
+	// long the EE thread stalled per frame waiting for the IOP thread to catch up (lag spins + emulation holds).
+	AdpfUpdateHeadroom(s_maximum_frame_time);
+	{
+		static IopThread::Stats s_bench_last_iop = {};
+		double iop_wait_us = 0.0, iop_waits = 0.0;
+		// EE wall time per frame spent waiting on the GS thread and the VU1 thread (spins and sleeps).
+		double ee_gswait_ms = 0.0, ee_vuwait_ms = 0.0;
+		{
+			static u64 s_last_gs_wait = 0, s_last_vu_wait = 0;
+			const u64 gs_w = s_bench_ee_gs_wait_ticks.load(std::memory_order_relaxed);
+			const u64 vu_w = s_bench_ee_vu_wait_ticks.load(std::memory_order_relaxed);
+			const double ms_per_tick = 1000.0 / static_cast<double>(GetTickFrequency());
+			const double f = std::max<double>(s_frames_since_last_update, 1.0);
+			ee_gswait_ms = static_cast<double>(gs_w >= s_last_gs_wait ? gs_w - s_last_gs_wait : gs_w) * ms_per_tick / f;
+			ee_vuwait_ms = static_cast<double>(vu_w >= s_last_vu_wait ? vu_w - s_last_vu_wait : vu_w) * ms_per_tick / f;
+			s_last_gs_wait = gs_w;
+			s_last_vu_wait = vu_w;
+		}
+		double adpf_headroom = 0.0; // 0 = no ADPF session; otherwise the deadline as a fraction of the frame
+		{
+			std::lock_guard<std::mutex> lock(s_adpf_mutex);
+			if (s_adpf_enabled && s_adpf_session)
+				adpf_headroom = s_adpf_headroom.load(std::memory_order_relaxed);
+		}
+		if (HasIOPThread())
+		{
+			const IopThread::Stats now = IopThread::GetStats();
+			const double f = std::max<double>(s_frames_since_last_update, 1.0);
+			const auto d = [](u64 a, u64 b) { return static_cast<double>(a >= b ? a - b : a); };
+			iop_wait_us = (d(now.lag_stall_ns, s_bench_last_iop.lag_stall_ns) +
+							  d(now.emu_hold_stall_ns, s_bench_last_iop.emu_hold_stall_ns)) / 1000.0 / f;
+			iop_waits = (d(now.lag_spins, s_bench_last_iop.lag_spins) + d(now.emu_hold_requests, s_bench_last_iop.emu_hold_requests)) / f;
+			s_bench_last_iop = now;
+		}
+		__android_log_print(ANDROID_LOG_INFO, "ARMSX2PERF",
+			"fps=%.2f vps=%.2f ft_min=%.2f ft_avg=%.2f ft_max=%.2f ee_ms=%.3f gs_ms=%.3f gsb_ms=%.3f vu_ms=%.3f iop_ms=%.3f "
+			"gpu_ms=%.3f ee_pct=%.1f gs_pct=%.1f vu_pct=%.1f iop_pct=%.1f iopwait_us=%.1f iopwaits=%.2f ee_gswait_ms=%.3f ee_vuwait_ms=%.3f adpf=%.2f frame=%llu "
+			"dbg_tally=%d dbg_tframes=%llu dbg_wcalls=%llu dbg_woff=%llu dbg_wnotcpu=%llu",
+			s_internal_fps, s_fps, s_minimum_frame_time, s_average_frame_time, s_maximum_frame_time, s_cpu_thread_time,
+			s_gs_thread_time, s_gs_back_thread_time, s_vu_thread_time, s_iop_thread_time, s_average_gpu_time,
+			s_cpu_thread_usage, s_gs_thread_usage, s_vu_thread_usage, s_iop_thread_usage, iop_wait_us, iop_waits,
+			ee_gswait_ms, ee_vuwait_ms, adpf_headroom, static_cast<unsigned long long>(s_frame_number),
+			s_bench_tally_ok.load(std::memory_order_relaxed),
+			static_cast<unsigned long long>(s_bench_tally_frames.load(std::memory_order_relaxed)),
+			static_cast<unsigned long long>(g_bench_wait_calls.load(std::memory_order_relaxed)),
+			static_cast<unsigned long long>(g_bench_wait_off.load(std::memory_order_relaxed)),
+			static_cast<unsigned long long>(g_bench_wait_notcpu.load(std::memory_order_relaxed)));
+	}
+#endif
+
 	// Rolling perf log (uses this window's frame count before it resets).
 	s_log_accum_time += time;
 	s_log_accum_frames += s_frames_since_last_update;
@@ -588,6 +699,8 @@ void PerformanceMetrics::AdpfShutdown()
 	s_adpf_tids.clear();
 	s_adpf_create_failed = false;
 	s_adpf_work_accum_ns = 0;
+	s_adpf_headroom.store(kAdpfHeadroomInit, std::memory_order_relaxed);
+	s_adpf_calm_windows = 0;
 #endif
 	s_frame_work_start = 0;
 }
@@ -633,7 +746,9 @@ static void AdpfEndWorkSegment(bool segment_open, u64 segment_ticks, bool frame_
 	}
 	// Drop absurd outliers (savestate load, renderer recreation, debugger stall): a period several
 	// times the deadline is not a real frame and would spam a spurious max-frequency demand.
-	if (work_ns <= 0 || (s_adpf_target_ns > 0 && work_ns > s_adpf_target_ns * 4))
+	// (Measured against the frame period, not the headroom-scaled target.)
+	const int64_t period_ns = AdpfFramePeriodNs();
+	if (work_ns <= 0 || (period_ns > 0 && work_ns > period_ns * 4))
 		return;
 	if (s_adpf_paused)
 	{
@@ -659,6 +774,20 @@ u64 PerformanceMetrics::OnFrameWorkSegmentComplete(u64 now_ticks, bool frame_end
 
 #if defined(__ANDROID__)
 	AdpfEndWorkSegment(segment_open, segment_ticks, frame_end);
+	if (frame_end)
+	{
+		// Idempotent; re-asserted every frame because auto-tune may switch its own request off.
+		EECycleRateSampler::RequestTally(true);
+		EECycleRateTally tally;
+		const bool got = EECycleRateSampler::GetTally(&tally);
+		s_bench_tally_ok.store(got ? 1 : 0, std::memory_order_relaxed);
+		if (got)
+		{
+			s_bench_ee_gs_wait_ticks.store(tally.gs_wait_ticks, std::memory_order_relaxed);
+			s_bench_ee_vu_wait_ticks.store(tally.vu1_wait_ticks, std::memory_order_relaxed);
+			s_bench_tally_frames.store(tally.frames, std::memory_order_relaxed);
+		}
+	}
 #else
 	(void)frame_end;
 #endif

@@ -3235,6 +3235,20 @@ void VMManager::Internal::Throttle(bool vsync_start)
 		return;
 	}
 
+#if defined(__ANDROID__)
+	// Sleep to within a short margin of the deadline and spin only that margin. The whole-millisecond
+	// sleep below leaves 1-2 ms of spin at every one of the two waits per frame; profiled on a
+	// Dimensity (POCO X8 Pro, GoW2) that spin was 11.7% of the EE thread's samples, a big core held
+	// at full clock doing nothing, which costs power and heat (and so thermal throttling) on a phone.
+	// clock_nanosleep on Linux wakes a foreground thread within tens of microseconds; the margin
+	// keeps the frame deadline as exact as before.
+	{
+		constexpr u64 kSpinMarginUs = 300;
+		const u64 margin = (GetTickFrequency() * kSpinMarginUs) / 1000000;
+		if (uExpectedEnd > GetCPUTicks() + margin)
+			Threading::SleepUntil(uExpectedEnd - margin);
+	}
+#else
 	// Conversion of delta from CPU ticks to milliseconds; a tick's time value is
 	// host-defined, so this has to divide by GetTickFrequency() rather than scale by a constant.
 	const s32 msec = static_cast<s32>((sDeltaTime * -1000) / static_cast<s64>(GetTickFrequency()));
@@ -3246,6 +3260,7 @@ void VMManager::Internal::Throttle(bool vsync_start)
 	{
 		Threading::Sleep(msec - 1);
 	}
+#endif
 
 	// Conversion to milliseconds loses some precision; after sleeping off whole milliseconds,
 	// spin the thread without sleeping until we finally reach our expected end time. Hint the
