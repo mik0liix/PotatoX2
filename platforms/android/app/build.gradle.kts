@@ -7,8 +7,15 @@ plugins {
     alias(libs.plugins.compose.compiler)
 }
 
-val armsx2Pgo = providers.gradleProperty("armsx2.pgo").orElse("none") // none | generate | optimize
-val armsx2PgoProfile = providers.gradleProperty("armsx2.pgoProfile").orElse("") // abs path to merged .profdata (optimize)
+// Fork default: build with the profile the repo carries (pgo/armsx2.profdata, kept current upstream)
+// whenever it is present. A/B on a Dimensity (GoW2, same savestate, alternating runs): EE thread
+// 9.12 -> 8.69 ms/frame (-4.7%) with lower average big-core clocks on the PGO runs. -Parmsx2.pgo=none
+// still builds without it.
+val armsx2RepoProfile = rootProject.file("pgo/armsx2.profdata")
+val armsx2Pgo = providers.gradleProperty("armsx2.pgo")
+    .orElse(if (armsx2RepoProfile.isFile) "optimize" else "none") // none | generate | optimize
+val armsx2PgoProfile = providers.gradleProperty("armsx2.pgoProfile")
+    .orElse(if (armsx2RepoProfile.isFile) armsx2RepoProfile.absolutePath.replace('\\', '/') else "") // abs path to merged .profdata (optimize)
 // --- build target (baseline vs v8.2) -------------------------------------------------------
 // Two artifacts ship per release. The defaults here ARE the baseline build, so an unqualified
 // gradle invocation keeps producing exactly what it always did; the v8.2 target sets all three.
