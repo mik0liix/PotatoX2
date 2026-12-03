@@ -14528,6 +14528,11 @@ static __fi GSVector4i KeepMaskedBits(const GSVector4i& old, const GSVector4i& m
 #endif
 }
 
+// ClearGSLocalMemory: skipped, rerun (pages written), new, rerun written only by clears, rerun written by other
+std::atomic<u64> g_bench_clear_memo[5] = {};
+static std::array<std::array<u64, 2>, 64> g_bench_clear_seq = {}; // write-seq ranges of recent clears
+static u32 g_bench_clear_seq_next = 0;
+
 void GSRendererHW::ClearGSLocalMemory(const GSOffset& off, const GSVector4i& r, u32 vert_color)
 {
 	GL_INS("HW: ClearGSLocalMemory(): %08X %d,%d => %d,%d @ BP %x BW %u %s", vert_color, r.x, r.y, r.z, r.w, off.bp(),
@@ -14563,9 +14568,13 @@ void GSRendererHW::ClearGSLocalMemory(const GSOffset& off, const GSVector4i& r, 
 	static constexpr u32 kClearMemos = 4;
 	static ClearMemo s_clear_memos[kClearMemos]; // the thread that executes draws only, like local memory itself
 	static u32 s_clear_memo_next = 0;
+	// The mask as the stores below see it: a depth format ignores FBMSK (drawing_mask is zero, and the format
+	// choice and BeforeLocalMemoryWrite above do not read it for depth either). God of War II clears its depth
+	// buffer to zero with FBMSK 0 and again with FBMSK FFFFFFFF in the same frame: the same bytes, so one memo.
+	const u32 memo_fbmsk = GSLocalMemory::m_psm[off.psm()].depth ? 0u : m_cached_ctx.FRAME.FBMSK;
 	const auto same_clear = [&](const ClearMemo& m) {
 		return m.valid && m.mem == &m_mem && m.mem_id == m_mem.Id() && m.bp == off.bp() && m.bw == off.bw() &&
-		       m.off_psm == off.psm() && m.fbw == m_cached_ctx.FRAME.FBW && m.fbmsk == m_cached_ctx.FRAME.FBMSK &&
+		       m.off_psm == off.psm() && m.fbw == m_cached_ctx.FRAME.FBW && m.fbmsk == memo_fbmsk &&
 		       m.color == vert_color && m.r.eq(r);
 	};
 	ClearMemo* slot = nullptr;
@@ -14578,11 +14587,30 @@ void GSRendererHW::ClearGSLocalMemory(const GSOffset& off, const GSVector4i& r, 
 			untouched = !m.pages[page] || m_mem.PageStamp(page) <= m.seq;
 		if (untouched)
 		{
+			g_bench_clear_memo[0].fetch_add(1, std::memory_order_relaxed);
 			return;
 		}
 		slot = &m; // same clear, pages written since: run it and remember it in the same place
+		{
+			// Bench: were the pages written only by other clears ([3]) or by something else ([4])?
+			bool other = false;
+			for (u32 page = 0; page < GS_MAX_PAGES && !other; page++)
+			{
+				const u64 st = m_mem.PageStamp(page);
+				if (!m.pages[page] || st <= m.seq)
+					continue;
+				bool by_clear = false;
+				for (const auto& cr : g_bench_clear_seq)
+					by_clear |= st >= cr[0] && st <= cr[1];
+				other = !by_clear;
+			}
+			g_bench_clear_memo[other ? 4 : 3].fetch_add(1, std::memory_order_relaxed);
+		}
 		break;
 	}
+	// Bench: [1] runs whose clear matched a remembered one (pages written since), [2] runs with no match.
+	g_bench_clear_memo[slot ? 1 : 2].fetch_add(1, std::memory_order_relaxed);
+	const u64 bench_seq0 = m_mem.WriteSeq();
 	if (!slot)
 	{
 		slot = &s_clear_memos[s_clear_memo_next];
@@ -14788,12 +14816,13 @@ void GSRendererHW::ClearGSLocalMemory(const GSOffset& off, const GSVector4i& r, 
 		m.bw = off.bw();
 		m.off_psm = off.psm();
 		m.fbw = m_cached_ctx.FRAME.FBW;
-		m.fbmsk = m_cached_ctx.FRAME.FBMSK;
+		m.fbmsk = memo_fbmsk;
 		m.color = vert_color;
 		m.r = r;
 		m.seq = m_mem.WriteSeq();
 		m.valid = true;
 	}
+	g_bench_clear_seq[g_bench_clear_seq_next++ % std::size(g_bench_clear_seq)] = {bench_seq0 + 1, m_mem.WriteSeq()};
 }
 
 bool GSRendererHW::OI_BlitFMV(GSTextureCache::Target* _rt, GSTextureCache::Source* tex, const GSVector4i& r_draw)

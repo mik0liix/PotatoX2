@@ -325,6 +325,7 @@ extern std::atomic<u64> g_bench_split_prims[7];
 extern std::atomic<u64> g_bench_split_draws[7];
 extern std::atomic<u64> g_bench_swblend_bits[14];
 extern std::atomic<u64> g_bench_shape_groups[49];
+extern std::atomic<u64> g_bench_clear_memo[5];
 
 // Perf log file for devices that cannot reach adb (a handheld played away from the PC): the bench line of every
 // update window, plus each core's clock, gathered here for the app to append to a file in Documents
@@ -692,6 +693,15 @@ void PerformanceMetrics::Update(bool gs_register_write, bool fb_blit, bool is_sk
 				s_last_s[i] = s;
 				if (per >= 1.0 && pos < static_cast<int>(sizeof(split)) - 16)
 					pos += std::snprintf(split + pos, sizeof(split) - pos, "%d:%.0f,", i, per);
+			}
+			// ClearGSLocalMemory per frame: skipped by the memo / rerun after page writes / no memo match.
+			static u64 s_last_c[5] = {};
+			pos += std::snprintf(split + pos, sizeof(split) - pos, " clr=");
+			for (int i = 0; i < 5; i++)
+			{
+				const u64 c = g_bench_clear_memo[i].load(std::memory_order_relaxed);
+				pos += std::snprintf(split + pos, sizeof(split) - pos, "%s%.2f", i ? "/" : "", static_cast<double>(c - s_last_c[i]) / frames);
+				s_last_c[i] = c;
 			}
 		}
 		// The GPU work handed over per frame (GSPerfMon, averaged over its last 32 frames): on a tiler the passes
