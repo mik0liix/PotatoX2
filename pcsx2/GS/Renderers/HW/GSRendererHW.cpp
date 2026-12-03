@@ -9855,85 +9855,6 @@ void GSRendererHW::EmulateBlending(const GSDrawRows::AlphaRange& rt_alpha, DATEO
 		// Force SW blending with barriers.
 		GSConfig.UseDebugBlend;
 
-	{
-		// Bench census (GSDeviceVK splits): why this draw blends in software.
-		extern u32 g_bench_swblend_why;
-		extern u32 g_bench_swblend_shape;
-		g_bench_swblend_shape = 0;
-		u32 why = 0;
-		why |= (!features.dual_source_blend && blend_path_requires_dual_source &&
-		           !blend_mix_factor_fits_dst_alpha && !blend_mix_factor_rides_masked_alpha) ? 1u : 0u; // no dual source
-		why |= (features.framebuffer_fetch && (one_barrier || m_conf.require_full_barrier)) ? 2u : 0u;
-		why |= blend_requires_barrier ? 4u : 0u;
-		why |= prefer_sw_blend ? 8u : 0u;
-		why |= free_blend ? 16u : 0u;
-		why |= blend_mix_alpha_over_one ? 32u : 0u;
-		why |= (blend_flag & BLEND_A_MAX) ? 64u : 0u;
-		why |= (blend_ad && no_prim_overlap) ? 128u : 0u;
-		why |= (GSConfig.AccurateBlendingUnit >= AccBlendLevel::Medium) ? 256u : 0u;
-		why |= m_conf.require_full_barrier ? 512u : 0u; // already full barrier before blending
-		why |= (m_prim_overlap == PRIM_OVERLAP_NO) ? 1024u : (m_prim_overlap == PRIM_OVERLAP_YES ? 2048u : 0u);
-		why |= blend_mix ? 4096u : 0u;
-		why |= (m_vt.m_primclass == GS_SPRITE_CLASS) ? 8192u : 0u;
-		g_bench_swblend_why = why;
-
-		// Bench: describe each distinct shape of the draws forced to software blending for want of dual source.
-		if (why & 1u)
-		{
-			static std::vector<u64> s_seen;
-			const u64 key = (u64)blend_index | ((u64)m_conf.colormask.wa << 8) | ((u64)blend_mix1 << 9) | ((u64)blend_mix2 << 10) |
-			                ((u64)blend_mix3 << 11) | ((u64)blend_mix1_rewrites_src1 << 12) | ((u64)alpha_output_spoken_for << 13) |
-			                ((u64)(rt->m_rt_alpha_scale ? 1 : 0) << 14) | ((u64)can_scale_rt_alpha << 15) |
-			                ((u64)m_conf.ps.dst_fmt << 16) | ((u64)m_context->FBA.FBA << 20) | ((u64)PABE << 21) |
-			                ((u64)static_cast<u32>(m_conf.alpha_test) << 22) | ((u64)m_conf.ps.fbmask << 26) |
-			                ((u64)blend_ad_alpha_masked << 27) | ((u64)(blend.dst) << 28) | ((u64)(blend.src) << 36) |
-			                ((u64)m_conf.ps.shuffle << 44) | ((u64)static_cast<u32>(m_conf.ps.afail) << 45) |
-			                ((u64)alpha_c0_high_min_one << 49) | ((u64)alpha_c1_high_min_one << 50) | ((u64)alpha_c2_high_one << 51) |
-			                ((u64)(m_conf.ps.blend_c) << 52);
-			const auto it = std::find(s_seen.begin(), s_seen.end(), key);
-			if (it != s_seen.end())
-				g_bench_swblend_shape = static_cast<u32>(it - s_seen.begin()) + 1;
-			else if (s_seen.size() < 48)
-			{
-				s_seen.push_back(key);
-				g_bench_swblend_shape = static_cast<u32>(s_seen.size());
-				Console.WriteLn("SWB#%u extra: TEST.ATST=%u AFAIL=%u AREF=%u ztst=%u zwe=%d date=%d datm=%u wrgba=%x prim=%u overlap=%d",
-					g_bench_swblend_shape, m_cached_ctx.TEST.ATST, m_cached_ctx.TEST.AFAIL, m_cached_ctx.TEST.AREF,
-					static_cast<u32>(m_conf.depth.ztst), m_conf.depth.zwe ? 1 : 0, date_options.enabled ? 1 : 0,
-					m_cached_ctx.TEST.DATM, m_conf.colormask.wrgba, static_cast<u32>(m_vt.m_primclass), static_cast<int>(m_prim_overlap));
-				Console.WriteLn("SWB#%u: abcd=%u%u%u%u wa=%d mix=%d%d%d rewrites=%d spoken=%d rtas=%d canrtas=%d fmt=%u fba=%u pabe=%d "
-				                "atest=%u fbmask=%u admask=%d src=%u dst=%u shuf=%u afail=%u hi=%d%d%d prims=%u minA=%d maxA=%d",
-					g_bench_swblend_shape, m_conf.ps.blend_a, m_conf.ps.blend_b, m_conf.ps.blend_c, m_conf.ps.blend_d, m_conf.colormask.wa, blend_mix1,
-					blend_mix2, blend_mix3, blend_mix1_rewrites_src1, alpha_output_spoken_for, rt->m_rt_alpha_scale ? 1 : 0,
-					can_scale_rt_alpha, m_conf.ps.dst_fmt, m_context->FBA.FBA, PABE, static_cast<u32>(m_conf.alpha_test),
-					m_conf.ps.fbmask, blend_ad_alpha_masked, blend.src, blend.dst, m_conf.ps.shuffle,
-					static_cast<u32>(m_conf.ps.afail), alpha_c0_high_min_one, alpha_c1_high_min_one, alpha_c2_high_one,
-					m_index->tail / 3, GetAlphaMinMax().min, GetAlphaMinMax().max);
-#ifdef __ANDROID__
-				// The same, kept in a file: logcat on some ROMs rotates within a minute.
-				if (FILE* f = std::fopen("/sdcard/Android/data/com.armsx2/files/swb.txt", "a"))
-				{
-					std::fprintf(f, "SWB#%u abcd=%u%u%u%u wa=%d mix=%d%d%d rew=%d spoken=%d road=%d isA=%d fits=%d rides=%d apass=%d acc=%d "
-						"dok=%d o12=%d texfb=%d haz=%d lop=%u date=%d fbmask=%u shuf=%u afail=%u atest=%u ATST=%u AFAIL=%u AREF=%u "
-						"ztst=%u zwe=%d wrgba=%x fmt=%u fba=%u pabe=%d c=%u src=%u dst=%u prim=%u overlap=%d minA=%d maxA=%d\n",
-						g_bench_swblend_shape, m_conf.ps.blend_a, m_conf.ps.blend_b, m_conf.ps.blend_c, m_conf.ps.blend_d,
-						m_conf.colormask.wa, blend_mix1, blend_mix2, blend_mix3, blend_mix1_rewrites_src1, alpha_output_spoken_for,
-						blend_mix_factor_road, blend_mix_factor_is_alpha, blend_mix_factor_fits_dst_alpha,
-						blend_mix_factor_rides_masked_alpha, blend_mix_factor_alpha_pass, accumulation_without_dual_source,
-						depth_ok_for_second_pass, over_one_two_pass, m_conf.ps.tex_is_fb, static_cast<int>(m_conf.tex_hazard),
-						static_cast<u32>(m_conf.colormask.logic_op), date_options.enabled ? 1 : 0, m_conf.ps.fbmask, m_conf.ps.shuffle,
-						static_cast<u32>(m_conf.ps.afail), static_cast<u32>(m_conf.alpha_test), m_cached_ctx.TEST.ATST,
-						m_cached_ctx.TEST.AFAIL, m_cached_ctx.TEST.AREF, static_cast<u32>(m_conf.depth.ztst), m_conf.depth.zwe ? 1 : 0,
-						m_conf.colormask.wrgba, m_conf.ps.dst_fmt, m_context->FBA.FBA, PABE, m_conf.ps.blend_c, blend.src, blend.dst,
-						static_cast<u32>(m_vt.m_primclass), static_cast<int>(m_prim_overlap), GetAlphaMinMax().min,
-						GetAlphaMinMax().max);
-					std::fclose(f);
-				}
-#endif
-			}
-		}
-	}
-
 	if (force_sw_blending)
 	{
 		sw_blending = true;
@@ -14528,10 +14449,8 @@ static __fi GSVector4i KeepMaskedBits(const GSVector4i& old, const GSVector4i& m
 #endif
 }
 
-// ClearGSLocalMemory: skipped, rerun (pages written), new, rerun written only by clears, rerun written by other
-std::atomic<u64> g_bench_clear_memo[5] = {};
-static std::array<std::array<u64, 2>, 64> g_bench_clear_seq = {}; // write-seq ranges of recent clears
-static u32 g_bench_clear_seq_next = 0;
+// ClearGSLocalMemory: skipped, rerun (pages written since), new
+std::atomic<u64> g_bench_clear_memo[3] = {};
 
 void GSRendererHW::ClearGSLocalMemory(const GSOffset& off, const GSVector4i& r, u32 vert_color)
 {
@@ -14591,26 +14510,10 @@ void GSRendererHW::ClearGSLocalMemory(const GSOffset& off, const GSVector4i& r, 
 			return;
 		}
 		slot = &m; // same clear, pages written since: run it and remember it in the same place
-		{
-			// Bench: were the pages written only by other clears ([3]) or by something else ([4])?
-			bool other = false;
-			for (u32 page = 0; page < GS_MAX_PAGES && !other; page++)
-			{
-				const u64 st = m_mem.PageStamp(page);
-				if (!m.pages[page] || st <= m.seq)
-					continue;
-				bool by_clear = false;
-				for (const auto& cr : g_bench_clear_seq)
-					by_clear |= st >= cr[0] && st <= cr[1];
-				other = !by_clear;
-			}
-			g_bench_clear_memo[other ? 4 : 3].fetch_add(1, std::memory_order_relaxed);
-		}
 		break;
 	}
 	// Bench: [1] runs whose clear matched a remembered one (pages written since), [2] runs with no match.
 	g_bench_clear_memo[slot ? 1 : 2].fetch_add(1, std::memory_order_relaxed);
-	const u64 bench_seq0 = m_mem.WriteSeq();
 	if (!slot)
 	{
 		slot = &s_clear_memos[s_clear_memo_next];
@@ -14822,7 +14725,6 @@ void GSRendererHW::ClearGSLocalMemory(const GSOffset& off, const GSVector4i& r, 
 		m.seq = m_mem.WriteSeq();
 		m.valid = true;
 	}
-	g_bench_clear_seq[g_bench_clear_seq_next++ % std::size(g_bench_clear_seq)] = {bench_seq0 + 1, m_mem.WriteSeq()};
 }
 
 bool GSRendererHW::OI_BlitFMV(GSTextureCache::Target* _rt, GSTextureCache::Source* tex, const GSVector4i& r_draw)

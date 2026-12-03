@@ -38,7 +38,6 @@ static std::atomic<u64> s_bench_ee_gs_wait_ticks{0};
 static std::atomic<u64> s_bench_ee_vu_wait_ticks{0};
 static std::atomic<u64> s_bench_tally_frames{0};
 static std::atomic<int> s_bench_tally_ok{-1}; // -1 never asked, 0 GetTally refused, 1 got it
-extern std::atomic<u64> g_bench_wait_calls, g_bench_wait_off, g_bench_wait_notcpu; // EECycleRateSampler.cpp
 #endif
 
 static const float UPDATE_INTERVAL = 0.5f;
@@ -323,9 +322,7 @@ extern std::atomic<int> g_bench_vk_images;
 extern std::atomic<u64> g_bench_present_thread_ns;
 extern std::atomic<u64> g_bench_split_prims[7];
 extern std::atomic<u64> g_bench_split_draws[7];
-extern std::atomic<u64> g_bench_swblend_bits[14];
-extern std::atomic<u64> g_bench_shape_groups[49];
-extern std::atomic<u64> g_bench_clear_memo[5];
+extern std::atomic<u64> g_bench_clear_memo[3];
 
 // Perf log file for devices that cannot reach adb (a handheld played away from the PC): the bench line of every
 // update window, plus each core's clock, gathered here for the app to append to a file in Documents
@@ -350,14 +347,10 @@ static u32 PerfFileReadSysfsU32(const char* path)
 
 static void PerfFileAppendWindow(const char* line)
 {
+	// No clock field: scaling_cur_freq is stale under the userspace governor some handheld ROMs run (it read the top
+	// clock while thermal limits held the cores at a third of it). Clocks and temperatures come from the bench's
+	// host-side sampler instead.
 	const u32 cpus = std::min<u32>(static_cast<u32>(sysconf(_SC_NPROCESSORS_CONF)), 16);
-	std::string mhz;
-	for (u32 i = 0; i < cpus; i++)
-	{
-		char path[96];
-		std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%u/cpufreq/scaling_cur_freq", i);
-		mhz += (i ? "," : "") + std::to_string(PerfFileReadSysfsU32(path) / 1000);
-	}
 
 	const std::string serial = VMManager::GetDiscSerial();
 	std::lock_guard<std::mutex> lock(s_perffile_mutex);
@@ -400,7 +393,7 @@ static void PerfFileAppendWindow(const char* line)
 	std::snprintf(stamp, sizeof(stamp), "t=%.1f ", Common::Timer::ConvertValueToSeconds(Common::Timer::GetCurrentValue()));
 	s_perffile_pending += stamp;
 	s_perffile_pending += line;
-	s_perffile_pending += " mhz=" + mhz + "\n";
+	s_perffile_pending += "\n";
 	if (s_perffile_pending.size() > (1u << 20)) // nobody is collecting it: keep the newest part
 		s_perffile_pending.erase(0, s_perffile_pending.size() - (1u << 19));
 }
@@ -675,29 +668,10 @@ void PerformanceMetrics::Update(bool gs_register_write, bool fb_blit, bool is_sk
 				s_last_p[i] = p;
 				s_last_d[i] = d;
 			}
-			static u64 s_last_b[14] = {};
-			pos += std::snprintf(split + pos, sizeof(split) - pos, " swb=");
-			for (int i = 0; i < 14; i++)
-			{
-				const u64 b = g_bench_swblend_bits[i].load(std::memory_order_relaxed);
-				pos += std::snprintf(split + pos, sizeof(split) - pos, "%s%.0f", i ? "," : "",
-					static_cast<double>(b - s_last_b[i]) / frames);
-				s_last_b[i] = b;
-			}
-			static u64 s_last_s[49] = {};
-			pos += std::snprintf(split + pos, sizeof(split) - pos, " shp=");
-			for (int i = 0; i < 49; i++)
-			{
-				const u64 s = g_bench_shape_groups[i].load(std::memory_order_relaxed);
-				const double per = static_cast<double>(s - s_last_s[i]) / frames;
-				s_last_s[i] = s;
-				if (per >= 1.0 && pos < static_cast<int>(sizeof(split)) - 16)
-					pos += std::snprintf(split + pos, sizeof(split) - pos, "%d:%.0f,", i, per);
-			}
 			// ClearGSLocalMemory per frame: skipped by the memo / rerun after page writes / no memo match.
-			static u64 s_last_c[5] = {};
+			static u64 s_last_c[3] = {};
 			pos += std::snprintf(split + pos, sizeof(split) - pos, " clr=");
-			for (int i = 0; i < 5; i++)
+			for (int i = 0; i < 3; i++)
 			{
 				const u64 c = g_bench_clear_memo[i].load(std::memory_order_relaxed);
 				pos += std::snprintf(split + pos, sizeof(split) - pos, "%s%.2f", i ? "/" : "", static_cast<double>(c - s_last_c[i]) / frames);

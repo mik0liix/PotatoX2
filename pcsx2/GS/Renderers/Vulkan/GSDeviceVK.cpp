@@ -1856,11 +1856,7 @@ std::atomic<u64> g_bench_present_thread_ns{0}; // time the present thread spent 
 // Per-primitive barrier splits by cause: date, sw blend, afail, fbmask, shuffle/tex_is_fb, depth feedback, other.
 std::atomic<u64> g_bench_split_prims[7] = {};
 std::atomic<u64> g_bench_split_draws[7] = {};
-u32 g_bench_swblend_why = 0; // set by GSRendererHW::EmulateBlending for the draw being sent
-u32 g_bench_swblend_shape = 0; // its SWB# shape (1..48), 0 if none
 std::atomic<int> g_bench_blendfix{7}; // debug.armsx2.blendfix (VMManager): which no-dual-source blend roads are on
-std::atomic<u64> g_bench_shape_groups[49] = {}; // split groups per SWB# shape
-std::atomic<u64> g_bench_swblend_bits[14] = {}; // split prims of sw-blend draws, per reason bit
 #if defined(__ANDROID__)
 #include <dlfcn.h>
 // Bench: render pass ends per caller (EndRenderPass), GS thread only. debug.armsx2.rpcensus=1.
@@ -12033,13 +12029,6 @@ void GSDeviceVK::SendHWDraw(const GSHWDrawConfig& config, GSTextureVK* draw_rt, 
 			                config.IsFeedbackLoopDepth(ps) ? 5 : 6;
 			g_bench_split_prims[why].fetch_add(draw_list_size, std::memory_order_relaxed);
 			g_bench_split_draws[why].fetch_add(1, std::memory_order_relaxed);
-			if (why == 1)
-			{
-				for (u32 b = 0; b < 14; b++)
-					if (g_bench_swblend_why & (1u << b))
-						g_bench_swblend_bits[b].fetch_add(draw_list_size, std::memory_order_relaxed);
-				g_bench_shape_groups[std::min<u32>(g_bench_swblend_shape, 48)].fetch_add(draw_list_size, std::memory_order_relaxed);
-			}
 		}
 
 		for (u32 n = 0, p = 0; n < draw_list_size; n++)

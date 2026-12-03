@@ -1279,6 +1279,13 @@ open class MainActivityRuntime : ComponentActivity() {
             // onVmRunning once the game's CRC is set). Set here — not in start() — so
             // a manual Reset Game (which re-enters start() directly) doesn't re-load.
             pendingAutoLoadOnBoot = prefs.getBoolean("autoLoadOnBoot", false)
+            val externalSlot = externalSlotOnBoot
+            externalSlotOnBoot = null
+            if (external && externalSlot != null) {
+                pendingSlotLoadOnBoot = externalSlot
+                pendingFileLoadOnBoot = null
+                pendingAutoLoadOnBoot = false
+            }
             m_szGamefile = uri
             synchronized(vmLifecycleLock) {
                 if (eState.value != EmuState.STOPPED || vmStopInProgress || vmRunLoopActive) {
@@ -1714,6 +1721,9 @@ open class MainActivityRuntime : ComponentActivity() {
 
         @Volatile
         private var pendingSlotLoadOnBoot: Int? = null
+        /** Bench: the save slot an external launch asked for with the int extra "slot" (adb am start --ei slot N). */
+        @Volatile
+        var externalSlotOnBoot: Int? = null
 
         @Volatile
         private var pendingFileLoadOnBoot: PendingFileLoad? = null
@@ -6461,6 +6471,7 @@ open class MainActivityRuntime : ComponentActivity() {
         com.armsx2.LaunchExtras.take(intent)
         val raw = extractLaunchUri(intent) ?: return
         persistReadGrant(intent, raw)
+        externalSlotOnBoot = intent?.getIntExtra("slot", -1)?.takeIf { it >= 0 }
         // Frontends (Cocoon/Daijisho/ES-DE) list the .cue, since that's the canonical disc
         // descriptor for a cue+bin rip — but the core has no cue parser and .cue isn't in its
         // disc whitelist (VMManager::IsDiscFileName), so booting one fails outright. Resolve
