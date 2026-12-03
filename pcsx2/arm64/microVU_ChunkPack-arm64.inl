@@ -619,6 +619,13 @@ static void mVUchunkPackFetch(microVU& mVU, u32 rootPC, const microRegInfo& stat
 			st.missNoRoom++;
 			continue;
 		}
+		if (body->code)
+		{
+			// Profiling map (debug.armsx2.perfmap=1, otherwise a no-op): a body from the pack is never compiled here.
+			char sym[48];
+			std::snprintf(sym, std::size(sym), "%s_%04X", tiered ? "packtier" : "pack", rootPC);
+			Perf::vu1.Register(body->code, body->codeBytes, sym);
+		}
 		mVUChunkHead* const head = mVUchunkFindHead(mVU, rootPC, state, true);
 		std::vector<std::unique_ptr<mVUChunkBody>>& list = tiered ? head->tiered : head->plain;
 		// (a routine can have one tiered body with the sticky byte and one without, over the same words)

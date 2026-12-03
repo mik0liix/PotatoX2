@@ -708,6 +708,13 @@ static void mVUchunkEnd(microVU& mVU)
 	b.codeBytes = codeBytes;
 	b.statusImm = ep.statusImm;
 	b.code = ep.codeStart;
+	{
+		// Profiling map (debug.armsx2.perfmap=1, otherwise a no-op): a chunk's code never passes mVUcompile's
+		// registration, so without this a profile could not name the microprogram most VU time is spent in.
+		char sym[48];
+		std::snprintf(sym, std::size(sym), "chunk_%04X", rootPC);
+		(mVU.index ? Perf::vu1 : Perf::vu0).Register(b.code, codeBytes, sym);
+	}
 	b.fixups = std::move(fixups);
 	b.packable = packable;
 
