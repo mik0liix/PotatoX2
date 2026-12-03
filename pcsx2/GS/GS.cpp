@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
 // SPDX-License-Identifier: GPL-3.0+
 
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 #include "Config.h"
 #include "Counters.h"
 #include "ImGui/FullscreenUI.h"
@@ -315,6 +318,14 @@ static GSBackThreadDecision GSDecideBackThreadFor(const Pcsx2Config::GSOptions& 
 {
 	GSBackThreadInputs in;
 	in.requested = config.BackThread;
+#if defined(__ANDROID__)
+	{
+		// Bench switch: debug.armsx2.gsback=1|0 overrides the GS multi-threading setting.
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.gsback", v) > 0 && (v[0] == '0' || v[0] == '1'))
+			in.requested = v[0] == '1';
+	}
+#endif
 	in.hardware_renderer = (renderer != GSRendererType::SW && renderer != GSRendererType::Null);
 	in.vulkan = g_gs_device && g_gs_device->GetRenderAPI() == RenderAPI::Vulkan;
 	in.download_mode = config.HWDownloadMode;
