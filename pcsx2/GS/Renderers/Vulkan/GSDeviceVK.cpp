@@ -4865,6 +4865,15 @@ void GSDeviceVK::ResolveFeatureTable()
 	// gsrunner -no-dual-source reports the feature absent to the renderer while the device keeps it
 	// enabled, which is what a driver without it looks like from GSRendererHW's side.
 	m_features.dual_source_blend = m_device_features.dualSrcBlend && !g_gs_measurement_overrides.no_dual_source;
+#if defined(__ANDROID__)
+	// Bench switch (adb shell setprop debug.armsx2.nodualsrc 1): the same as gsrunner -no-dual-source, read when the
+	// device is created -- on malisx2 (Bifrost) a SRC1 factor is a blend shader, not fixed-function blending.
+	{
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.nodualsrc", v) > 0 && v[0] == '1')
+			m_features.dual_source_blend = false;
+	}
+#endif
 	Console.WriteLn("VK bench: dualSrcBlend=%d", m_features.dual_source_blend ? 1 : 0);
 
 	// A driver that ignores the blend constant cannot be asked for a constant-colour blend factor at
