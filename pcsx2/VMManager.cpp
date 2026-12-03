@@ -59,6 +59,8 @@ extern int g_android_affinity_mode;
 extern std::atomic<int> g_bench_blendfix; // GSDeviceVK.cpp
 #include "Memory.h"
 #include "VUmicro.h"
+#include "GS/Renderers/Null/GSDeviceNone.h"
+#include <cstring>
 #ifndef XXH_versionNumber
 #define XXH_STATIC_LINKING_ONLY 1
 #define XXH_INLINE_ALL 1
@@ -891,6 +893,22 @@ void VMManager::LoadCoreSettings(SettingsInterface& si)
 		char value[PROP_VALUE_MAX] = {};
 		if (__system_property_get("debug.armsx2.mtvu", value) > 0 && value[0] == '0')
 			EmuConfig.Speedhacks.vuThread = false;
+		// Ceiling measurement (adb shell setprop debug.armsx2.renderer nullhw|null|ogl): run another renderer
+		// without touching the settings. nullhw = the full hardware renderer's CPU work with no GPU or driver
+		// behind it (device profile mali-g615: no dual-source, in-tile road, like the Mali parts we target);
+		// null = no GS rendering at all, so only EE/VU/IOP limit the speed.
+		if (__system_property_get("debug.armsx2.renderer", value) > 0)
+		{
+			if (std::strcmp(value, "nullhw") == 0)
+			{
+				EmuConfig.GS.Renderer = GSRendererType::NullHW;
+				GSDeviceNone::SetFeatureProfile(GSNullDeviceProfile::Id::MaliG615);
+			}
+			else if (std::strcmp(value, "null") == 0)
+				EmuConfig.GS.Renderer = GSRendererType::Null;
+			else if (std::strcmp(value, "ogl") == 0)
+				EmuConfig.GS.Renderer = GSRendererType::OGL;
+		}
 	}
 #endif
 
@@ -2338,7 +2356,16 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 	if (Achievements::IsHardcoreModeActive() && (!state_to_load.empty() || DebugInterface::getPauseOnEntry()))
 		return VMBootResult::PromptDisableHardcoreMode;
 
-	if (boot_params.start_unlimited.value_or(false))
+	bool bench_unlimited = false;
+#if defined(__ANDROID__)
+	{
+		// Ceiling measurement (adb shell setprop debug.armsx2.unlimited 1): no frame limiter, so vps shows
+		// how fast the emulator can go rather than stopping at 60.
+		char value[PROP_VALUE_MAX] = {};
+		bench_unlimited = __system_property_get("debug.armsx2.unlimited", value) > 0 && value[0] == '1';
+	}
+#endif
+	if (boot_params.start_unlimited.value_or(false) || bench_unlimited)
 		s_limiter_mode = LimiterModeType::Unlimited;
 	else if (boot_params.start_turbo.value_or(false))
 		s_limiter_mode = LimiterModeType::Turbo;
