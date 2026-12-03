@@ -1872,6 +1872,18 @@ std::atomic<int> g_bench_blendfix{7}; // debug.armsx2.blendfix (VMManager): whic
 static bool g_bench_rpcensus = false;
 static std::unordered_map<uintptr_t, std::pair<u64, u64>> g_bench_rp_causes;
 static u32 g_bench_rp_frames = 0;
+// Bench: one frame's render passes in order (debug.armsx2.rptrace=<n>, a new n starts a capture of the next
+// frame): files/rptrace.txt, a line per pass with its targets, area, draws, copies before it and who ended it.
+static int g_bench_rptrace_state = 0; // 0 idle, 1 armed (starts at the next present), 2 recording
+static std::string g_bench_rptrace;
+static double g_bench_rptrace_draws = 0, g_bench_rptrace_copies = 0;
+static void BenchRpTraceTex(std::string& s, const char* tag, const GSTexture* t)
+{
+	if (!t)
+		return;
+	s += fmt::format(" {}={:04x}:{}x{}:f{}", tag, (reinterpret_cast<uintptr_t>(t) >> 4) & 0xFFFF, t->GetWidth(),
+		t->GetHeight(), static_cast<int>(t->GetFormat()));
+}
 #endif
 
 bool GSDeviceVK::UsePresentThread()
@@ -1911,6 +1923,35 @@ bool GSDeviceVK::UsePresentThread()
 			g_bench_rp_causes.clear();
 			g_bench_rp_frames = 0;
 		}
+	}
+	if (m_present_thread_poll == 30)
+	{
+		static std::string s_last_trace;
+		char rt[PROP_VALUE_MAX] = {};
+		__system_property_get("debug.armsx2.rptrace", rt);
+		if (s_last_trace != rt)
+		{
+			s_last_trace = rt;
+			if (rt[0] != '\0')
+				g_bench_rptrace_state = 1;
+		}
+	}
+	if (g_bench_rptrace_state == 2)
+	{
+		g_bench_rptrace_state = 0;
+		if (FILE* f = std::fopen("/sdcard/Android/data/com.armsx2/files/rptrace.txt", "w"))
+		{
+			std::fputs(g_bench_rptrace.c_str(), f);
+			std::fclose(f);
+		}
+		g_bench_rptrace.clear();
+	}
+	else if (g_bench_rptrace_state == 1)
+	{
+		g_bench_rptrace_state = 2;
+		g_bench_rptrace.clear();
+		g_bench_rptrace_draws = g_perfmon.GetCounter(GSPerfMon::DrawCalls);
+		g_bench_rptrace_copies = g_perfmon.GetCounter(GSPerfMon::TextureCopies);
 	}
 	if (g_bench_rpcensus && ++g_bench_rp_frames % 300 == 0)
 	{
@@ -4726,6 +4767,15 @@ void GSDeviceVK::ResolveFeatureTable()
 	m_features.provoking_vertex_last = m_optional_extensions.vk_ext_provoking_vertex;
 	m_features.vs_expand = !GSConfig.DisableVertexShaderExpand;
 	m_narrow_render_area = IsDevicePanVKBifrost();
+#if defined(__ANDROID__)
+	// Bench switch (adb shell setprop debug.armsx2.narrowrp 1 / 0): open TFX passes over their draws, or not, whatever
+	// the device. Read when the device is created.
+	{
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.narrowrp", v) > 0 && (v[0] == '0' || v[0] == '1'))
+			m_narrow_render_area = (v[0] == '1');
+	}
+#endif
 	m_features.sprite_edge_clamp = true;
 	m_features.sprite_ramp = true;
 
@@ -9586,6 +9636,10 @@ void GSDeviceVK::BeginRenderPass(VkRenderPass rp, const GSVector4i& rect)
 	m_loop_declared_in_pass = false;
 	m_current_render_pass_area = rect;
 	CountRenderPassArea(rect);
+#ifdef __ANDROID__
+	if (g_bench_rptrace_state == 2)
+		BenchRpTraceBegin("load", rect);
+#endif
 
 	const VkRenderPassBeginInfo begin_info = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr, m_current_render_pass,
 		m_current_framebuffer, {{rect.x, rect.y}, {static_cast<u32>(rect.width()), static_cast<u32>(rect.height())}}, 0,
@@ -9594,6 +9648,22 @@ void GSDeviceVK::BeginRenderPass(VkRenderPass rp, const GSVector4i& rect)
 	m_command_buffer_render_passes++;
 	vkCmdBeginRenderPass(GetCurrentCommandBuffer(), &begin_info, VK_SUBPASS_CONTENTS_INLINE);
 }
+
+#ifdef __ANDROID__
+void GSDeviceVK::BenchRpTraceBegin(const char* how, const GSVector4i& rect)
+{
+	const double draws = g_perfmon.GetCounter(GSPerfMon::DrawCalls);
+	const double copies = g_perfmon.GetCounter(GSPerfMon::TextureCopies);
+	std::string& s = g_bench_rptrace;
+	s += fmt::format("{} area={}x{}@{},{} pre_draws={:.0f} pre_copies={:.0f}", how, rect.width(), rect.height(), rect.x, rect.y,
+		draws - g_bench_rptrace_draws, copies - g_bench_rptrace_copies);
+	BenchRpTraceTex(s, "rt", m_current_render_target);
+	BenchRpTraceTex(s, "ds", m_current_depth_target);
+	s += fmt::format(" fb={}", static_cast<int>(m_current_framebuffer_feedback_loop));
+	g_bench_rptrace_draws = draws;
+	g_bench_rptrace_copies = copies;
+}
+#endif
 
 void GSDeviceVK::CountRenderPassArea(const GSVector4i& rect)
 {
@@ -9614,6 +9684,10 @@ void GSDeviceVK::BeginClearRenderPass(VkRenderPass rp, const GSVector4i& rect, c
 	m_loop_declared_in_pass = false;
 	m_current_render_pass_area = rect;
 	CountRenderPassArea(rect);
+#ifdef __ANDROID__
+	if (g_bench_rptrace_state == 2)
+		BenchRpTraceBegin("clear", rect);
+#endif
 
 	const VkRect2D area = {{rect.x, rect.y}, {static_cast<u32>(rect.width()), static_cast<u32>(rect.height())}};
 	const VkRenderPassBeginInfo begin_info = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr, m_current_render_pass,
@@ -9670,6 +9744,18 @@ void GSDeviceVK::EndRenderPass()
 
 	// Every row pending was decided for this pass: it is recorded in it, and the base is forgotten (GSRowEmitter.h).
 	FlushDeferredRows();
+#ifdef __ANDROID__
+	if (g_bench_rptrace_state == 2)
+	{
+		Dl_info info = {};
+		const void* ra = __builtin_return_address(0);
+		const uintptr_t off = dladdr(ra, &info) ? reinterpret_cast<uintptr_t>(ra) - reinterpret_cast<uintptr_t>(info.dli_fbase) : 0;
+		const double draws = g_perfmon.GetCounter(GSPerfMon::DrawCalls);
+		g_bench_rptrace += fmt::format(" draws={:.0f} end={:x}\n", draws - g_bench_rptrace_draws, off);
+		g_bench_rptrace_draws = draws;
+		g_bench_rptrace_copies = g_perfmon.GetCounter(GSPerfMon::TextureCopies);
+	}
+#endif
 
 	m_current_render_pass = VK_NULL_HANDLE;
 	g_perfmon.Put(GSPerfMon::RenderPasses, 1);

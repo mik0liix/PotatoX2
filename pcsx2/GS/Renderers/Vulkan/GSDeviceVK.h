@@ -1233,6 +1233,9 @@ public:
 	bool InRenderPass();
 	/// The frame's tile load-and-store bill, one pass at a time (GSPerfMon::RenderPassAreaPixels).
 	void CountRenderPassArea(const GSVector4i& rect);
+#ifdef __ANDROID__
+	void BenchRpTraceBegin(const char* how, const GSVector4i& rect);
+#endif
 	void BeginRenderPass(VkRenderPass rp, const GSVector4i& rect);
 	void BeginClearRenderPass(VkRenderPass rp, const GSVector4i& rect, const VkClearValue* cv, u32 cv_count);
 	void BeginClearRenderPass(VkRenderPass rp, const GSVector4i& rect, u32 clear_color);
