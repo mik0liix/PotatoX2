@@ -572,6 +572,7 @@ set(pcsx2PADHeaders
 set(pcsx2GSSourcesUnshared
 	GS/GSBlock.cpp
 	GS/GSLocalMemoryMultiISA.cpp
+	GS/GSWriteHelpers.cpp
 	GS/GSXXH.cpp
 	GS/Renderers/Common/GSVertexTraceFMM.cpp
 	GS/Renderers/HW/GSRendererHWMultiISA.cpp

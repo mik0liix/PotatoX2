@@ -12,6 +12,64 @@
 #include "VMManager.h"
 
 #include "common/FPControl.h"
+#include "common/Timer.h"
+#if defined(__ANDROID__)
+#include <android/log.h>
+#include <sys/system_properties.h>
+#endif
+
+// Bench (debug.armsx2.mtgslag=1, read at boot): how long a GIF packet waits in the ring between the EE
+// committing it and the GS thread starting on it, overall and for packets that carry an image upload,
+// and the GS-thread time those uploads take. Tells whether a helper reading ahead could prepare uploads.
+namespace MTGSLag
+{
+	static bool s_on = [] {
+#if defined(__ANDROID__)
+		char v[PROP_VALUE_MAX] = {};
+		return __system_property_get("debug.armsx2.mtgslag", v) > 0 && v[0] == '1';
+#else
+		return false;
+#endif
+	}();
+	static Common::Timer::Value* s_t = s_on ? new Common::Timer::Value[MTGS::RingBufferSize]() : nullptr;
+	static double s_cur = -1; // lag of the packet being processed, GS thread only
+	static bool s_cur_counted = false;
+	static double s_all_sum, s_img_sum, s_img_min = 1e9, s_wr_ms;
+	static u64 s_all_n, s_img_n, s_wr_n, s_wr_bytes, s_img_hist[5];
+	static Common::Timer::Value s_last;
+
+	static void Report(Common::Timer::Value now)
+	{
+		if (!s_last) { s_last = now; return; }
+		const double secs = Common::Timer::ConvertValueToMilliseconds(now - s_last) / 1000.0;
+		if (secs < 2.0) return;
+#if defined(__ANDROID__)
+		__android_log_print(ANDROID_LOG_INFO, "armsx2-lag",
+			"pkts %.0f/s lag %.2f ms | img pkts %.0f/s lag mean %.2f min %.2f ms, <0.25 %llu <1 %llu <3 %llu <8 %llu >=8 %llu | write %.2f ms/s %.0f KB/s %.0f/s",
+			s_all_n / secs, s_all_n ? s_all_sum / s_all_n : 0, s_img_n / secs, s_img_n ? s_img_sum / s_img_n : 0, s_img_n ? s_img_min : 0,
+			(unsigned long long)s_img_hist[0], (unsigned long long)s_img_hist[1], (unsigned long long)s_img_hist[2], (unsigned long long)s_img_hist[3], (unsigned long long)s_img_hist[4],
+			s_wr_ms / secs, s_wr_bytes / 1024.0 / secs, s_wr_n / secs);
+#endif
+		s_all_sum = s_img_sum = s_wr_ms = 0; s_img_min = 1e9; s_all_n = s_img_n = s_wr_n = s_wr_bytes = 0;
+		for (u64& h : s_img_hist) h = 0;
+		s_last = now;
+	}
+}
+
+// Called by GSState around an image upload (GS thread).
+void MTGSLagNoteWrite(double ms, int bytes)
+{
+	if (!MTGSLag::s_on) return;
+	MTGSLag::s_wr_ms += ms; MTGSLag::s_wr_bytes += bytes; MTGSLag::s_wr_n++;
+	if (MTGSLag::s_cur >= 0 && !MTGSLag::s_cur_counted)
+	{
+		const double l = MTGSLag::s_cur;
+		MTGSLag::s_cur_counted = true;
+		MTGSLag::s_img_sum += l; MTGSLag::s_img_n++; MTGSLag::s_img_min = std::min(MTGSLag::s_img_min, l);
+		MTGSLag::s_img_hist[l < 0.25 ? 0 : l < 1 ? 1 : l < 3 ? 2 : l < 8 ? 3 : 4]++;
+	}
+}
+bool MTGSLagOn() { return MTGSLag::s_on; }
 #include "common/HostSys.h"
 #include "common/ScopedGuard.h"
 #include "common/StringUtil.h"
@@ -449,6 +507,21 @@ void MTGS::MainLoop()
 			const PacketTagType& tag = (PacketTagType&)RingBuffer[local_ReadPos];
 			u32 ringposinc = 1;
 
+			if (MTGSLag::s_on)
+			{
+				const Common::Timer::Value now = Common::Timer::GetCurrentValue();
+				const Command c = static_cast<Command>(tag.command);
+				if (c == Command::GIFPath1 || c == Command::GIFPath2 || c == Command::GIFPath3)
+				{
+					MTGSLag::s_cur = Common::Timer::ConvertValueToMilliseconds(now - MTGSLag::s_t[local_ReadPos]);
+					MTGSLag::s_cur_counted = false;
+					MTGSLag::s_all_sum += MTGSLag::s_cur; MTGSLag::s_all_n++;
+				}
+				else
+					MTGSLag::s_cur = -1;
+				MTGSLag::Report(now);
+			}
+
 #ifdef RINGBUF_DEBUG_STACK
 			// pop a ringpos off the stack.  It should match this one!
 
@@ -801,6 +874,9 @@ void MTGS::SendDataPacket()
 
 	PacketTagType& tag = (PacketTagType&)RingBuffer[s_packet_startpos];
 	tag.data[0] = actualSize;
+
+	if (MTGSLag::s_on)
+		MTGSLag::s_t[s_packet_startpos] = Common::Timer::GetCurrentValue();
 
 	s_WritePos.store(s_packet_writepos, std::memory_order_release);
 

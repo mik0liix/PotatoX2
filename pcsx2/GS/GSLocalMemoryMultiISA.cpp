@@ -5,6 +5,7 @@
 #include "GS.h"
 #include "GSBlock.h"
 #include "GSExtra.h"
+#include "GS/GSWriteHelpers.h"
 
 class CURRENT_ISA::GSLocalMemoryFunctions
 {
@@ -536,24 +537,37 @@ void GSLocalMemoryFunctions::WriteImage(GSLocalMemory& mem, int& tx, int& ty, co
 
 				if (h2 > 0)
 				{
+					using BlockFn = void (*)(GSLocalMemory&, int, int, int, int, const u8*, int, const GIFRegBITBLTBUF&);
 #if FAST_UNALIGNED
-					WriteImageBlock<psm, bsx, bsy, 0>(mem, la, ra, ty, h2, s, srcpitch, BITBLTBUF);
+					BlockFn block = WriteImageBlock<psm, bsx, bsy, 0>;
 #else
 					size_t addr = (size_t)&s[la * trbpp >> 3];
-
-					if ((addr & 31) == 0 && (srcpitch & 31) == 0)
+					BlockFn block = ((addr & 31) == 0 && (srcpitch & 31) == 0) ? WriteImageBlock<psm, bsx, bsy, 32> :
+					                ((addr & 15) == 0 && (srcpitch & 15) == 0) ? WriteImageBlock<psm, bsx, bsy, 16> :
+					                                                             WriteImageBlock<psm, bsx, bsy, 0>;
+#endif
+					// Block rows are separate blocks, so the little-core helpers can share them (GSWriteHelpers.h).
+					if (GSWriteHelpers::Enabled() && srcpitch * h2 >= GSWriteHelpers::MinBytes())
 					{
-						WriteImageBlock<psm, bsx, bsy, 32>(mem, la, ra, ty, h2, s, srcpitch, BITBLTBUF);
-					}
-					else if ((addr & 15) == 0 && (srcpitch & 15) == 0)
-					{
-						WriteImageBlock<psm, bsx, bsy, 16>(mem, la, ra, ty, h2, s, srcpitch, BITBLTBUF);
+						struct Ctx
+						{
+							BlockFn block;
+							GSLocalMemory* mem;
+							int la, ra, ty, srcpitch;
+							const u8* s;
+							const GIFRegBITBLTBUF* blit;
+						} ctx{block, &mem, la, ra, ty, srcpitch, s, &BITBLTBUF};
+						GSWriteHelpers::Run(
+							[](void* p, int first, int rows) {
+								const Ctx& c = *static_cast<const Ctx*>(p);
+								c.block(*c.mem, c.la, c.ra, c.ty + first, rows, c.s + static_cast<size_t>(c.srcpitch) * first, c.srcpitch, *c.blit);
+							},
+							&ctx, h2, bsy);
 					}
 					else
 					{
-						WriteImageBlock<psm, bsx, bsy, 0>(mem, la, ra, ty, h2, s, srcpitch, BITBLTBUF);
+						block(mem, la, ra, ty, h2, s, srcpitch, BITBLTBUF);
 					}
-#endif
 
 					s += srcpitch * h2;
 					ty += h2;

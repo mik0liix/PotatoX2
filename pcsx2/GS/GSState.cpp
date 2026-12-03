@@ -28,6 +28,10 @@
 #if defined(__linux__)
 #include <sched.h>
 #include <sys/prctl.h>
+#include "common/Timer.h"
+
+void MTGSLagNoteWrite(double ms, int bytes); // MTGS.cpp, bench
+bool MTGSLagOn();
 #endif
 
 
@@ -3907,6 +3911,12 @@ void GSState::FlushWriteSlow()
 
 	if (m_back_records)
 		PushRecord(GSBackQueue::RecordType::Transfer, rec);
+	else if (MTGSLagOn())
+	{
+		const Common::Timer::Value t0 = Common::Timer::GetCurrentValue();
+		ExecTransferRecord(rec);
+		MTGSLagNoteWrite(Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - t0), rec.len);
+	}
 	else
 		ExecTransferRecord(rec);
 
@@ -4749,6 +4759,12 @@ void GSState::Write(const u8* mem, int len)
 
 			if (m_back_records)
 				PushRecord(GSBackQueue::RecordType::Transfer, rec);
+			else if (MTGSLagOn())
+			{
+				const Common::Timer::Value t0 = Common::Timer::GetCurrentValue();
+				ExecTransferRecord(rec);
+				MTGSLagNoteWrite(Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - t0), rec.len);
+			}
 			else
 				ExecTransferRecord(rec);
 
