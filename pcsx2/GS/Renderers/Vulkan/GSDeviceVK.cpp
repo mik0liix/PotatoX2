@@ -1898,6 +1898,20 @@ static void BenchRpTraceTex(std::string& s, const char* tag, const GSTexture* t)
 	s += fmt::format(" {}={:04x}:{}x{}:f{}", tag, (reinterpret_cast<uintptr_t>(t) >> 4) & 0xFFFF, t->GetWidth(),
 		t->GetHeight(), static_cast<int>(t->GetFormat()));
 }
+
+#ifdef __ANDROID__
+// rptrace: a read that is not a hardware draw (copies, stretches, the display merge), under the current pass.
+static void BenchRpTraceRead(const char* what, const GSTexture* src, const GSTexture* dst)
+{
+	if (g_bench_rptrace_state != 2)
+		return;
+	std::string s = fmt::format("    {}", what);
+	BenchRpTraceTex(s, "src", src);
+	BenchRpTraceTex(s, "dst", dst);
+	g_bench_rptrace_dl += s;
+	g_bench_rptrace_dl += "\n";
+}
+#endif
 #endif
 
 bool GSDeviceVK::UsePresentThread()
@@ -5403,6 +5417,9 @@ std::unique_ptr<GSDownloadTexture> GSDeviceVK::CreateDownloadTexture(u32 width, 
 
 void GSDeviceVK::DoCopyRect(GSTexture* sTex, GSTexture* dTex, const GSVector4i& r, u32 destX, u32 destY)
 {
+#ifdef __ANDROID__
+	BenchRpTraceRead("K copy", sTex, dTex);
+#endif
 	// Empty rect, abort copy.
 	if (r.rempty())
 	{
@@ -5759,6 +5776,9 @@ void GSDeviceVK::BeginRenderPassForStretchRect(
 void GSDeviceVK::DoStretchRect(GSTextureVK* sTex, const GSVector4& sRect, GSTextureVK* dTex, const GSVector4& dRect,
 	VkPipeline pipeline, Filter filter, bool allow_discard)
 {
+#ifdef __ANDROID__
+	BenchRpTraceRead("S stretch", sTex, dTex);
+#endif
 	if (sTex->GetLayout() != GSTextureVK::Layout::ShaderReadOnly)
 	{
 		// can't transition in a render pass
@@ -5985,6 +6005,11 @@ void GSDeviceVK::DoMerge(GSTexture* sTex[3], GSVector4* sRect, GSTexture* dTex, 
 	const MergeTopBand* top_band, const GSRegPMODE& PMODE, const GSRegEXTBUF& EXTBUF, u32 c, const Filter filter)
 {
 	GL_PUSH("DoMerge");
+#ifdef __ANDROID__
+	BenchRpTraceRead("M merge0", sTex[0], dTex);
+	BenchRpTraceRead("M merge1", sTex[1], dTex);
+	BenchRpTraceRead("M merge2", sTex[2], dTex);
+#endif
 
 	const GSVector4 full_r(0.0f, 0.0f, 1.0f, 1.0f);
 	const u32 yuv_constants[4] = {EXTBUF.EMODA, EXTBUF.EMODC};
