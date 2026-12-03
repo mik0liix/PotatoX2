@@ -57,6 +57,15 @@
 #include <sys/system_properties.h>
 extern int g_android_affinity_mode;
 extern std::atomic<int> g_bench_blendfix; // GSDeviceVK.cpp
+#include "Memory.h"
+#include "VUmicro.h"
+#ifndef XXH_versionNumber
+#define XXH_STATIC_LINKING_ONLY 1
+#define XXH_INLINE_ALL 1
+#include <xxhash.h>
+#endif
+// The frame count when the last save state finished loading: the bench's frame-exact captures count from it.
+static u32 s_bench_state_frame = 0;
 #endif
 #include "ps2/BiosTools.h"
 #include "DEV9/ACATA.h"
@@ -874,6 +883,16 @@ void VMManager::LoadCoreSettings(SettingsInterface& si)
 {
 	SettingsLoadWrapper slw(si);
 	EmuConfig.LoadSave(slw);
+
+#if defined(__ANDROID__)
+	// Bench override (adb shell setprop debug.armsx2.mtvu 0): run VU1 on the EE thread whatever the setting says. With
+	// debug.armsx2.iopthread 0 too, a save state replays the same guest frames run after run, for frame-exact checks.
+	{
+		char value[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.mtvu", value) > 0 && value[0] == '0')
+			EmuConfig.Speedhacks.vuThread = false;
+	}
+#endif
 
 	// A game file's UserHackOverrides replaces the base mask outright, and the
 	// player's global claims still stand here.
@@ -2793,6 +2812,9 @@ bool VMManager::DoLoadState(const char* filename, Error* error)
 
 	MemcardBusy::CheckSaveStateDependency();
 	AutoTune::OnSceneChanged();
+#if defined(__ANDROID__)
+	s_bench_state_frame = g_FrameCount;
+#endif
 
 	// A state load replaces the guest wholesale, so every window of evidence about the one
 	// that was running describes a scene that is gone.
@@ -3989,11 +4011,48 @@ void VMManager::Internal::VSyncOnCPUThread()
 	// compare placements on one device in one scene without the settings screen or a restart. Clearing the property
 	// returns to the mode the settings chose. Looked at twice a second.
 	{
+		// Bench frame-exact capture (adb shell setprop debug.armsx2.snapat "<tag>:<n>,<n>,..."): on each listed
+		// frame counted from the last save-state load, the guest's EE RAM and VU1 memory are hashed (after the VU1
+		// thread catches up) and the next presented frame is saved as snaps/bench_<tag>_<n>.png. With no input a
+		// state replays the same frames, so two builds that emulate alike print the same hashes and pictures.
+		static std::string s_snapat;
+		if (!s_snapat.empty())
+		{
+			const u32 frame = g_FrameCount - s_bench_state_frame;
+			const size_t colon = s_snapat.find(':');
+			const std::string tag = s_snapat.substr(0, colon);
+			for (const std::string_view n : StringUtil::SplitString(std::string_view(s_snapat).substr(colon + 1), ','))
+			{
+				if (StringUtil::FromChars<u32>(n).value_or(0) != frame || frame == 0)
+					continue;
+				if (THREAD_VU1)
+					vu1Thread.WaitVU();
+				const u64 ee = XXH3_64bits(eeMem->Main, Ps2MemSize::MainRam);
+				const u64 vu1 = XXH3_64bits(VU1.Mem, VU1_MEMSIZE);
+				const u64 vu1r = XXH3_64bits(&VU1.VF[0], sizeof(VU1.VF) + sizeof(VU1.VI));
+				Console.WriteLn("Bench: frame %u ee=%016llx vu1=%016llx vu1regs=%016llx", frame, ee, vu1, vu1r);
+				if (FILE* f = FileSystem::OpenCFile(Path::Combine(EmuFolders::Snapshots, "snapat.txt").c_str(), "ab"))
+				{
+					std::fprintf(f, "%s %u ee=%016llx vu1=%016llx vu1regs=%016llx\n", tag.c_str(), frame,
+						static_cast<unsigned long long>(ee), static_cast<unsigned long long>(vu1), static_cast<unsigned long long>(vu1r));
+					std::fclose(f);
+				}
+				std::string path = Path::Combine(EmuFolders::Snapshots, fmt::format("bench_{}_{}.png", tag, frame));
+				MTGS::RunOnGSThread([path = std::move(path)]() { GSQueueSnapshot(path, 0); });
+				break;
+			}
+		}
+
 		static u32 s_affinity_poll = 0;
 		static int s_affinity_settings_mode = -1; // the settings' mode while an override is in force
 		if (++s_affinity_poll >= 30)
 		{
 			s_affinity_poll = 0;
+			{
+				char sa[PROP_VALUE_MAX] = {};
+				__system_property_get("debug.armsx2.snapat", sa);
+				s_snapat = (std::strchr(sa, ':') != nullptr) ? sa : "";
+			}
 			char value[PROP_VALUE_MAX] = {};
 			const int want = (__system_property_get("debug.armsx2.affinity", value) > 0 && value[0] >= '0' && value[0] <= '7') ?
 								 (value[0] - '0') :
