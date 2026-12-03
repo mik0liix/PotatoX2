@@ -15,6 +15,9 @@
 #include "GS/Renderers/Common/GSDrawRoad.h"
 #include "GS/Renderers/Common/GSFastStencilShadow.h"
 #include "GS/Renderers/Common/GSMeasurementOverrides.h"
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 #include "GS/Renderers/Common/GSNativeTexelGridPolicy.h"
 #include "GS/Renderers/Common/GSReplacementAlphaSnap.h"
 #include "GS/Renderers/Common/GSStencilCounter.h"
@@ -9764,8 +9767,18 @@ void GSRendererHW::EmulateBlending(const GSDrawRows::AlphaRange& rt_alpha, DATEO
 	const bool blend_mix3_factor_shape = (blendfix & 2) && blend_mix3 && !blend_mix1 && !blend_mix2 && blend.dst == GSDevice::SRC1_COLOR;
 	const bool blend_mix1_factor_shape = blend_mix1 && !blend_mix2 && !blend_mix3 && !blend_mix1_rewrites_src1 &&
 	                                     blend.dst == GSDevice::INV_SRC1_COLOR;
+#if defined(__ANDROID__)
+	// Bench switch (debug.armsx2.mixcarry=1, read once): the factor road also where dual source exists, for the
+	// draws it needs no second pass for (malisx2 on Bifrost blends a SRC1 factor in a blend shader).
+	static const bool s_bench_mixcarry = [] {
+		char v[PROP_VALUE_MAX] = {};
+		return __system_property_get("debug.armsx2.mixcarry", v) > 0 && v[0] == '1';
+	}();
+#else
+	static constexpr bool s_bench_mixcarry = false;
+#endif
 	const bool blend_mix_factor_road =
-		!features.dual_source_blend && blend_mix && (blend_mix1_factor_shape || blend_mix3_factor_shape) &&
+		(!features.dual_source_blend || s_bench_mixcarry) && blend_mix && (blend_mix1_factor_shape || blend_mix3_factor_shape) &&
 		!blend_ad_alpha_masked && !PABE &&
 		// Only As reaches the blend unit through SRC1; Ad and Af already use DST_ALPHA/CONST_COLOR.
 		m_conf.ps.blend_c == 0 &&
@@ -9817,7 +9830,7 @@ void GSRendererHW::EmulateBlending(const GSDrawRows::AlphaRange& rt_alpha, DATEO
 	// 2 never blends and reads no second output, so it differs from the one-pass result in nothing.
 	// The alpha-test second pass must not write alpha (it keeps the factor), so FB_ONLY is out.
 	const bool blend_mix_factor_alpha_pass =
-		(blendfix & 4) && blend_mix_factor_is_alpha && !blend_mix_factor_fits_dst_alpha && !blend_mix_factor_rides_masked_alpha &&
+		(blendfix & 4) && !features.dual_source_blend && blend_mix_factor_is_alpha && !blend_mix_factor_fits_dst_alpha && !blend_mix_factor_rides_masked_alpha &&
 		m_conf.colormask.wa && m_conf.colormask.logic_op == GSAlphaBitLogicOp::Off &&
 		g_gs_device->GetRenderAPI() == RenderAPI::Vulkan && !over_one_two_pass &&
 		(m_conf.alpha_test == GSHWDrawConfig::AlphaTestMode::NONE || m_conf.alpha_test == GSHWDrawConfig::AlphaTestMode::KEEP ||
