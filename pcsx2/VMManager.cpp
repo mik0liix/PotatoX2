@@ -4050,7 +4050,21 @@ void VMManager::Internal::VSyncOnCPUThread()
 			const std::string tag = s_snapat.substr(0, colon);
 			for (const std::string_view n : StringUtil::SplitString(std::string_view(s_snapat).substr(colon + 1), ','))
 			{
-				if (StringUtil::FromChars<u32>(n).value_or(0) != frame || frame == 0)
+				// "<n>" or a range "<first>-<last>/<step>" (a property holds 91 characters).
+				bool hit = false;
+				if (const size_t dash = n.find('-'); dash != std::string_view::npos)
+				{
+					const size_t slash = n.find('/');
+					const u32 a = StringUtil::FromChars<u32>(n.substr(0, dash)).value_or(0);
+					const u32 b = StringUtil::FromChars<u32>(n.substr(dash + 1, slash == std::string_view::npos ? std::string_view::npos : slash - dash - 1)).value_or(0);
+					const u32 s = slash == std::string_view::npos ? 1 : StringUtil::FromChars<u32>(n.substr(slash + 1)).value_or(1);
+					hit = s > 0 && frame >= a && frame <= b && (frame - a) % s == 0;
+				}
+				else
+				{
+					hit = StringUtil::FromChars<u32>(n).value_or(0) == frame;
+				}
+				if (!hit || frame == 0)
 					continue;
 				if (THREAD_VU1)
 					vu1Thread.WaitVU();

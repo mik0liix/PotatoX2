@@ -1870,6 +1870,10 @@ std::atomic<int> g_bench_blendfix{7}; // debug.armsx2.blendfix (VMManager): whic
 #include <dlfcn.h>
 // Bench: render pass ends per caller (EndRenderPass), GS thread only. debug.armsx2.rpcensus=1.
 static bool g_bench_rpcensus = false;
+#endif
+// Eager read transition, see OMSetRenderTargets. On by default; Android: debug.armsx2.eagerread=0 turns it off (A/B).
+static bool g_eager_read = true;
+#ifdef __ANDROID__
 static std::unordered_map<uintptr_t, std::pair<u64, u64>> g_bench_rp_causes;
 static u32 g_bench_rp_frames = 0;
 // Bench: one frame's render passes in order (debug.armsx2.rptrace=<n>, a new n starts a capture of the next
@@ -1916,6 +1920,9 @@ bool GSDeviceVK::UsePresentThread()
 	if (m_present_thread_poll == 30)
 	{
 		char rc[PROP_VALUE_MAX] = {};
+		char er[PROP_VALUE_MAX] = {};
+		__system_property_get("debug.armsx2.eagerread", er);
+		g_eager_read = er[0] != '0';
 		__system_property_get("debug.armsx2.rpcensus", rc);
 		const bool on = rc[0] == '1';
 		if (on != g_bench_rpcensus)
@@ -4933,6 +4940,20 @@ void GSDeviceVK::ResolveFeedbackConsumers(const GSSelfReadRoadDecision& road)
 	carry.framebuffer_fetch = m_features.framebuffer_fetch;
 	carry.feedback_loop_layout = UseFeedbackLoopLayout();
 	m_features.feedback_carry = GSFeedbackCarryForDevice(carry);
+#ifdef __ANDROID__
+	// Measured (on by default, debug.armsx2.carryia=0 turns it off): Mali on the barrier-ordered input-attachment road (no fetch, no
+	// layout road). Each reader keeps its own barrier inside the held pass, as on the Honeykrisp road.
+	{
+		char v[PROP_VALUE_MAX] = {};
+		__system_property_get("debug.armsx2.carryia", v);
+		if (v[0] != '0' && IsDeviceMali() && m_features.texture_barrier && !m_features.framebuffer_fetch &&
+			!carry.feedback_loop_layout && m_features.feedback_carry == GSFeedbackCarry::None)
+		{
+			m_features.feedback_carry = GSFeedbackCarry::NonReaders;
+			Console.WriteLn("VK: feedback carry for non-readers on the barrier road (Mali)");
+		}
+	}
+#endif
 }
 
 bool GSDeviceVK::ResolveDepthFeedback(const GSSelfReadRoadDecision& road)
@@ -6394,7 +6415,29 @@ void GSDeviceVK::OMSetRenderTargets(
 			e.first++;
 		}
 #endif
+		GSTextureVK* const old_rt = m_current_render_target;
 		EndRenderPass();
+
+		// Eager read transition. A target a draw samples while a later pass is open forces that pass to
+		// end for the layout change (a strip copied out, then read back into the frame while the frame's
+		// pass is open). When such a target's own pass ends here, outside any pass, move it to the read
+		// layout now. A wrong guess costs one transition back when it is drawn to again, and unlearns.
+		if (g_eager_read && old_rt && old_rt != vkRt && old_rt != vkDs && old_rt->m_read_after_rt && old_rt->GetState() == GSTexture::State::Dirty &&
+			old_rt->GetLayout() == GSTextureVK::Layout::ColorAttachment)
+		{
+			old_rt->TransitionToLayout(GSTextureVK::Layout::ShaderReadOnly);
+			old_rt->m_eager_read_pending = true;
+			for (u32 i = 0; i < NUM_TFX_TEXTURES; i++)
+			{
+				if (m_tfx_textures[i] == old_rt)
+					m_dirty_flags |= (DIRTY_FLAG_TFX_TEXTURE_0 << i);
+			}
+		}
+		if (vkRt && vkRt->m_eager_read_pending)
+		{
+			vkRt->m_read_after_rt = false;
+			vkRt->m_eager_read_pending = false;
+		}
 
 		if (vkRt)
 		{
@@ -9526,11 +9569,17 @@ void GSDeviceVK::PSSetShaderResource(int i, GSTexture* sr, bool check_state, Res
 
 			vkTex->CommitClear();
 
+			vkTex->m_eager_read_pending = false;
 			if (vkTex->GetLayout() != layout)
 			{
 				update_layout = true;
 				if (InRenderPass())
 				{
+					// A target sampled while another target's pass is open: the transition costs that
+					// pass. Next time this target's own pass ends, move it to the read layout right there.
+					if (vkTex->GetLayout() == GSTextureVK::Layout::ColorAttachment && vkTex != m_current_render_target &&
+						layout == GSTextureVK::Layout::ShaderReadOnly)
+						vkTex->m_read_after_rt = true;
 					GL_INS("Ending render pass due to resource transition");
 					EndRenderPass();
 				}

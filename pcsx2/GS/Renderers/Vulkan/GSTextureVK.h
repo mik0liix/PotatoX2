@@ -51,6 +51,13 @@ public:
 	/// first use; VK_NULL_HANDLE if the image has no stencil aspect or the view cannot be made.
 	VkImageView GetStencilView();
 	__fi Layout GetLayout() const { return m_layout; }
+
+	/// Eager read transition (GSDeviceVK::OMSetRenderTargets). read_after_rt: a draw sampled this target
+	/// while another target's pass was open, which ended that pass for the layout change.
+	/// eager_read_pending: moved to the read layout early, and nothing has sampled it since.
+	bool m_read_after_rt = false;
+	bool m_eager_read_pending = false;
+
 	bool IsShaderWriteMode() const override { return GetLayout() == Layout::ReadWriteImage; }
 
 	__fi VkFormat GetVkFormat() const { return m_vk_format; }
