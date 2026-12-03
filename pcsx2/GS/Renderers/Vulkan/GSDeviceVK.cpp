@@ -1873,6 +1873,15 @@ static bool g_bench_rpcensus = false;
 #endif
 // Eager read transition, see OMSetRenderTargets. On by default; Android: debug.armsx2.eagerread=0 turns it off (A/B).
 static bool g_eager_read = true;
+// Ceiling measurement only (debug.armsx2.skipstrip=1, wrong picture): drop the strip channel-shuffle chain.
+static int g_bench_skip_strip = 0; // 1 drop the chain; 2 all channels; 3 plain copy shader; 4 both
+// Marginal-cost test (debug.armsx2.dupstrip=<role><how>, role A/B/C, how 1 = again in the same pass, 2 = again in a
+// pass of its own): one strip role's draws are drawn twice. A role whose draw is idempotent leaves the picture
+// byte-identical (snapat proves it), so the counter difference is that role's cost alone.
+static char g_bench_dup_role = 0;
+static int g_bench_dup_how = 0;
+static bool g_bench_dup_inner = false;
+static std::atomic<u32> g_bench_strip_roles[3] = {};
 #ifdef __ANDROID__
 static std::unordered_map<uintptr_t, std::pair<u64, u64>> g_bench_rp_causes;
 static u32 g_bench_rp_frames = 0;
@@ -1923,6 +1932,21 @@ bool GSDeviceVK::UsePresentThread()
 		char er[PROP_VALUE_MAX] = {};
 		__system_property_get("debug.armsx2.eagerread", er);
 		g_eager_read = er[0] != '0';
+		char ss[PROP_VALUE_MAX] = {};
+		__system_property_get("debug.armsx2.skipstrip", ss);
+		g_bench_skip_strip = (ss[0] >= '1' && ss[0] <= '4') ? ss[0] - '0' : 0;
+		char ds[PROP_VALUE_MAX] = {};
+		__system_property_get("debug.armsx2.dupstrip", ds);
+		const bool dup_ok = (ds[0] == 'A' || ds[0] == 'B' || ds[0] == 'C') && (ds[1] == '1' || ds[1] == '2');
+		g_bench_dup_role = dup_ok ? ds[0] : 0;
+		g_bench_dup_how = dup_ok ? ds[1] - '0' : 0;
+		{
+			const u32 a = g_bench_strip_roles[0].exchange(0), b = g_bench_strip_roles[1].exchange(0),
+					  c = g_bench_strip_roles[2].exchange(0);
+			if (a | b | c)
+				Console.WriteLn("GS: strip roles over 30 presents A=%u B=%u C=%u dup=%c%d", a, b, c,
+					g_bench_dup_role ? g_bench_dup_role : '-', g_bench_dup_how);
+		}
 		__system_property_get("debug.armsx2.rpcensus", rc);
 		const bool on = rc[0] == '1';
 		if (on != g_bench_rpcensus)
@@ -10593,6 +10617,49 @@ bool GSDeviceVK::DateCopyLive(const GSHWDrawConfig& config)
 void GSDeviceVK::DoRenderHW(GSHWDrawConfig& config)
 {
 #ifdef __ANDROID__
+	// Ceiling measurement: the strip chain is the shuffles that write a 64-wide target, read one, or
+	// write a strip of at most 66 columns in place.
+	if (g_bench_skip_strip && config.ps.shuffle &&
+		((config.rt && config.rt->GetWidth() == 64) || (config.tex && config.tex->GetWidth() == 64) ||
+			(config.ps.tex_is_fb && config.drawarea.width() <= 66)))
+	{
+		if (g_bench_skip_strip == 1)
+			return;
+		// Diagnosis only (wrong picture): which part of a strip draw costs.
+		if (g_bench_skip_strip == 2 || g_bench_skip_strip == 4)
+			config.colormask.wrgba = 0xF;
+		if (g_bench_skip_strip == 3 || g_bench_skip_strip == 4)
+		{
+			config.ps.shuffle = 0;
+			config.ps.process_ba = 0;
+			config.ps.process_rg = 0;
+			config.ps.shuffle_across = 0;
+		}
+	}
+	// Strip roles: A writes the 64-wide strip, C reads it back into the frame, B rewrites a strip of the frame
+	// in place.
+	if (config.ps.shuffle && !g_bench_dup_inner)
+	{
+		const bool rt64 = config.rt && config.rt->GetWidth() == 64;
+		const char role = rt64 ? 'A' :
+						  (config.tex && config.tex->GetWidth() == 64) ? 'C' :
+						  (config.ps.tex_is_fb && config.drawarea.width() <= 66) ? 'B' : 0;
+		if (role)
+		{
+			g_bench_strip_roles[role - 'A']++;
+			if (role == g_bench_dup_role)
+			{
+				GSHWDrawConfig again = config;
+				g_bench_dup_inner = true;
+				DoRenderHW(config);
+				if (g_bench_dup_how == 2)
+					EndRenderPass();
+				DoRenderHW(again);
+				g_bench_dup_inner = false;
+				return;
+			}
+		}
+	}
 	// rptrace: one line per draw under the pass it drew into -- what it reads and writes, what the shader does,
 	// and the backend's CPU time for it (this function only; the renderer's own decision time is not in it).
 	struct BenchDrawTrace
@@ -10624,6 +10691,25 @@ void GSDeviceVK::DoRenderHW(GSHWDrawConfig& config)
 			static_cast<int>(ps.tex_is_fb), static_cast<int>(ps.date), static_cast<int>(ps.ztst), static_cast<int>(ps.atst),
 			(config.road.rt_loop ? 1 : 0) | (config.road.clone_rt ? 2 : 0) | (config.road.depth_loop ? 4 : 0) | (config.road.depth_read ? 8 : 0),
 			static_cast<int>(config.require_one_barrier), static_cast<int>(config.require_full_barrier));
+		s += fmt::format(" dss={}{}{}{} wm={:x} blendon={} afail={}", static_cast<int>(config.depth.ztst), static_cast<int>(config.depth.zwe),
+			static_cast<int>(config.depth.date), static_cast<int>(config.depth.date_one), static_cast<int>(config.colormask.wrgba),
+			static_cast<int>(config.blend.enable), static_cast<int>(config.ps.afail));
+		if (config.ps.shuffle)
+		{
+			// The whole shuffle: selector, write mask, blend, constants and the corner vertices.
+			s += fmt::format(" pskey={:016x}:{:016x} wrgba={:x} blendon={} fbm={},{},{},{} cs={},{},{},{} cso={},{} ta={},{}",
+				config.ps.key_lo, config.ps.key_hi, static_cast<int>(config.colormask.wrgba), static_cast<int>(config.blend.enable),
+				config.cb_ps.FbMask.x, config.cb_ps.FbMask.y, config.cb_ps.FbMask.z, config.cb_ps.FbMask.w,
+				config.cb_ps.ChannelShuffle.x, config.cb_ps.ChannelShuffle.y, config.cb_ps.ChannelShuffle.z, config.cb_ps.ChannelShuffle.w,
+				config.cb_ps.ChannelShuffleOffset.x, config.cb_ps.ChannelShuffleOffset.y,
+				config.cb_ps.TA_MaxDepth_Af.x, config.cb_ps.TA_MaxDepth_Af.y);
+			for (u32 i = 0; i < config.nverts && i < 4; i++)
+			{
+				const GSVertex& v = config.verts[i];
+				s += fmt::format(" v{}=xy{},{}/st{},{}/uv{},{}/c{:08x}", i, v.XYZ.X, v.XYZ.Y, v.ST.S, v.ST.T, v.U, v.V,
+					v.RGBAQ.U32[0]);
+			}
+		}
 	}
 #endif
 	// What the draw writes makes those bits of the kept target copy stale (GSRunSnapshot.h). The draw's own decision

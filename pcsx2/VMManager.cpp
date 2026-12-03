@@ -4078,6 +4078,14 @@ void VMManager::Internal::VSyncOnCPUThread()
 						static_cast<unsigned long long>(ee), static_cast<unsigned long long>(vu1), static_cast<unsigned long long>(vu1r));
 					std::fclose(f);
 				}
+				// Monotonic time of each listed frame, for lining up GPU counter windows with a frame range.
+				if (FILE* f = FileSystem::OpenCFile(Path::Combine(EmuFolders::Snapshots, "snapat_t.txt").c_str(), "ab"))
+				{
+					timespec ts;
+					clock_gettime(CLOCK_MONOTONIC, &ts);
+					std::fprintf(f, "%s %u %lld\n", tag.c_str(), frame, static_cast<long long>(ts.tv_sec) * 1000000000LL + ts.tv_nsec);
+					std::fclose(f);
+				}
 				std::string path = Path::Combine(EmuFolders::Snapshots, fmt::format("bench_{}_{}.png", tag, frame));
 				MTGS::RunOnGSThread([path = std::move(path)]() { GSQueueSnapshot(path, 0); });
 				break;
