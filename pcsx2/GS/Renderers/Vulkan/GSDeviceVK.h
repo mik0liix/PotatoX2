@@ -1498,6 +1498,27 @@ private:
 	u32 m_tfx_sampler_sel = 0;
 	VkDescriptorSet m_tfx_ubo_descriptor_set = VK_NULL_HANDLE;
 	VkDescriptorSet m_tfx_texture_descriptor_set = VK_NULL_HANDLE;
+	// Without push descriptors: the TFX texture sets this command buffer already holds, by what they were
+	// written with, so a draw that binds the same textures again rebinds a set instead of allocating and
+	// writing a new one. Emptied whenever another command buffer starts (its sets come from that frame's pool).
+	struct TfxTextureSetKey
+	{
+		std::array<VkImageView, NUM_TFX_TEXTURES> views;
+		std::array<VkImageLayout, NUM_TFX_TEXTURES> layouts;
+		VkSampler sampler;
+		bool operator==(const TfxTextureSetKey&) const = default;
+	};
+	struct TfxTextureSetEntry
+	{
+		TfxTextureSetKey key;
+		VkDescriptorSet set;
+	};
+	static constexpr u32 TFX_TEXTURE_SET_CACHE_SIZE = 32;
+	std::array<TfxTextureSetEntry, TFX_TEXTURE_SET_CACHE_SIZE> m_tfx_texture_set_cache{};
+	u32 m_tfx_texture_set_cache_count = 0; // valid entries
+	u32 m_tfx_texture_set_cache_next = 0; // round-robin victim once full
+	bool m_tfx_texture_set_cache_on = true;
+	bool m_tfx_texture_set_reused = false; // the set in m_tfx_texture_descriptor_set is already written
 	VkDescriptorSet m_tfx_rt_descriptor_set = VK_NULL_HANDLE;
 	std::array<u32, NUM_TFX_DYNAMIC_OFFSETS> m_tfx_dynamic_offsets{};
 

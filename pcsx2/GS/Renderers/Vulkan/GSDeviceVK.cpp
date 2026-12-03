@@ -1260,6 +1260,14 @@ bool GSDeviceVK::ProcessDeviceExtensions()
 		m_use_push_descriptors = false;
 	if (!m_use_push_descriptors)
 		Console.Warning("VK: Using non-push-descriptor texture binding fallback.");
+#if defined(__ANDROID__)
+	// Bench switch (adb shell setprop debug.armsx2.dscache 0): allocate and write a texture set for every
+	// texture change again, as before the per-command-buffer set cache.
+	{
+		char v[PROP_VALUE_MAX] = {};
+		m_tfx_texture_set_cache_on = !(__system_property_get("debug.armsx2.dscache", v) > 0 && v[0] == '0');
+	}
+#endif
 
 	// Qualcomm's Adreno driver selects the wrong provoking vertex, so GSRendererHW's software
 	// provoking-vertex-first path runs instead. Turnip keeps the extension.
@@ -1856,6 +1864,7 @@ std::atomic<u64> g_bench_present_thread_ns{0}; // time the present thread spent 
 // Per-primitive barrier splits by cause: date, sw blend, afail, fbmask, shuffle/tex_is_fb, depth feedback, other.
 std::atomic<u64> g_bench_split_prims[7] = {};
 std::atomic<u64> g_bench_split_draws[7] = {};
+std::atomic<u64> g_bench_tfx_set_cache[2] = {}; // TFX texture sets reused / allocated (bench line ds=)
 std::atomic<int> g_bench_blendfix{7}; // debug.armsx2.blendfix (VMManager): which no-dual-source blend roads are on
 #if defined(__ANDROID__)
 #include <dlfcn.h>
@@ -2556,6 +2565,9 @@ void GSDeviceVK::ActivateCommandBuffer(u32 index)
 	}
 	resources.descriptor_pool_cursor = 0;
 	resources.descriptor_pool_cursor_sets = 0;
+	// The cached texture sets belong to the previous command buffer's pool.
+	m_tfx_texture_set_cache_count = 0;
+	m_tfx_texture_set_cache_next = 0;
 
 	// Enable commands to be recorded to the two buffers again.
 	VkCommandBufferBeginInfo begin_info = {
@@ -9887,6 +9899,30 @@ bool GSDeviceVK::ApplyTFXState(bool already_execed)
 	const VkCommandBuffer cmdbuf = GetCurrentCommandBuffer();
 	if ((flags & DIRTY_FLAG_TFX_TEXTURES) && !m_use_push_descriptors)
 	{
+		// The fresh set gets every binding written (EmitTFXState), so a set written from the same views, layouts
+		// and sampler earlier in this command buffer holds exactly what this one would.
+		TfxTextureSetKey key;
+		for (u32 i = 0; i < NUM_TFX_TEXTURES; i++)
+		{
+			key.views[i] = m_tfx_textures[i]->GetView();
+			key.layouts[i] = m_tfx_textures[i]->GetVkLayout();
+		}
+		key.sampler = m_tfx_sampler;
+		if (m_tfx_texture_set_cache_on)
+		{
+			for (u32 i = 0; i < m_tfx_texture_set_cache_count; i++)
+			{
+				if (m_tfx_texture_set_cache[i].key == key)
+				{
+					m_tfx_texture_descriptor_set = m_tfx_texture_set_cache[i].set;
+					m_tfx_texture_set_reused = true;
+					g_bench_tfx_set_cache[0].fetch_add(1, std::memory_order_relaxed);
+					EmitTFXState(flags, cmdbuf);
+					return true;
+				}
+			}
+		}
+		g_bench_tfx_set_cache[1].fetch_add(1, std::memory_order_relaxed);
 		const VkDescriptorSet ds = AllocateDescriptorSetFromFramePool(m_tfx_texture_ds_layout);
 		if (ds == VK_NULL_HANDLE) [[unlikely]]
 		{
@@ -9902,6 +9938,15 @@ bool GSDeviceVK::ApplyTFXState(bool already_execed)
 			return ApplyTFXState(true);
 		}
 		m_tfx_texture_descriptor_set = ds;
+		if (m_tfx_texture_set_cache_on)
+		{
+			u32 slot;
+			if (m_tfx_texture_set_cache_count < TFX_TEXTURE_SET_CACHE_SIZE)
+				slot = m_tfx_texture_set_cache_count++;
+			else
+				slot = std::exchange(m_tfx_texture_set_cache_next, (m_tfx_texture_set_cache_next + 1) % TFX_TEXTURE_SET_CACHE_SIZE);
+			m_tfx_texture_set_cache[slot] = {key, ds};
+		}
 	}
 
 	EmitTFXState(flags, cmdbuf);
@@ -9937,7 +9982,9 @@ void GSDeviceVK::EmitTFXState(u32 flags, VkCommandBuffer cmdbuf)
 			ds = m_tfx_texture_descriptor_set;
 		}
 
-		AddTFXTextureWrites(dsub, ds, m_tfx_textures, m_tfx_sampler, flags);
+		// A set reused from the cache (ApplyTFXState) was written with these very textures already.
+		if (!std::exchange(m_tfx_texture_set_reused, false))
+			AddTFXTextureWrites(dsub, ds, m_tfx_textures, m_tfx_sampler, flags);
 
 		if (m_use_push_descriptors)
 		{

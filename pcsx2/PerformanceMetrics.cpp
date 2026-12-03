@@ -323,6 +323,7 @@ extern std::atomic<u64> g_bench_present_thread_ns;
 extern std::atomic<u64> g_bench_split_prims[7];
 extern std::atomic<u64> g_bench_split_draws[7];
 extern std::atomic<u64> g_bench_clear_memo[3];
+extern std::atomic<u64> g_bench_tfx_set_cache[2]; // GSDeviceVK.cpp
 
 // Perf log file for devices that cannot reach adb (a handheld played away from the PC): the bench line of every
 // update window, plus each core's clock, gathered here for the app to append to a file in Documents
@@ -677,6 +678,14 @@ void PerformanceMetrics::Update(bool gs_register_write, bool fb_blit, bool is_sk
 				pos += std::snprintf(split + pos, sizeof(split) - pos, "%s%.2f", i ? "/" : "", static_cast<double>(c - s_last_c[i]) / frames);
 				s_last_c[i] = c;
 			}
+			// TFX texture sets per frame on the non-push path: reused from the command buffer's cache / allocated.
+			static u64 s_last_ds[2] = {};
+			const u64 ds0 = g_bench_tfx_set_cache[0].load(std::memory_order_relaxed);
+			const u64 ds1 = g_bench_tfx_set_cache[1].load(std::memory_order_relaxed);
+			pos += std::snprintf(split + pos, sizeof(split) - pos, " ds=%.1f/%.1f", static_cast<double>(ds0 - s_last_ds[0]) / frames,
+				static_cast<double>(ds1 - s_last_ds[1]) / frames);
+			s_last_ds[0] = ds0;
+			s_last_ds[1] = ds1;
 		}
 		// The GPU work handed over per frame (GSPerfMon, averaged over its last 32 frames): on a tiler the passes
 		// and their area are the tile load/store bill, which no GPU timer reports where the driver lacks timestamps.
