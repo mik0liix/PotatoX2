@@ -9767,18 +9767,10 @@ void GSRendererHW::EmulateBlending(const GSDrawRows::AlphaRange& rt_alpha, DATEO
 	const bool blend_mix3_factor_shape = (blendfix & 2) && blend_mix3 && !blend_mix1 && !blend_mix2 && blend.dst == GSDevice::SRC1_COLOR;
 	const bool blend_mix1_factor_shape = blend_mix1 && !blend_mix2 && !blend_mix3 && !blend_mix1_rewrites_src1 &&
 	                                     blend.dst == GSDevice::INV_SRC1_COLOR;
-#if defined(__ANDROID__)
-	// Bench switch (debug.armsx2.mixcarry=1, read once): the factor road also where dual source exists, for the
-	// draws it needs no second pass for (malisx2 on Bifrost blends a SRC1 factor in a blend shader).
-	static const bool s_bench_mixcarry = [] {
-		char v[PROP_VALUE_MAX] = {};
-		return __system_property_get("debug.armsx2.mixcarry", v) > 0 && v[0] == '1';
-	}();
-#else
-	static constexpr bool s_bench_mixcarry = false;
-#endif
+	// Where a SRC1 factor is a blend shader (features.src1_blend_in_shader) the road is taken too, without its
+	// alpha pass (blend_mix_factor_alpha_pass needs no dual source).
 	const bool blend_mix_factor_road =
-		(!features.dual_source_blend || s_bench_mixcarry) && blend_mix && (blend_mix1_factor_shape || blend_mix3_factor_shape) &&
+		(!features.dual_source_blend || features.src1_blend_in_shader) && blend_mix && (blend_mix1_factor_shape || blend_mix3_factor_shape) &&
 		!blend_ad_alpha_masked && !PABE &&
 		// Only As reaches the blend unit through SRC1; Ad and Af already use DST_ALPHA/CONST_COLOR.
 		m_conf.ps.blend_c == 0 &&

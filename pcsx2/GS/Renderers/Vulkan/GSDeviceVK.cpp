@@ -4865,6 +4865,10 @@ void GSDeviceVK::ResolveFeatureTable()
 	// gsrunner -no-dual-source reports the feature absent to the renderer while the device keeps it
 	// enabled, which is what a driver without it looks like from GSRendererHW's side.
 	m_features.dual_source_blend = m_device_features.dualSrcBlend && !g_gs_measurement_overrides.no_dual_source;
+	// malisx2 on Bifrost blends a SRC1 factor in a blend shader. Measured on a Mali-G52 (GoW2, GPU pinned at
+	// 384 MHz): the factor in the primary alpha, fixed-function, for the mixes that need no second pass costs
+	// 0.32 ms a frame less; at most 3/255 apart from the blend shader's rounding, in no frame more.
+	m_features.src1_blend_in_shader = m_features.dual_source_blend && IsDeviceMaliSX2() && IsDeviceMali();
 #if defined(__ANDROID__)
 	// Bench switch (adb shell setprop debug.armsx2.nodualsrc 1): the same as gsrunner -no-dual-source, read when the
 	// device is created -- on malisx2 (Bifrost) a SRC1 factor is a blend shader, not fixed-function blending.
