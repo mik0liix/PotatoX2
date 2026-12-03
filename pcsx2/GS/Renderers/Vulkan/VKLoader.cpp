@@ -21,6 +21,10 @@
 #include "common/FileSystem.h"
 #include "common/Path.h"
 #include "adrenotools/driver.h"
+#include "fmt/format.h"
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 #endif
 
 extern "C" {
@@ -221,7 +225,38 @@ bool Vulkan::LoadVulkanLibrary(Error* error)
 #if defined(ARMSX2_USE_ADRENOTOOLS)
 	// User-picked custom driver (e.g. Mesa Turnip from K11MCH1/AdrenoToolsDrivers)
 	// takes priority.
-	const CustomDriverRequest custom_driver = GetCustomDriverRequest();
+	CustomDriverRequest custom_driver = GetCustomDriverRequest();
+#if defined(__ANDROID__)
+	{
+		// Bench override (adb shell setprop debug.armsx2.vkdriver <id> / 0): load the pack installed in
+		// files/drivers/<id>/ (meta.json's libraryName read from the pack's only .so), or with 0 the
+		// system driver, whatever the user picked -- for interleaved driver A/B without the UI.
+		char value[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.vkdriver", value) > 0)
+		{
+			if (value[0] == '0' && value[1] == 0)
+				custom_driver = {};
+			else
+			{
+				Dl_info info = {};
+				std::string hook_dir;
+				if (dladdr(reinterpret_cast<void*>(&Vulkan::LoadVulkanLibrary), &info) && info.dli_fname)
+					hook_dir = std::string(Path::GetDirectory(info.dli_fname));
+				const std::string dir = fmt::format("/data/user/0/com.armsx2/files/drivers/{}/", value);
+				FileSystem::FindResultsArray files;
+				std::string lib;
+				if (FileSystem::FindFiles(dir.c_str(), "*.so", FILESYSTEM_FIND_FILES, &files) && !files.empty())
+					lib = std::string(Path::GetFileName(files[0].FileName));
+				custom_driver = {};
+				custom_driver.dir = dir;
+				custom_driver.name = lib;
+				custom_driver.redirect_dir = dir + "redirect/";
+				custom_driver.hook_lib_dir = hook_dir;
+				Console.WriteLn("VKLoader: bench override vkdriver=%s lib=%s hook=%s", value, lib.c_str(), hook_dir.c_str());
+			}
+		}
+	}
+#endif
 	const bool custom_opened = custom_driver.IsSet() && TryOpenAdrenotoolsDriver(s_vulkan_library, custom_driver, error);
 	{
 		std::lock_guard lock(s_custom_driver_status_mutex);
