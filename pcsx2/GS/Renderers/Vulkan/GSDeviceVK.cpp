@@ -1876,6 +1876,7 @@ static u32 g_bench_rp_frames = 0;
 // frame): files/rptrace.txt, a line per pass with its targets, area, draws, copies before it and who ended it.
 static int g_bench_rptrace_state = 0; // 0 idle, 1 armed (starts at the next present), 2 recording
 static std::string g_bench_rptrace;
+static std::string g_bench_rptrace_dl; // the current pass's draw lines, written after its pass line
 static double g_bench_rptrace_draws = 0, g_bench_rptrace_copies = 0;
 static void BenchRpTraceTex(std::string& s, const char* tag, const GSTexture* t)
 {
@@ -9752,6 +9753,8 @@ void GSDeviceVK::EndRenderPass()
 		const uintptr_t off = dladdr(ra, &info) ? reinterpret_cast<uintptr_t>(ra) - reinterpret_cast<uintptr_t>(info.dli_fbase) : 0;
 		const double draws = g_perfmon.GetCounter(GSPerfMon::DrawCalls);
 		g_bench_rptrace += fmt::format(" draws={:.0f} end={:x}\n", draws - g_bench_rptrace_draws, off);
+		g_bench_rptrace += g_bench_rptrace_dl;
+		g_bench_rptrace_dl.clear();
 		g_bench_rptrace_draws = draws;
 		g_bench_rptrace_copies = g_perfmon.GetCounter(GSPerfMon::TextureCopies);
 	}
@@ -10540,6 +10543,40 @@ bool GSDeviceVK::DateCopyLive(const GSHWDrawConfig& config)
 
 void GSDeviceVK::DoRenderHW(GSHWDrawConfig& config)
 {
+#ifdef __ANDROID__
+	// rptrace: one line per draw under the pass it drew into -- what it reads and writes, what the shader does,
+	// and the backend's CPU time for it (this function only; the renderer's own decision time is not in it).
+	struct BenchDrawTrace
+	{
+		std::chrono::steady_clock::time_point t0;
+		bool on;
+		std::string line;
+		~BenchDrawTrace()
+		{
+			if (on)
+				g_bench_rptrace_dl += line + fmt::format(" cpu_us={}\n", std::chrono::duration_cast<std::chrono::microseconds>(
+					std::chrono::steady_clock::now() - t0).count());
+		}
+	} bench_draw{std::chrono::steady_clock::now(), g_bench_rptrace_state == 2, {}};
+	if (bench_draw.on)
+	{
+		std::string& s = bench_draw.line;
+		const GSHWDrawConfig::PSSelector& ps = config.ps;
+		s += fmt::format("    D prims={} verts={} topo={} area={}x{}@{},{}", config.indices_per_prim ? config.nindices / config.indices_per_prim : 0,
+			config.nverts, static_cast<int>(config.topology), config.drawarea.width(), config.drawarea.height(),
+			config.drawarea.x, config.drawarea.y);
+		BenchRpTraceTex(s, "tex", config.tex);
+		BenchRpTraceTex(s, "rt", config.rt);
+		BenchRpTraceTex(s, "ds", config.ds);
+		s += fmt::format(" tfx={} shuf={}{}{} ch={} blend={}{}{}{}/hw{}/mix{} fbmask={} texfb={} date={} ztst={} atst={} road={} bar={}{}",
+			static_cast<int>(ps.tfx), static_cast<int>(ps.shuffle), static_cast<int>(ps.process_ba), static_cast<int>(ps.process_rg),
+			static_cast<int>(ps.channel), static_cast<int>(ps.blend_a), static_cast<int>(ps.blend_b), static_cast<int>(ps.blend_c),
+			static_cast<int>(ps.blend_d), static_cast<int>(ps.blend_hw), static_cast<int>(ps.blend_mix), static_cast<int>(ps.fbmask),
+			static_cast<int>(ps.tex_is_fb), static_cast<int>(ps.date), static_cast<int>(ps.ztst), static_cast<int>(ps.atst),
+			(config.road.rt_loop ? 1 : 0) | (config.road.clone_rt ? 2 : 0) | (config.road.depth_loop ? 4 : 0) | (config.road.depth_read ? 8 : 0),
+			static_cast<int>(config.require_one_barrier), static_cast<int>(config.require_full_barrier));
+	}
+#endif
 	// What the draw writes makes those bits of the kept target copy stale (GSRunSnapshot.h). The draw's own decision
 	// reads the set as it stood before.
 	const u8 snapshot_stale = m_run_snapshot.stale;
