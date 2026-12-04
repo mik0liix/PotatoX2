@@ -68,11 +68,16 @@ namespace GSWriteHelpers
 			int helpers = 0;
 			int min_bytes = 32 * 1024;
 			int spin_us = 0; // spin after a job before sleeping (debug.armsx2.wispin); 0 sleeps at once
+			int chunk_granules = 0; // block rows per chunk (debug.armsx2.wichunk); 0 = about two chunks per thread
+			int nap_us = 0; // debug.armsx2.winap: helpers wake themselves every nap_us; the GS thread never wakes them
+			std::atomic<u64> stat_helper_rows{0}, stat_rows{0}; // rows written by helpers, rows shared in all
 			std::vector<std::thread> threads;
 
 			// Two job slots by job id parity: the caller waits for every chunk of a job before the next one, so a slot
-			// is only rewritten two jobs later. `next` holds (job id << 32 | next chunk); a chunk is claimed by a
-			// compare-exchange that also checks the id, so a late helper cannot take a chunk of a newer job.
+			// is only rewritten two jobs later. `next` holds (job id << 48 | front << 24 | back): the GS thread claims
+			// chunks from the front, helpers from the back, so helpers only pick up what the GS thread has not reached
+			// (a bonus, not a share it must wait for). A claim is a compare-exchange of the whole word, id included,
+			// so a late helper cannot take a chunk of a newer job.
 			Job jobs[2];
 			u32 job_id = 0;
 			alignas(64) std::atomic<u64> generation{0}; // bumped per job, wakes helpers; own cache line for WFE
@@ -85,20 +90,26 @@ namespace GSWriteHelpers
 			std::condition_variable cv;
 			std::atomic<int> sleeping{0};
 
-			// Claims and writes chunks of the current job until none are left.
-			void Work()
+			// Claims and writes chunks of the current job until none are left: from the front (GS thread) or the back.
+			void Work(bool from_back)
 			{
 				u64 v = next.load(std::memory_order_acquire);
 				for (;;)
 				{
-					const Job& j = jobs[(v >> 32) & 1];
-					const int c = static_cast<int>(static_cast<u32>(v));
-					if (c >= j.chunks.load(std::memory_order_acquire))
+					const u32 front = static_cast<u32>(v >> 24) & 0xFFFFFF;
+					const u32 back = static_cast<u32>(v) & 0xFFFFFF;
+					if (front >= back)
 						return;
-					if (!next.compare_exchange_weak(v, v + 1, std::memory_order_acq_rel, std::memory_order_acquire))
+					const Job& j = jobs[(v >> 48) & 1];
+					const u64 nv = from_back ? v - 1 : v + (1ull << 24);
+					if (!next.compare_exchange_weak(v, nv, std::memory_order_acq_rel, std::memory_order_acquire))
 						continue; // v reloaded: another claim, or a newer job
+					const int c = static_cast<int>(from_back ? back - 1 : front);
 					const int first = c * j.chunk_rows;
-					j.fn(j.ctx, first, std::min(j.chunk_rows, j.rows - first));
+					const int n = std::min(j.chunk_rows, j.rows - first);
+					j.fn(j.ctx, first, n);
+					if (from_back)
+						stat_helper_rows.fetch_add(n, std::memory_order_relaxed);
 					done.fetch_add(1, std::memory_order_release);
 					v = next.load(std::memory_order_acquire);
 				}
@@ -129,6 +140,12 @@ namespace GSWriteHelpers
 					u64 g;
 					while ((g = generation.load(std::memory_order_acquire)) == seen && std::chrono::steady_clock::now() < spin_end)
 						WaitForLineChange(generation, seen);
+					if (g == seen && nap_us > 0)
+					{
+						// Self-paced: nap and look again, so the GS thread pays no wake-up.
+						std::this_thread::sleep_for(std::chrono::microseconds(nap_us));
+						continue;
+					}
 					if (g == seen)
 					{
 						std::unique_lock lock(mtx);
@@ -138,7 +155,7 @@ namespace GSWriteHelpers
 						g = generation.load(std::memory_order_acquire);
 					}
 					seen = g;
-					Work();
+					Work(true);
 				}
 			}
 
@@ -199,6 +216,10 @@ namespace GSWriteHelpers
 					min_bytes = std::atoi(v);
 				if (__system_property_get("debug.armsx2.wispin", v) > 0)
 					spin_us = std::clamp(std::atoi(v), 0, 5000);
+				if (__system_property_get("debug.armsx2.winap", v) > 0)
+					nap_us = std::clamp(std::atoi(v), 0, 100000);
+				if (__system_property_get("debug.armsx2.wichunk", v) > 0)
+					chunk_granules = std::clamp(std::atoi(v), 0, 4096);
 #endif
 				if (!mask)
 					helpers = 0; // cannot tell the little cores apart: helpers would land on the big ones
@@ -238,10 +259,10 @@ namespace GSWriteHelpers
 		Pool& p = GetPool();
 		granule = std::max(granule, 1);
 		const int units = (rows + granule - 1) / granule;
-		// Twice as many chunks as threads, so the faster caller takes the larger share.
+		// Twice as many chunks as threads by default; debug.armsx2.wichunk sets block rows per chunk (1 = finest).
 		const int want = std::max(1, std::min(units, 2 * (p.helpers + 1)));
-		const int chunk_rows = ((units + want - 1) / want) * granule;
-		const int chunks = (rows + chunk_rows - 1) / chunk_rows;
+		const int chunk_rows = p.chunk_granules > 0 ? p.chunk_granules * granule : ((units + want - 1) / want) * granule;
+		const int chunks = std::min((rows + chunk_rows - 1) / chunk_rows, 0xFFFFFF);
 		if (p.helpers == 0 || chunks < 2)
 		{
 			fn(ctx, 0, rows);
@@ -256,8 +277,8 @@ namespace GSWriteHelpers
 		j.chunk_rows = chunk_rows;
 		j.chunks.store(chunks, std::memory_order_relaxed);
 		p.done.store(0, std::memory_order_relaxed);
-		p.next.store(static_cast<u64>(id) << 32, std::memory_order_release);
-		if (p.sleeping.load(std::memory_order_acquire) > 0)
+		p.next.store((static_cast<u64>(id & 0xFFFF) << 48) | static_cast<u64>(chunks), std::memory_order_release);
+		if (p.nap_us == 0 && p.sleeping.load(std::memory_order_acquire) > 0)
 		{
 			{
 				std::lock_guard lock(p.mtx);
@@ -270,12 +291,24 @@ namespace GSWriteHelpers
 			p.generation.fetch_add(1, std::memory_order_acq_rel);
 		}
 
-		p.Work();
+		p.Work(false);
 		// A helper that claimed a chunk finishes it; wait for those.
 		while (p.done.load(std::memory_order_acquire) < chunks)
 		{
 #if defined(__aarch64__)
 			__asm__ __volatile__("yield");
+#endif
+		}
+
+		// Share of the rows the helpers wrote, logged every 4 MB of shared rows' worth of jobs (about every 2000).
+		p.stat_rows.fetch_add(rows, std::memory_order_relaxed);
+		static u32 s_jobs = 0;
+		if (++s_jobs % 2000 == 0)
+		{
+#if defined(__ANDROID__)
+			const u64 hr = p.stat_helper_rows.exchange(0), tr = p.stat_rows.exchange(0);
+			__android_log_print(ANDROID_LOG_INFO, "armsx2-wih", "helpers wrote %.1f%% of shared rows (%llu of %llu)",
+				tr ? 100.0 * hr / tr : 0.0, (unsigned long long)hr, (unsigned long long)tr);
 #endif
 		}
 	}
