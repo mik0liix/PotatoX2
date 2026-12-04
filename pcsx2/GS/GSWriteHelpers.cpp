@@ -10,6 +10,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -19,6 +20,7 @@
 #include <unistd.h>
 #endif
 #if defined(__ANDROID__)
+#include <android/log.h>
 #include <sys/system_properties.h>
 #endif
 
@@ -39,6 +41,7 @@ namespace GSWriteHelpers
 		{
 			int helpers = 0;
 			int min_bytes = 32 * 1024;
+			int spin_us = 0; // spin after a job before sleeping (debug.armsx2.wispin); 0 sleeps at once
 			std::vector<std::thread> threads;
 
 			// Two job slots by job id parity: the caller waits for every chunk of a job before the next one, so a slot
@@ -93,8 +96,9 @@ namespace GSWriteHelpers
 				u32 seen = generation.load(std::memory_order_acquire);
 				while (!quit.load(std::memory_order_relaxed))
 				{
-					// Spin about 300 us for the next job of the burst, then sleep.
-					const auto spin_end = std::chrono::steady_clock::now() + std::chrono::microseconds(300);
+					// Spin a while for the next job of the burst (off by default: the little cores also run the EE and
+					// IOP threads part of the time), then sleep.
+					const auto spin_end = std::chrono::steady_clock::now() + std::chrono::microseconds(spin_us);
 					u32 g;
 					while ((g = generation.load(std::memory_order_acquire)) == seen && std::chrono::steady_clock::now() < spin_end)
 					{
@@ -160,14 +164,24 @@ namespace GSWriteHelpers
 
 			Pool()
 			{
+				// One helper per little core, and none on a phone with fewer than four little cores (a 2+6 layout has
+				// no spare little cores to give). debug.armsx2.wihelp: "auto", a count, or 0 (off, the default).
+				const u64 mask = LittleCores();
+				const int little = __builtin_popcountll(mask);
 #if defined(__ANDROID__)
 				char v[PROP_VALUE_MAX] = {};
 				if (__system_property_get("debug.armsx2.wihelp", v) > 0)
-					helpers = std::clamp(std::atoi(v), 0, 8);
+					helpers = (std::strcmp(v, "auto") == 0) ? (little >= 4 ? little : 0) : std::clamp(std::atoi(v), 0, 8);
 				if (__system_property_get("debug.armsx2.wimin", v) > 0 && std::atoi(v) > 0)
 					min_bytes = std::atoi(v);
+				if (__system_property_get("debug.armsx2.wispin", v) > 0)
+					spin_us = std::clamp(std::atoi(v), 0, 5000);
 #endif
-				const u64 mask = LittleCores();
+				if (!mask)
+					helpers = 0; // cannot tell the little cores apart: helpers would land on the big ones
+#if defined(__ANDROID__)
+				__android_log_print(ANDROID_LOG_INFO, "armsx2-wih", "%d helpers, little cores mask %llx", helpers, (unsigned long long)mask);
+#endif
 				for (int i = 0; i < helpers; i++)
 					threads.emplace_back([this, i, mask] { HelperMain(i, mask); });
 			}
