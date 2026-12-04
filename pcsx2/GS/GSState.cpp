@@ -1,6 +1,12 @@
 // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
 // SPDX-License-Identifier: GPL-3.0+
 
+#include <chrono>
+#if defined(__ANDROID__)
+#include <android/log.h>
+#include <sys/system_properties.h>
+#endif
+#include "GS/GSLittleStage.h"
 #include "GS/GSState.h"
 #include "GS/GSDump.h"
 #include "GS/Renderers/Common/GSFastStencilShadow.h"
@@ -396,6 +402,8 @@ bool GSFrontState::IsCoverageAlphaSupported()
 		DrainBackQueue();
 		m_cov_epoch = s_n;
 		m_cov_alpha = alpha;
+		GSStageStats::cov_n++;
+		m_back->m_rtw_used_alpha = false;
 
 		if (!(m_back->m_vt.m_primclass == GS_LINE_CLASS || m_back->m_vt.m_primclass == GS_TRIANGLE_CLASS))
 			m_cov_answer = false; // IsCoverageAlpha(), with the last draw's primclass
@@ -413,6 +421,9 @@ bool GSFrontState::IsCoverageAlphaSupported()
 			m_cov_answer = m_back->IsRTWrittenLive(m_context->ALPHA) &&
 						   (g_gs_device->Features().aa1 || pixel_runs);
 		}
+		if (!(m_back->m_vt.m_primclass == GS_LINE_CLASS || m_back->m_vt.m_primclass == GS_TRIANGLE_CLASS))
+			GSStageStats::cov_class++;
+		GSStageStats::cov_alpha += m_back->m_rtw_used_alpha;
 	}
 
 	return m_cov_answer;
@@ -897,6 +908,7 @@ void GSState::StopBackThread()
 	if (!m_back_thread.joinable())
 		return;
 
+	FlushStageBuffer();
 	m_chan->sema.WaitForEmpty();
 	m_back_thread_exit.store(true, std::memory_order_release);
 	m_chan->sema.NotifyOfWork();
@@ -905,7 +917,7 @@ void GSState::StopBackThread()
 	m_chan->consumer_running = false;
 }
 
-void GSState::DrainBackQueue()
+void GSState::DrainBackQueue(const char* site, int line)
 {
 	// Keyed on the channel, not this object's producer flag, so drains work
 	// from either side of the two-object split.
@@ -919,7 +931,99 @@ void GSState::DrainBackQueue()
 	pxAssertMsg(std::this_thread::get_id() == m_chan->drain_thread,
 		"GS back queue drained off the MTGS thread (single empty-waiter channel)");
 
+	FlushStageBuffer(); // buffered draws must reach the back thread, or WaitForEmpty sees it asleep and returns
+	const u64 t0 = GSStageStats::Now();
 	m_chan->sema.WaitForEmpty();
+	GSStageStats::drain_n++;
+	const u64 dt = GSStageStats::Now() - t0;
+	GSStageStats::drain_ns += dt;
+	GSStageStats::NoteDrain(site, line, dt);
+}
+
+u32 GSState::GSStageStats::Batch()
+{
+#if defined(__ANDROID__)
+	static const u32 n = [] {
+		char v[PROP_VALUE_MAX] = {};
+		return (__system_property_get("debug.armsx2.stagebatch", v) > 0) ? static_cast<u32>(std::max(std::atoi(v), 0)) : 0u;
+	}();
+	return n;
+#else
+	return 0;
+#endif
+}
+
+void GSState::GSStageStats::NoteDrain(const char* fn, int line, u64 ns)
+{
+	for (Site& s : sites)
+	{
+		if (!s.fn)
+			s.fn = fn, s.line = line;
+		if (s.line == line && s.fn == fn)
+		{
+			s.n++;
+			s.ns += ns;
+			return;
+		}
+	}
+}
+
+u32 GSState::GSStageStats::WatchNs()
+{
+#if defined(__ANDROID__)
+	static const u32 ns = [] {
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.stagespin", v) > 0)
+			return static_cast<u32>(std::clamp(std::atoi(v), 0, 1000000)) * 1000u;
+		// The back stage on an idle little core (GSLittleStage.h) watches for 20 ms instead of sleeping after 50 us:
+		// RG405M GoW2 cold, the MTGS thread woke it ~180 times a second; watching, never, and 49-51.5 vps vs 48-48.5.
+		return GSLittleStage::Mask() ? 20000000u : 0u;
+	}();
+	return ns;
+#else
+	return 0;
+#endif
+}
+
+u64 GSState::GSStageStats::Now()
+{
+	return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+void GSState::GSStageStats::Tick()
+{
+	pushes++;
+	if ((pushes & 255) != 0)
+		return;
+	const u64 now = Now();
+	if (last == 0)
+		last = now;
+	if (now - last < 2000000000ull)
+		return;
+#if defined(__ANDROID__)
+	static const bool on = [] {
+		char v[PROP_VALUE_MAX] = {};
+		return __system_property_get("debug.armsx2.stagestat", v) > 0 && v[0] == '1';
+	}();
+	if (on)
+	{
+		const double s = double(now - last) / 1e9;
+		__android_log_print(ANDROID_LOG_INFO, "armsx2-stage",
+			"per s: records %.0f, back woken %.0f, buffered %.0f | ring full %.0f waits %.2f ms | drains %.0f waits %.2f ms",
+			pushes / s, wakes / s, deferred / s, full_n / s, full_ns / 1e6 / s, drain_n / s, drain_ns / 1e6 / s);
+		__android_log_print(ANDROID_LOG_INFO, "armsx2-stage", "  coverage drains %.0f/s: last draw not line/tri %.0f/s, needed drawn alpha %.0f/s",
+			cov_n / s, cov_class / s, cov_alpha / s);
+		std::sort(std::begin(sites), std::end(sites), [](const Site& a, const Site& b) { return a.ns > b.ns; });
+		for (int i = 0; i < 6 && sites[i].fn; i++)
+			__android_log_print(ANDROID_LOG_INFO, "armsx2-stage", "  drain %s:%d  %.0f/s  %.2f ms/s",
+				sites[i].fn, sites[i].line, sites[i].n / s, sites[i].ns / 1e6 / s);
+	}
+	for (Site& st : sites)
+		st = {};
+#endif
+	cov_n = cov_class = cov_alpha = 0;
+	pushes = wakes = deferred = full_n = full_ns = drain_n = drain_ns = 0;
+	last = now;
 }
 
 void GSState::BackThreadLoop()
@@ -946,7 +1050,9 @@ void GSState::BackThreadLoop()
 
 	for (;;)
 	{
-		m_chan->sema.WaitForWorkWithSpin();
+		// Watch, not sleep (debug.armsx2.stagespin, us): the back stage on an idle little core keeps watching the
+		// queue in WFE, so the MTGS thread hands it work with a plain store instead of waking it.
+		m_chan->sema.WaitForWorkWithSpin(GSStageStats::WatchNs());
 
 		if (m_back_thread_exit.load(std::memory_order_acquire))
 			break;

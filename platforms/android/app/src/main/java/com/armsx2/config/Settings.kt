@@ -450,8 +450,8 @@ data class DisplaySettings(
     val overrideTextureBarriers: Int = -1,
     /** EmuCore/GS/GSBackThreadMode — GS Multi-threading (the GS front/back thread split).
      * 0 off (single-threaded); any other value on. Written as 1; older builds wrote 3.
-     * Defaults to off (opt-in); a per-game override can turn it on. Restart-required. */
-    val gsBackThreadMode: Int = 0,
+     * Defaults to on: the back stage goes to the little cores on 2 big + 4 little phones (GSLittleStage.h). Restart-required. */
+    val gsBackThreadMode: Int = 1,
     /** EmuCore/GS/DisableVertexShaderExpand — force CPU vertex expansion. Renderer-init; restart to apply. */
     val disableVertexShaderExpand: Boolean = false,
     /** EmuCore/GS/UseBlitSwapChain — blit present model instead of flip. Renderer-init; restart to apply. */

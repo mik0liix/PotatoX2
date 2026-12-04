@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
 // SPDX-License-Identifier: GPL-3.0+
 
+#include "GS/GSLittleStage.h"
 #include "Achievements.h"
 #include "Arcade/AcGameFile.h"
 #include "Autosave.h"
@@ -5108,6 +5109,9 @@ static u64 ChooseGSBackThreadAffinity(u64 gs_mask, u64 occupied, bool* shares_bu
 {
 	if (shares_busy_core)
 		*shares_busy_core = false;
+	// Two big cores and four or more little ones: the back stage goes to the little cores (GSLittleStage.h).
+	if (const u64 little = GSLittleStage::Mask())
+		return little;
 	if (gs_mask == 0)
 		return 0;
 
@@ -5360,6 +5364,10 @@ static u64 s_gs_back_thread_affinity = 0; // 0 = any processor
 
 static void SetGSBackThreadAffinityLocked(u64 mask)
 {
+	// Two big cores and four or more little ones: the back stage lives on the little cores whatever the
+	// affinity mode (GSLittleStage.h), the big ones are for the EE, VU1 and GS threads.
+	if (const u64 little = GSLittleStage::Mask())
+		mask = little;
 	std::unique_lock lock(s_gs_back_thread_mutex);
 	s_gs_back_thread_affinity = mask;
 	if (s_gs_back_thread_handle)

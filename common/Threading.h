@@ -238,7 +238,11 @@ namespace Threading
 
 	public:
 		/// Notify the worker thread that you've added new work to its queue
-		void NotifyOfWork()
+		/// True while the worker sleeps in the kernel (waking it is a system call). A hint: it may change right after.
+		bool IsSleeping() const { return m_state.load(std::memory_order_relaxed) == STATE_SLEEPING; }
+
+		/// Returns true when the worker was asleep and had to be woken (a system call).
+		bool NotifyOfWork()
 		{
 			// State change:
 			// DEAD: Stay in DEAD (starting DEAD state is INT_MIN so we can assume we won't flip over to anything else)
@@ -248,7 +252,11 @@ namespace Threading
 			// RUNNING_N: Stay in RUNNING_N
 			s32 old = m_state.fetch_add(2, std::memory_order_release);
 			if (old == STATE_SLEEPING)
+			{
 				m_sema.Post();
+				return true;
+			}
+			return false;
 		}
 
 		/// Checks if there's any work in the queue
@@ -256,7 +264,9 @@ namespace Threading
 		/// Wait for work to be added to the queue
 		void WaitForWork();
 		/// Wait for work to be added to the queue, spinning for a bit before sleeping the thread
-		void WaitForWorkWithSpin();
+		/// spin_ns: how long to watch (WFE on arm64) before sleeping in the kernel; a watching worker is told of new
+		/// work by a plain store, the producer pays no system call.
+		void WaitForWorkWithSpin(u32 spin_ns = 0);
 		/// Wait for the worker thread to finish processing all entries in the queue or die
 		/// Returns false if the thread is dead
 		bool WaitForEmpty();

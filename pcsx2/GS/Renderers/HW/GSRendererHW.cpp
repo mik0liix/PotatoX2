@@ -2694,6 +2694,8 @@ bool GSRendererHW::IsRTWrittenLive(const GIFRegALPHA& ALPHA)
 		return false;
 
 	const u32 written_bits = (~m_cached_ctx.FRAME.FBMSK & GSLocalMemory::m_psm[m_cached_ctx.FRAME.PSM].fmsk);
+	m_rtw_used_alpha = !(written_bits & 0xFF000000u) && (written_bits & 0x00FFFFFFu) && PRIM->ABE && ALPHA.D == 1 &&
+					   ALPHA.A != ALPHA.B && ALPHA.C == 0;
 	return (
 	        // A not masked
 	        (written_bits & 0xFF000000u) != 0) ||

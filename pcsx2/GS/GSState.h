@@ -58,7 +58,8 @@ public:
 	// GV7-2: external sync points (settings apply, screenshot-to-memory) that
 	// touch renderer/device state from the MTGS thread must drain queued records
 	// first — the back thread may otherwise be mid-draw on the same GSDevice.
-	void DrainBackQueue();
+	// site/line: bench (debug.armsx2.stagestat) attributes the drain waits to their callers.
+	void DrainBackQueue(const char* site = __builtin_FUNCTION(), int line = __builtin_LINE());
 
 	/// Stops the back thread after draining it. Called by GS.cpp when the split cannot engage
 	/// after all; with no front object the renderer then parses and draws single-threaded.
@@ -613,6 +614,7 @@ protected:
 	// (HW only): cached-ctx/alpha-minmax from this object's last executed draw,
 	// the caller's live ALPHA passed in.
 	virtual bool IsRTWrittenLive(const GIFRegALPHA& ALPHA);
+	bool m_rtw_used_alpha = false; // bench: the last IsRTWrittenLive needed the drawn alpha (DrawAlpha)
 	void CalcAlphaMinMax(const int tex_min, const int tex_max);
 	void CorrectATEAlphaMinMax(const u32 atst, const int aref);
 
@@ -997,6 +999,30 @@ public:
 	std::atomic<bool> m_back_thread_exit{false};
 
 	void StartBackThread();
+	// Bench (debug.armsx2.stagestat=1): what the stage split costs the MTGS thread, logged as "armsx2-stage" every 2 s.
+	// Touched only by the MTGS thread.
+	struct GSStageStats
+	{
+		struct Site { const char* fn; int line; u64 n, ns; };
+		static inline Site sites[48] = {};
+		static void NoteDrain(const char* fn, int line, u64 ns);
+		static inline u64 cov_n = 0, cov_class = 0, cov_alpha = 0;
+		static inline u64 pushes = 0, wakes = 0, deferred = 0, full_n = 0, full_ns = 0, drain_n = 0, drain_ns = 0, last = 0;
+		static u32 Batch();
+		static u32 WatchNs();
+		static u64 Now();
+		static void Tick();
+	};
+
+	void FlushStageBuffer()
+	{
+		if (m_chan->stage_pending)
+		{
+			m_chan->stage_pending = 0;
+			GSStageStats::wakes += m_chan->sema.NotifyOfWork();
+		}
+	}
+
 	void BackThreadLoop();
 	void ExecRecordSlot(const GSBackQueue::RecordSlot& slot);
 	virtual void ExecVsyncRecord(const GSBackQueue::VsyncRecord& rec);
@@ -1016,13 +1042,30 @@ public:
 				slot->type = type;
 				fill(*slot->As<T>());
 				m_chan->ring.CommitPush();
-				m_chan->sema.NotifyOfWork();
+				// Buffer (debug.armsx2.stagebatch=N): while the back thread sleeps, let up to N draws pile up before
+				// waking it, so the MTGS thread pays one wake-up per batch, not one per draw. A running back thread
+				// is told at once (no system call). Every other record, a drain and a full ring wake it at once.
+				if (type == GSBackQueue::RecordType::Draw && m_chan->stage_pending + 1 < GSStageStats::Batch() && m_chan->sema.IsSleeping())
+				{
+					m_chan->stage_pending++;
+					GSStageStats::deferred++;
+				}
+				else
+				{
+					m_chan->stage_pending = 0;
+					GSStageStats::wakes += m_chan->sema.NotifyOfWork();
+				}
+				GSStageStats::Tick();
 				break;
 			}
+			FlushStageBuffer();
 			// Ring full: sleep until the back has retired a batch.
+			const u64 t0 = GSStageStats::Now();
 			m_chan->space.Wait([this]() {
 				return GSBackQueue::RecordRing::Capacity() - m_chan->ring.Size() >= GSBackQueue::Channel::kRingRefill;
 			});
+			GSStageStats::full_n++;
+			GSStageStats::full_ns += GSStageStats::Now() - t0;
 		}
 	}
 

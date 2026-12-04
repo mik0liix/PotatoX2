@@ -544,6 +544,7 @@ namespace GSBackQueue
 		// The producer's wait for ring or pool space (separate from `sema`, whose
 		// one empty-waiter slot belongs to the drain).
 		SpaceWait space;
+		u32 stage_pending = 0; // draws pushed without waking the sleeping back thread (MTGS thread only; GSState.h buffer)
 
 		// Set while the back thread is running. Read/written only on the MTGS
 		// thread (start/stop/drain all happen there), so a plain bool is enough.

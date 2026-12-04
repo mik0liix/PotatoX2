@@ -1097,7 +1097,7 @@ struct Pcsx2Config
 		/// GS multi-threading: a front thread parses GIF data while a back thread draws. The setting,
 		/// as the user or the game database asked for it; stored as the integer "GSBackThreadMode",
 		/// where 0 is off and any other value on (older builds wrote 3).
-		bool BackThread = false;
+		bool BackThread = true;
 		/// What BackThread resolved to for the open renderer (GSBackThreadPolicy.h). Derived, not
 		/// loaded or saved, and not compared -- set by OpenGSRenderer on GSConfig only, and read by
 		/// the renderer's constructor.

@@ -62,8 +62,10 @@ void Threading::WorkSema::WaitForWork()
 	}
 }
 
-void Threading::WorkSema::WaitForWorkWithSpin()
+void Threading::WorkSema::WaitForWorkWithSpin(u32 spin_ns)
 {
+	if (spin_ns == 0)
+		spin_ns = SPIN_TIME_NS;
 	s32 value = m_state.load(std::memory_order_relaxed);
 	pxAssert(!IsDead(value));
 	while (IsReadyForSleep(value))
@@ -79,7 +81,7 @@ void Threading::WorkSema::WaitForWorkWithSpin()
 	u32 waited = 0;
 	while (value < 0)
 	{
-		if (waited > SPIN_TIME_NS)
+		if (waited > spin_ns)
 		{
 			if (!m_state.compare_exchange_weak(value, STATE_SLEEPING, std::memory_order_relaxed))
 				continue;

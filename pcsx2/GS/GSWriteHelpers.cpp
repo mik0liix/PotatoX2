@@ -74,6 +74,15 @@ namespace GSWriteHelpers
 			std::atomic<u64> stat_helper_rows{0}, stat_rows{0}; // rows written by helpers, rows shared in all
 			u64 stat_wait_ns = 0, stat_own_ns = 0, stat_jobs = 0, stat_jobs_helped = 0, stat_waits = 0; // GS thread only
 			std::atomic<u64> stat_cas_fail{0};
+			// Self-tuning (debug.armsx2.wiadapt, on with "auto"): every window of jobs the GS thread weighs what the
+			// helpers saved it (their rows at its own cost per row) against what it waited for them. Waiting costs more
+			// than half the saving: the reserve doubles, and at its cap one helper stops. Almost no waits: the reserve
+			// shrinks and a stopped helper comes back. So equal cores end with every helper and a small reserve, slow or
+			// busy little cores with few or none, and a phone gets what it can carry.
+			bool adapt = false;
+			std::atomic<int> active{0}; // helpers allowed to claim (index < active)
+			std::atomic<int> reserve_live{4};
+			u32 idle_windows = 0;
 			std::vector<std::thread> threads;
 
 			// Two job slots by job id parity: the caller waits for every chunk of a job before the next one, so a slot
@@ -103,7 +112,7 @@ namespace GSWriteHelpers
 					const u32 back = static_cast<u32>(v) & 0xFFFFFF;
 					// A helper only takes a chunk the GS thread is far enough from: it must be done before the GS thread
 					// would reach it, or the GS thread waits for it (measured: ~7 us a job on the RG405M).
-					if (front >= back || (from_back && back - front <= static_cast<u32>(reserve)))
+					if (front >= back || (from_back && back - front <= static_cast<u32>(reserve_live.load(std::memory_order_relaxed))))
 						return;
 					const Job& j = jobs[(v >> 48) & 1];
 					const u64 nv = from_back ? v - 1 : v + (1ull << 24);
@@ -163,7 +172,8 @@ namespace GSWriteHelpers
 						g = generation.load(std::memory_order_acquire);
 					}
 					seen = g;
-					Work(true);
+					if (index < active.load(std::memory_order_relaxed))
+						Work(true);
 				}
 			}
 
@@ -212,14 +222,24 @@ namespace GSWriteHelpers
 
 			Pool()
 			{
-				// One helper per little core, and none on a phone with fewer than four little cores (a 2+6 layout has
-				// no spare little cores to give). debug.armsx2.wihelp: "auto", a count, or 0 (off, the default).
-				const u64 mask = LittleCores();
+				// "auto": one helper per little core where there are four or more, and on a phone whose cores are all alike
+				// (POCO X8 Pro: 8x A725) every core but four (EE, VU1, GS, GS back), unpinned. A layout with fewer than
+				// four little cores gets none. debug.armsx2.wihelp: "auto", a count, or 0 (off, the default).
+				u64 mask = LittleCores();
 				const int little = __builtin_popcountll(mask);
+				const int cores = static_cast<int>(std::thread::hardware_concurrency());
+				bool all_alike = false;
 #if defined(__ANDROID__)
 				char v[PROP_VALUE_MAX] = {};
 				if (__system_property_get("debug.armsx2.wihelp", v) > 0)
-					helpers = (std::strcmp(v, "auto") == 0) ? (little >= 4 ? little : 0) : std::clamp(std::atoi(v), 0, 8);
+				{
+					const bool is_auto = std::strcmp(v, "auto") == 0;
+					all_alike = (mask == 0 && cores >= 6);
+					helpers = is_auto ? (little >= 4 ? little : (all_alike ? std::min(cores - 4, 4) : 0)) : std::clamp(std::atoi(v), 0, 8);
+					adapt = is_auto;
+				}
+				if (__system_property_get("debug.armsx2.wiadapt", v) > 0)
+					adapt = v[0] != '0';
 				if (__system_property_get("debug.armsx2.wimin", v) > 0 && std::atoi(v) > 0)
 					min_bytes = std::atoi(v);
 				if (__system_property_get("debug.armsx2.wispin", v) > 0)
@@ -231,10 +251,13 @@ namespace GSWriteHelpers
 				if (__system_property_get("debug.armsx2.wichunk", v) > 0)
 					chunk_granules = std::clamp(std::atoi(v), 0, 4096);
 #endif
-				if (!mask)
+				if (!mask && !all_alike)
 					helpers = 0; // cannot tell the little cores apart: helpers would land on the big ones
+				active.store(helpers);
+				reserve_live.store(adapt ? 1 : reserve);
 #if defined(__ANDROID__)
-				__android_log_print(ANDROID_LOG_INFO, "armsx2-wih", "%d helpers, little cores mask %llx", helpers, (unsigned long long)mask);
+				__android_log_print(ANDROID_LOG_INFO, "armsx2-wih", "%d helpers, little cores mask %llx%s%s", helpers, (unsigned long long)mask,
+					all_alike ? " (all cores alike, unpinned)" : "", adapt ? ", self-tuning" : "");
 #endif
 				for (int i = 0; i < helpers; i++)
 					threads.emplace_back([this, i, mask] { HelperMain(i, mask); });
@@ -273,9 +296,16 @@ namespace GSWriteHelpers
 		const int want = std::max(1, std::min(units, 2 * (p.helpers + 1)));
 		const int chunk_rows = p.chunk_granules > 0 ? p.chunk_granules * granule : ((units + want - 1) / want) * granule;
 		const int chunks = std::min((rows + chunk_rows - 1) / chunk_rows, 0xFFFFFF);
-		if (p.helpers == 0 || chunks < 2)
+		if (p.helpers == 0 || chunks < 2 || p.active.load(std::memory_order_relaxed) == 0)
 		{
 			fn(ctx, 0, rows);
+			// Every helper stopped: try one again after ~20000 jobs (about 10-30 s), the scene may have changed.
+			if (p.adapt && p.helpers > 0 && chunks >= 2 && ++p.idle_windows >= 20000)
+			{
+				p.idle_windows = 0;
+				p.reserve_live.store(1);
+				p.active.store(1);
+			}
 			return;
 		}
 
@@ -325,14 +355,37 @@ namespace GSWriteHelpers
 		static u32 s_jobs = 0;
 		if (++s_jobs % 2000 == 0)
 		{
-#if defined(__ANDROID__)
 			const u64 hr = p.stat_helper_rows.exchange(0), tr = p.stat_rows.exchange(0);
+			if (p.adapt)
+			{
+				const double own_row_ns = (tr > hr) ? double(p.stat_own_ns) / double(tr - hr) : 0.0;
+				const double saved_ns = own_row_ns * double(hr);
+				const double waited_ns = double(p.stat_wait_ns);
+				const double wait_share = double(p.stat_waits) / double(p.stat_jobs);
+				int r = p.reserve_live.load(), a = p.active.load();
+				if (waited_ns > 0.5 * saved_ns && wait_share > 0.02)
+				{
+					if (r < 64)
+						r *= 2;
+					else if (a > 0)
+						a--, r = 1;
+				}
+				else if (wait_share < 0.02)
+				{
+					r = std::max(r - 1, 1);
+					if (a < p.helpers)
+						a++;
+				}
+				p.reserve_live.store(r);
+				p.active.store(a);
+			}
+#if defined(__ANDROID__)
 			__android_log_print(ANDROID_LOG_INFO, "armsx2-wih",
-				"helpers wrote %.1f%% of shared rows | GS %.1f ns per own row | per job: GS own %.1f us, GS wait %.1f us | jobs helped %.1f%%, waited %.1f%% | cas fails %llu",
+				"helpers wrote %.1f%% of shared rows | GS %.1f ns per own row | per job: GS own %.1f us, GS wait %.1f us | jobs helped %.1f%%, waited %.1f%% | cas fails %llu | active %d reserve %d",
 				tr ? 100.0 * hr / tr : 0.0, (tr > hr) ? double(p.stat_own_ns) / double(tr - hr) : 0.0, p.stat_own_ns / 1e3 / p.stat_jobs, p.stat_wait_ns / 1e3 / p.stat_jobs,
-				100.0 * p.stat_jobs_helped / p.stat_jobs, 100.0 * p.stat_waits / p.stat_jobs, (unsigned long long)p.stat_cas_fail.exchange(0));
-			p.stat_own_ns = p.stat_wait_ns = p.stat_jobs = p.stat_jobs_helped = p.stat_waits = 0;
+				100.0 * p.stat_jobs_helped / p.stat_jobs, 100.0 * p.stat_waits / p.stat_jobs, (unsigned long long)p.stat_cas_fail.exchange(0), p.active.load(), p.reserve_live.load());
 #endif
+			p.stat_own_ns = p.stat_wait_ns = p.stat_jobs = p.stat_jobs_helped = p.stat_waits = 0;
 		}
 	}
 } // namespace GSWriteHelpers

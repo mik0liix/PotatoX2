@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #if defined(__ANDROID__)
+#include "GS/GSLittleStage.h"
 #include <sys/system_properties.h>
 #endif
 #include "Config.h"
