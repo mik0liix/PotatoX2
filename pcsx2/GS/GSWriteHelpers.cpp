@@ -28,6 +28,32 @@ namespace GSWriteHelpers
 {
 	namespace
 	{
+		// Waits in WFE until another core writes the cache line of `word` (or it is already not `expected`), the
+		// event stream fires, or an interrupt comes: the core rests instead of spinning, and wakes as soon as the
+		// GS thread posts a job, without a system call. Same as IopThread.cpp's watch.
+		inline void WaitForLineChange(const std::atomic<u64>& word, u64 expected)
+		{
+#if defined(__aarch64__) && !defined(_MSC_VER)
+			u64 seen;
+			__asm__ __volatile__(
+				"sevl\n"
+				"wfe\n"
+				"ldaxr %0, [%1]\n"
+				"cmp   %0, %2\n"
+				"b.ne  1f\n"
+				"wfe\n"
+				"1:\n"
+				: "=&r"(seen)
+				: "r"(&word), "r"(expected)
+				: "cc", "memory");
+			(void)seen;
+#else
+			(void)word;
+			(void)expected;
+			std::this_thread::yield();
+#endif
+		}
+
 		struct Job
 		{
 			RowsFn fn = nullptr;
@@ -49,7 +75,8 @@ namespace GSWriteHelpers
 			// compare-exchange that also checks the id, so a late helper cannot take a chunk of a newer job.
 			Job jobs[2];
 			u32 job_id = 0;
-			std::atomic<u32> generation{0}; // bumped per job, wakes helpers
+			alignas(64) std::atomic<u64> generation{0}; // bumped per job, wakes helpers; own cache line for WFE
+			alignas(64) char pad_after_generation = 0;
 			std::atomic<u64> next{0};
 			std::atomic<int> done{0}; // chunks written of the current job
 			std::atomic<bool> quit{false};
@@ -93,19 +120,15 @@ namespace GSWriteHelpers
 					sched_setaffinity(0, sizeof(set), &set);
 				}
 #endif
-				u32 seen = generation.load(std::memory_order_acquire);
+				u64 seen = generation.load(std::memory_order_acquire);
 				while (!quit.load(std::memory_order_relaxed))
 				{
 					// Spin a while for the next job of the burst (off by default: the little cores also run the EE and
 					// IOP threads part of the time), then sleep.
 					const auto spin_end = std::chrono::steady_clock::now() + std::chrono::microseconds(spin_us);
-					u32 g;
+					u64 g;
 					while ((g = generation.load(std::memory_order_acquire)) == seen && std::chrono::steady_clock::now() < spin_end)
-					{
-#if defined(__aarch64__)
-						__asm__ __volatile__("yield");
-#endif
-					}
+						WaitForLineChange(generation, seen);
 					if (g == seen)
 					{
 						std::unique_lock lock(mtx);
