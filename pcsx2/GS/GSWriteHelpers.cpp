@@ -69,8 +69,11 @@ namespace GSWriteHelpers
 			int min_bytes = 32 * 1024;
 			int spin_us = 0; // spin after a job before sleeping (debug.armsx2.wispin); 0 sleeps at once
 			int chunk_granules = 0; // block rows per chunk (debug.armsx2.wichunk); 0 = about two chunks per thread
+			int reserve = 4; // debug.armsx2.wireserve: a helper leaves the last `reserve` chunks to the GS thread (A55 ~3-4x slower than A75)
 			int nap_us = 0; // debug.armsx2.winap: helpers wake themselves every nap_us; the GS thread never wakes them
 			std::atomic<u64> stat_helper_rows{0}, stat_rows{0}; // rows written by helpers, rows shared in all
+			u64 stat_wait_ns = 0, stat_own_ns = 0, stat_jobs = 0, stat_jobs_helped = 0, stat_waits = 0; // GS thread only
+			std::atomic<u64> stat_cas_fail{0};
 			std::vector<std::thread> threads;
 
 			// Two job slots by job id parity: the caller waits for every chunk of a job before the next one, so a slot
@@ -98,12 +101,17 @@ namespace GSWriteHelpers
 				{
 					const u32 front = static_cast<u32>(v >> 24) & 0xFFFFFF;
 					const u32 back = static_cast<u32>(v) & 0xFFFFFF;
-					if (front >= back)
+					// A helper only takes a chunk the GS thread is far enough from: it must be done before the GS thread
+					// would reach it, or the GS thread waits for it (measured: ~7 us a job on the RG405M).
+					if (front >= back || (from_back && back - front <= static_cast<u32>(reserve)))
 						return;
 					const Job& j = jobs[(v >> 48) & 1];
 					const u64 nv = from_back ? v - 1 : v + (1ull << 24);
 					if (!next.compare_exchange_weak(v, nv, std::memory_order_acq_rel, std::memory_order_acquire))
-						continue; // v reloaded: another claim, or a newer job
+						{
+							stat_cas_fail.fetch_add(1, std::memory_order_relaxed);
+							continue; // v reloaded: another claim, or a newer job
+						}
 					const int c = static_cast<int>(from_back ? back - 1 : front);
 					const int first = c * j.chunk_rows;
 					const int n = std::min(j.chunk_rows, j.rows - first);
@@ -216,6 +224,8 @@ namespace GSWriteHelpers
 					min_bytes = std::atoi(v);
 				if (__system_property_get("debug.armsx2.wispin", v) > 0)
 					spin_us = std::clamp(std::atoi(v), 0, 5000);
+				if (__system_property_get("debug.armsx2.wireserve", v) > 0)
+					reserve = std::clamp(std::atoi(v), 0, 1000);
 				if (__system_property_get("debug.armsx2.winap", v) > 0)
 					nap_us = std::clamp(std::atoi(v), 0, 100000);
 				if (__system_property_get("debug.armsx2.wichunk", v) > 0)
@@ -291,14 +301,24 @@ namespace GSWriteHelpers
 			p.generation.fetch_add(1, std::memory_order_acq_rel);
 		}
 
+		const auto t0 = std::chrono::steady_clock::now();
 		p.Work(false);
+		const auto t1 = std::chrono::steady_clock::now();
 		// A helper that claimed a chunk finishes it; wait for those.
+		bool waited = false;
 		while (p.done.load(std::memory_order_acquire) < chunks)
 		{
+			waited = true;
 #if defined(__aarch64__)
 			__asm__ __volatile__("yield");
 #endif
 		}
+		const auto t2 = std::chrono::steady_clock::now();
+		p.stat_own_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
+		p.stat_wait_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count();
+		p.stat_jobs++;
+		p.stat_waits += waited;
+		p.stat_jobs_helped += (p.next.load(std::memory_order_relaxed) & 0xFFFFFF) < static_cast<u32>(chunks);
 
 		// Share of the rows the helpers wrote, logged every 4 MB of shared rows' worth of jobs (about every 2000).
 		p.stat_rows.fetch_add(rows, std::memory_order_relaxed);
@@ -307,8 +327,11 @@ namespace GSWriteHelpers
 		{
 #if defined(__ANDROID__)
 			const u64 hr = p.stat_helper_rows.exchange(0), tr = p.stat_rows.exchange(0);
-			__android_log_print(ANDROID_LOG_INFO, "armsx2-wih", "helpers wrote %.1f%% of shared rows (%llu of %llu)",
-				tr ? 100.0 * hr / tr : 0.0, (unsigned long long)hr, (unsigned long long)tr);
+			__android_log_print(ANDROID_LOG_INFO, "armsx2-wih",
+				"helpers wrote %.1f%% of shared rows | GS %.1f ns per own row | per job: GS own %.1f us, GS wait %.1f us | jobs helped %.1f%%, waited %.1f%% | cas fails %llu",
+				tr ? 100.0 * hr / tr : 0.0, (tr > hr) ? double(p.stat_own_ns) / double(tr - hr) : 0.0, p.stat_own_ns / 1e3 / p.stat_jobs, p.stat_wait_ns / 1e3 / p.stat_jobs,
+				100.0 * p.stat_jobs_helped / p.stat_jobs, 100.0 * p.stat_waits / p.stat_jobs, (unsigned long long)p.stat_cas_fail.exchange(0));
+			p.stat_own_ns = p.stat_wait_ns = p.stat_jobs = p.stat_jobs_helped = p.stat_waits = 0;
 #endif
 		}
 	}
