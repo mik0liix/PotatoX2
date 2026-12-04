@@ -977,7 +977,7 @@ u32 GSState::GSStageStats::WatchNs()
 			return static_cast<u32>(std::clamp(std::atoi(v), 0, 1000000)) * 1000u;
 		// The back stage on an idle little core (GSLittleStage.h) watches for 20 ms instead of sleeping after 50 us:
 		// RG405M GoW2 cold, the MTGS thread woke it ~180 times a second; watching, never, and 49-51.5 vps vs 48-48.5.
-		return GSLittleStage::Mask() ? 20000000u : 0u;
+		return 20000000u; // watch everywhere: RG405M and POCO X8 Pro both gain (see the clean build)
 	}();
 	return ns;
 #else
