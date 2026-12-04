@@ -396,6 +396,18 @@ bool GSFrontState::IsCoverageAlphaSupported()
 	if (!PRIM->AA1)
 		return false;
 
+	// No drain while the answer is known to be false. On the hardware renderer without the HWAA1 road
+	// (Features().aa1, off by default), the answer below is true only through pixel_runs, which needs the
+	// back's last-executed primclass to be GS_LINE_CLASS. That class only comes from executing a line draw
+	// (DrawRecordTail's m_vt.Update) or from a burst memo of one (also a line draw first); the HW renderer
+	// only ever rewrites it to GS_SPRITE_CLASS. So until a line draw has been handed to the back, it is false.
+	// GoW2 draws no lines: ~245 drains a second, ~4 ms a frame of the MTGS thread waiting on an RG405M.
+	if (!s_line_draw_pushed && GSStageStats::CovFast() && GSIsHardwareRenderer() && !g_gs_device->Features().aa1)
+	{
+		GSStageStats::cov_fast++;
+		return false;
+	}
+
 	const u64 alpha = m_context->ALPHA.U64;
 	if (s_n != m_cov_epoch || alpha != m_cov_alpha)
 	{
@@ -968,6 +980,19 @@ void GSState::GSStageStats::NoteDrain(const char* fn, int line, u64 ns)
 	}
 }
 
+bool GSState::GSStageStats::CovFast()
+{
+#if defined(__ANDROID__)
+	static const bool on = [] {
+		char v[PROP_VALUE_MAX] = {};
+		return !(__system_property_get("debug.armsx2.covfast", v) > 0 && v[0] == '0');
+	}();
+	return on;
+#else
+	return true;
+#endif
+}
+
 u32 GSState::GSStageStats::WatchNs()
 {
 #if defined(__ANDROID__)
@@ -1011,8 +1036,9 @@ void GSState::GSStageStats::Tick()
 		__android_log_print(ANDROID_LOG_INFO, "armsx2-stage",
 			"per s: records %.0f, back woken %.0f, buffered %.0f | ring full %.0f waits %.2f ms | drains %.0f waits %.2f ms",
 			pushes / s, wakes / s, deferred / s, full_n / s, full_ns / 1e6 / s, drain_n / s, drain_ns / 1e6 / s);
-		__android_log_print(ANDROID_LOG_INFO, "armsx2-stage", "  coverage drains %.0f/s: last draw not line/tri %.0f/s, needed drawn alpha %.0f/s",
-			cov_n / s, cov_class / s, cov_alpha / s);
+		__android_log_print(ANDROID_LOG_INFO, "armsx2-stage", "  coverage drains %.0f/s: last draw not line/tri %.0f/s, needed drawn alpha %.0f/s | answered without drain %.0f/s | line pushed %d (frame %llu), hw %d, aa1 %d",
+			cov_n / s, cov_class / s, cov_alpha / s, cov_fast / s, s_line_draw_pushed ? 1 : 0, (unsigned long long)s_line_draw_frame,
+			GSIsHardwareRenderer() ? 1 : 0, (g_gs_device && g_gs_device->Features().aa1) ? 1 : 0);
 		std::sort(std::begin(sites), std::end(sites), [](const Site& a, const Site& b) { return a.ns > b.ns; });
 		for (int i = 0; i < 6 && sites[i].fn; i++)
 			__android_log_print(ANDROID_LOG_INFO, "armsx2-stage", "  drain %s:%d  %.0f/s  %.2f ms/s",
@@ -1021,7 +1047,7 @@ void GSState::GSStageStats::Tick()
 	for (Site& st : sites)
 		st = {};
 #endif
-	cov_n = cov_class = cov_alpha = 0;
+	cov_n = cov_class = cov_alpha = cov_fast = 0;
 	pushes = wakes = deferred = full_n = full_ns = drain_n = drain_ns = 0;
 	last = now;
 }
@@ -4285,6 +4311,11 @@ void GSState::FlushPrim()
 		m_vertex->maxcount = fresh_maxcount;
 		m_index->buff = fresh_ibuff;
 
+		if (GSUtil::GetPrimClass(PRIM->PRIM) == GS_LINE_CLASS && !s_line_draw_pushed)
+		{
+			s_line_draw_pushed = true;
+			s_line_draw_frame = g_perfmon.GetFrame();
+		}
 		// The record is written straight into its ring slot; the consumer releases the node after the tail runs.
 		PushRecordInPlace<GSBackQueue::DrawRecord>(GSBackQueue::RecordType::Draw, [&](GSBackQueue::DrawRecord& rec) {
 			// Only the blocks of the two environments that changed since the last record (section "What the back

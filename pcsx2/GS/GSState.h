@@ -615,6 +615,10 @@ protected:
 	// the caller's live ALPHA passed in.
 	virtual bool IsRTWrittenLive(const GIFRegALPHA& ALPHA);
 	bool m_rtw_used_alpha = false; // bench: the last IsRTWrittenLive needed the drawn alpha (DrawAlpha)
+	// Set for good once a line-class draw is handed to the back stage (MTGS thread only). Until then the back's
+	// last-executed primclass cannot be GS_LINE_CLASS (see GSFrontState::IsCoverageAlphaSupported).
+	static inline bool s_line_draw_pushed = false;
+	static inline u64 s_line_draw_frame = 0; // bench: frame of the first line draw
 	void CalcAlphaMinMax(const int tex_min, const int tex_max);
 	void CorrectATEAlphaMinMax(const u32 atst, const int aref);
 
@@ -1006,10 +1010,11 @@ public:
 		struct Site { const char* fn; int line; u64 n, ns; };
 		static inline Site sites[48] = {};
 		static void NoteDrain(const char* fn, int line, u64 ns);
-		static inline u64 cov_n = 0, cov_class = 0, cov_alpha = 0;
+		static inline u64 cov_n = 0, cov_class = 0, cov_alpha = 0, cov_fast = 0;
 		static inline u64 pushes = 0, wakes = 0, deferred = 0, full_n = 0, full_ns = 0, drain_n = 0, drain_ns = 0, last = 0;
 		static u32 Batch();
 		static u32 WatchNs();
+		static bool CovFast();
 		static u64 Now();
 		static void Tick();
 	};
