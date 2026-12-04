@@ -14,21 +14,22 @@
 #include <unistd.h>
 #endif
 
-// The GS back stage on the little cores, for phones with two big cores and at least four little ones
-// (Unisoc T618, MediaTek Helio G80/G85/G90 and the like).
+// The GS back stage on the little cores, for phones with at most three cores above the little cluster and at least
+// four little ones (Unisoc T618, Helio G85/G99: 2+6; Snapdragon 765: 1+1+6; any 3+5).
 //
-// There the EE, VU1 and GS threads need about two big cores' worth of time between them, so the GS
+// There the EE, VU1 and GS threads already fill every core above the little ones, so the GS
 // multi-threading split only pays when its back stage (draw translation and the Vulkan backend) goes
 // to the idle little cores: measured on an RG405M (T618), GoW2, the GS thread's big-core time fell
 // from ~16 to ~9.5 ms a frame with the frame rate unchanged, while the split on the big cores lost
-// 2-8%. Elsewhere the usual placement next to the GS thread applies.
+// 2-8%. With four or more faster cores (flagship 1+3+4, 1+5+2, 4+4) a fast core is free for it, and the usual
+// placement next to the GS thread applies.
 //
 // The clusters are told apart by cpu_capacity: some kernels report one cpuinfo_max_freq for every
 // core (the RG405M says 2002000 on all eight) while capacity is 1024 big, 544 little.
 namespace GSLittleStage
 {
-	/// The little cores to run the GS back stage on, or 0 when the layout is not two big plus four or
-	/// more little, or cannot be read. debug.armsx2.gsstage=0 turns it off (Android), =1 forces it.
+	/// The little cores to run the GS back stage on, or 0 when there are four or more faster cores, fewer than
+	/// four little ones, all cores alike, or the layout cannot be read. debug.armsx2.gsstage=0 turns it off (Android), =1 forces it.
 	inline u64 Mask()
 	{
 #if defined(__ANDROID__)
@@ -57,15 +58,16 @@ namespace GSLittleStage
 			}
 			if (hi == lo)
 				return u64{0};
-			u64 big = 0, little = 0;
+			// Little = the slowest cluster; faster = every core above it (big and prime alike).
+			u64 faster = 0, little = 0;
 			for (long i = 0; i < n && i < 64; i++)
 			{
-				if (cap[i] == hi)
-					big |= u64{1} << i;
-				else
+				if (cap[i] == lo)
 					little |= u64{1} << i;
+				else
+					faster |= u64{1} << i;
 			}
-			const bool fits = std::popcount(big) == 2 && std::popcount(little) >= 4;
+			const bool fits = std::popcount(faster) <= 3 && std::popcount(little) >= 4;
 			return (fits || (have_prop && v[0] == '1')) ? little : u64{0};
 		}();
 		return s_mask;
