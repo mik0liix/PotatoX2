@@ -537,8 +537,9 @@ namespace ee2
 
 		constexpr int kPool = 15;
 		constexpr int kCalleePool = 4;
+		constexpr int kKeepPool = 11; // [0, 11) survive an EE2_KEEPREGS call (x9-x15 too)
 		const a64::Register kPoolRegs[kPool] = {a64::x21, a64::x26, a64::x27, a64::x28,
-			a64::x5, a64::x6, a64::x7, a64::x8, a64::x9, a64::x10, a64::x11, a64::x12, a64::x13, a64::x14, a64::x15};
+			a64::x9, a64::x10, a64::x11, a64::x12, a64::x13, a64::x14, a64::x15, a64::x5, a64::x6, a64::x7, a64::x8};
 
 		struct Alloc
 		{
@@ -654,6 +655,27 @@ namespace ee2
 		{
 			for (int h = kCalleePool; h < kPool; h++)
 				Unmap(h);
+		}
+
+		// Before a call to an EE2_KEEPREGS function: the pool registers it may
+		// still clobber (x5-x8) go to cpuRegs.
+		void PrepareKeepCall()
+		{
+			for (int h = kKeepPool; h < kPool; h++)
+			{
+				if (A.dirty[h])
+					StoreBack(h);
+				Unmap(h);
+			}
+		}
+		// The guest register's value to cpuRegs, staying cached (clean).
+		void CleanGuest(u32 r)
+		{
+			if (r != 0 && A.host_of[r] >= 0 && A.dirty[A.host_of[r]])
+			{
+				StoreBack(A.host_of[r]);
+				A.dirty[A.host_of[r]] = false;
+			}
 		}
 
 		void InvalidateGuest(u32 r)
@@ -792,6 +814,19 @@ namespace ee2
 					{
 						if (rd == 0)
 							return true;
+						if ((fn == 0x25 || fn == 0x2D) && (rs == 0 || rt == 0))
+						{
+							// A move (or a zero): no scratch zero, no ALU op.
+							const u32 src = rs == 0 ? rt : rs;
+							if (src == 0)
+								armAsm->Mov(Write(rd), 0);
+							else
+							{
+								const a64::Register v = Read(src, x0);
+								armAsm->Mov(Write(rd), v);
+							}
+							return true;
+						}
 						const a64::Register s = Read(rs, x0);
 						const a64::Register t = Read(rt, x1);
 						const a64::Register d = Write(rd);
@@ -839,6 +874,11 @@ namespace ee2
 				{
 					if (rt == 0)
 						return true;
+					if (rs == 0)
+					{
+						armAsm->Mov(Write(rt), static_cast<s64>(imm));
+						return true;
+					}
 					const a64::Register s = Read(rs, x0);
 					const a64::Register d = Write(rt);
 					armAsm->Add(d.W(), s.W(), imm);
@@ -849,6 +889,11 @@ namespace ee2
 				{
 					if (rt == 0)
 						return true;
+					if (rs == 0)
+					{
+						armAsm->Mov(Write(rt), static_cast<s64>(imm));
+						return true;
+					}
 					const a64::Register s = Read(rs, x0);
 					const a64::Register d = Write(rt);
 					armAsm->Add(d, s, imm);
@@ -872,6 +917,11 @@ namespace ee2
 				{
 					if (rt == 0)
 						return true;
+					if (rs == 0)
+					{
+						armAsm->Mov(Write(rt), op == 0x0C ? 0 : static_cast<u64>(immu));
+						return true;
+					}
 					const a64::Register s = Read(rs, x0);
 					const a64::Register d = Write(rt);
 					if (op == 0x0C)
@@ -1037,8 +1087,37 @@ namespace ee2
 		// rd or rt (MMI, MULT, MFSA: rd; MFC1, CFC1: rt).
 		void EmitPureCall(u32 code, void (*fn)())
 		{
+			const u32 cop1_rs = (code >> 21) & 31;
+			if ((code >> 26) == 0x11 && (cop1_rs == 0 || cop1_rs == 4) && !(code & 0x7FF) && !g_eeFprSlotsRelocated && !(Off() & 64))
+			{
+				// MFC1: rt = the FPR's word, sign-extended. MTC1: the FPR's
+				// slot = rt's low word, zero-extended (SetWord).
+				const u32 rt = (code >> 16) & 31, fs = (code >> 11) & 31;
+				const s64 off = reinterpret_cast<u8*>(&fpuRegs.fpr[fs]) - reinterpret_cast<u8*>(&fpuRegs);
+				if (cop1_rs == 0)
+				{
+					if (rt == 0)
+						return;
+					armAsm->Ldr(a64::x1, Ctx(kCtxFpu));
+					armAsm->Ldrsw(Write(rt), a64::MemOperand(a64::x1, off));
+				}
+				else
+				{
+					const a64::Register v = Read(rt, a64::x0);
+					armAsm->Ldr(a64::x1, Ctx(kCtxFpu));
+					armAsm->Mov(a64::w0, v.W());
+					armAsm->Str(a64::x0, a64::MemOperand(a64::x1, off));
+				}
+				return;
+			}
 			if (const FpuFastFn fast = (Off() & 256) ? nullptr : LookupFpuFast(code))
-				fn = fast;
+			{
+				// FPRs and FCR31 only: guest registers stay where they are.
+				StoreCode(code);
+				PrepareKeepCall();
+				EmitCall(reinterpret_cast<const void*>(fast));
+				return;
+			}
 			WriteBackAll();
 			StoreCode(code);
 			EmitCall(reinterpret_cast<const void*>(fn));
@@ -1103,14 +1182,23 @@ namespace ee2
 		// interpreter's handler runs (finishing VU0 moves the cycle count).
 		void EmitVuMacro(const Inst& in, u32 pc, a64::Label& exit, VuMacroFn fn)
 		{
-			WriteBackAll();
+			// The functions read GPRs only from cpuRegs (LQC2/SQC2 rs, QMTC2
+			// rt) and write them there (QMFC2 CFC2 rt): those go to cpuRegs
+			// first, the rest stay cached across the call.
+			const u32 op = in.code >> 26;
+			const bool gpr_side = op != 0x12 || !((in.code >> 25) & 1);
+			if (gpr_side)
+			{
+				CleanGuest((in.code >> 21) & 31);
+				CleanGuest((in.code >> 16) & 31);
+			}
+			PrepareKeepCall();
 			armAsm->Mov(a64::w0, in.code);
 			EmitCall(reinterpret_cast<const void*>(fn));
-			InvalidateCallerSaved();
-			if ((in.code >> 26) == 0x12 && !((in.code >> 25) & 1))
-				InvalidateGuest((in.code >> 16) & 31); // QMFC2 CFC2 write rt
-			// Declined: the handler, with nothing dirty (all written back above)
-			// and every cached register reloaded, so both paths join as one.
+			if (op == 0x12 && gpr_side)
+				InvalidateGuest((in.code >> 16) & 31); // QMFC2 CFC2 write rt (clean: dropped)
+			// Declined: the handler, with every cached register written back
+			// first and reloaded after, so both paths join as one.
 			a64::Label* const slow = NewLabel();
 			a64::Label* const done = NewLabel();
 			const Alloc after = A;
@@ -1121,6 +1209,7 @@ namespace ee2
 			Cold([=, &exit] {
 				armAsm->Bind(slow);
 				SlowEnter(defer);
+				WriteBackOf(after);
 				EmitHandlerCallRaw(in, pc, exit);
 				ReloadOf(after);
 				SlowLeave(defer);

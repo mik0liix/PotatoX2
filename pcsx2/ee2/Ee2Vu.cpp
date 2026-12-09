@@ -36,7 +36,7 @@ namespace ee2
 		enum Src { kX, kY, kZ, kW, kVec, kI, kQ };
 
 		template <Kind K, Src S, bool ToAcc>
-		bool VuMacro(u32 code)
+		EE2_KEEPREGS bool VuMacro(u32 code)
 		{
 			if (VU0.VI[REG_VPU_STAT].UL & 1)
 				return false;
@@ -121,7 +121,7 @@ namespace ee2
 
 		// The EE<->VU0 transfers, as VU0.cpp has them once vu0Sync and the
 		// interlock wait find VU0 idle (they return at once then).
-		bool Qmfc2(u32 code)
+		EE2_KEEPREGS bool Qmfc2(u32 code)
 		{
 			if (VU0.VI[REG_VPU_STAT].UL & 1)
 				return false;
@@ -132,7 +132,7 @@ namespace ee2
 			return true;
 		}
 
-		bool Qmtc2(u32 code)
+		EE2_KEEPREGS bool Qmtc2(u32 code)
 		{
 			if (VU0.VI[REG_VPU_STAT].UL & 1)
 				return false;
@@ -143,7 +143,7 @@ namespace ee2
 			return true;
 		}
 
-		bool Cfc2(u32 code)
+		EE2_KEEPREGS bool Cfc2(u32 code)
 		{
 			if (VU0.VI[REG_VPU_STAT].UL & 1)
 				return false;
@@ -164,7 +164,7 @@ namespace ee2
 		// LQC2/SQC2 where the vtlb maps the line straight to memory; anything
 		// else (MMIO, a TLB miss and its exception) is the handler's.
 		template <bool Store>
-		bool Xqc2(u32 code)
+		EE2_KEEPREGS bool Xqc2(u32 code)
 		{
 			if (VU0.VI[REG_VPU_STAT].UL & 1)
 				return false;
@@ -198,14 +198,14 @@ namespace ee2
 
 
 		template <bool Sub>
-		void FpuAddSub()
+		EE2_KEEPREGS void FpuAddSub()
 		{
 			const u32 code = cpuRegs.code;
 			const u32 fs = fpuRegs.fpr[(code >> 11) & 31].Word(), ft = fpuRegs.fpr[(code >> 16) & 31].Word();
 			FpuResult(AddSub1(fs, ft, Sub));
 		}
 
-		void FpuMul()
+		EE2_KEEPREGS void FpuMul()
 		{
 			const u32 code = cpuRegs.code;
 			const u32 fs = fpuRegs.fpr[(code >> 11) & 31].Word(), ft = fpuRegs.fpr[(code >> 16) & 31].Word();
@@ -223,7 +223,7 @@ namespace ee2
 		}
 
 		template <int Cond> // 0 EQ, 1 LT, 2 LE
-		void FpuCompare()
+		EE2_KEEPREGS void FpuCompare()
 		{
 			const u32 code = cpuRegs.code;
 			const s32 a = FpuKey(fpuRegs.fpr[(code >> 11) & 31].Word());

@@ -85,13 +85,18 @@ namespace ee2
 	// (Ee2Vu.cpp). Returns false, having done nothing, when VU0 is busy (or an
 	// LQC2/SQC2 address is not plain memory): the interpreter's handler must
 	// run then. QMFC2 and CFC2 write GPR rt in cpuRegs.
-	using VuMacroFn = bool (*)(u32 code);
+	// These keep x9-x15 (preserve_most): EE2 calls them with guest registers
+	// cached there.
+#define EE2_KEEPREGS __attribute__((preserve_most))
+	typedef bool EE2_KEEPREGS VuMacroFnT(u32 code);
+	using VuMacroFn = VuMacroFnT*;
 	// The function for `code`, or null if it is not one of those.
 	VuMacroFn LookupVuMacro(u32 code);
 
 	// COP1 ADD.S SUB.S MUL.S C.EQ/LT/LE.S as drop-in replacements for the
 	// interpreter's handlers (same reads of cpuRegs.code and fpuRegs, same
 	// results and FCR31), or null.
-	using FpuFastFn = void (*)();
+	typedef void EE2_KEEPREGS FpuFastFnT();
+	using FpuFastFn = FpuFastFnT*;
 	FpuFastFn LookupFpuFast(u32 code);
 } // namespace ee2
