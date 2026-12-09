@@ -594,6 +594,8 @@ public:
 				u32 raster_order : 1;
 				// GSHWDrawConfig::stencil_counter: 0 off, 1 INCR_WRAP, 2 DECR_WRAP where the depth test passes.
 				u32 stencil_counter : 2;
+				// Non-zero: the fragment shader is fused shader fused-1 (CreateFusedShader), not the TFX one.
+				u32 fused : 8;
 			};
 
 			u32 key;
@@ -896,6 +898,15 @@ private:
 
 	VkShaderModule GetTFXVertexShader(GSHWDrawConfig::VSSelector sel);
 	VkShaderModule GetTFXFragmentShader(const GSHWDrawConfig::PSSelector& sel);
+	std::string BuildTFXFragmentSource(const GSHWDrawConfig::PSSelector& sel);
+	std::string GenerateFusedSource(const FuseProgram& prog);
+	std::vector<VkShaderModule> m_fused_modules;
+	std::unordered_map<std::string, u8> m_fused_ids;
+
+public:
+	u8 CreateFusedShader(const FuseProgram& prog) override;
+
+private:
 	VkPipeline CreateTFXPipeline(const PipelineSelector& p);
 	VkPipeline GetTFXPipeline(const PipelineSelector& p);
 

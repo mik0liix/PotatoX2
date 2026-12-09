@@ -113,6 +113,7 @@ namespace dyn_shaderc
 	static constexpr auto shaderc_compile_options_set_optimization_level = ::shaderc_compile_options_set_optimization_level;
 	static constexpr auto shaderc_compile_options_set_target_env = ::shaderc_compile_options_set_target_env;
 	static constexpr auto shaderc_compile_into_spv = ::shaderc_compile_into_spv;
+	static constexpr auto shaderc_compile_into_preprocessed_text = ::shaderc_compile_into_preprocessed_text;
 	static constexpr auto shaderc_result_release = ::shaderc_result_release;
 	static constexpr auto shaderc_result_get_length = ::shaderc_result_get_length;
 	static constexpr auto shaderc_result_get_num_warnings = ::shaderc_result_get_num_warnings;
@@ -433,6 +434,28 @@ void VKShaderCache::WarmShaderCompiler()
 	}
 }
 
+
+std::string VKShaderCache::PreprocessFragment(std::string_view source)
+{
+	std::string ret;
+	if (!OpenShaderCompiler())
+		return ret;
+	shaderc_compile_options_t options = dyn_shaderc::shaderc_compile_options_initialize();
+	if (!options)
+		return ret;
+	dyn_shaderc::shaderc_compile_options_set_source_language(options, shaderc_source_language_glsl);
+	dyn_shaderc::shaderc_compile_options_set_target_env(options, shaderc_target_env_vulkan, 0);
+	const shaderc_compilation_result_t result = dyn_shaderc::shaderc_compile_into_preprocessed_text(
+		dyn_shaderc::s_compiler, source.data(), source.length(), shaderc_glsl_fragment_shader, "fused", "main", options);
+	if (result && dyn_shaderc::shaderc_result_get_compilation_status(result) == shaderc_compilation_status_success)
+		ret.assign(dyn_shaderc::shaderc_result_get_bytes(result), dyn_shaderc::shaderc_result_get_length(result));
+	else
+		ERROR_LOG("Fused shader: preprocess failed: {}", result ? dyn_shaderc::shaderc_result_get_error_message(result) : "null");
+	if (result)
+		dyn_shaderc::shaderc_result_release(result);
+	dyn_shaderc::shaderc_compile_options_release(options);
+	return ret;
+}
 
 VKShaderCache::VKShaderCache() = default;
 

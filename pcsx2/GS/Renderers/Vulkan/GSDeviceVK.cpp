@@ -76,6 +76,7 @@ namespace
 
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
+#include <sys/stat.h>
 #endif
 
 #include "imgui.h"
@@ -8440,18 +8441,8 @@ VkShaderModule GSDeviceVK::GetTFXVertexShader(GSHWDrawConfig::VSSelector sel)
 	return it->second;
 }
 
-VkShaderModule GSDeviceVK::GetTFXFragmentShader(const GSHWDrawConfig::PSSelector& sel)
+std::string GSDeviceVK::BuildTFXFragmentSource(const GSHWDrawConfig::PSSelector& sel)
 {
-	// Same locking as GetTFXVertexShader.
-	{
-		std::unique_lock lock(m_tfx_shader_mutex);
-		const auto it = m_tfx_fragment_shaders.find(sel);
-		if (it != m_tfx_fragment_shaders.end())
-			return it->second;
-	}
-
-	GSCompileStats::Add(GSCompileStats::ShaderSources, 1);
-	std::optional<GSCompileStats::ScopedTimer> source_timer(std::in_place, GSCompileStats::ShaderSourceNs);
 	std::stringstream ss;
 	AddShaderHeader(ss);
 	AddShaderStageMacro(ss, false, false, true);
@@ -8527,8 +8518,37 @@ VkShaderModule GSDeviceVK::GetTFXFragmentShader(const GSHWDrawConfig::PSSelector
 	AddMacro(ss, "PS_ROV_COLOR", sel.rov_color);
 	AddMacro(ss, "PS_ROV_DEPTH", static_cast<u32>(sel.rov_depth));
 	ss << m_tfx_source;
-	std::string source = ss.str();
+	return ss.str();
+}
+
+VkShaderModule GSDeviceVK::GetTFXFragmentShader(const GSHWDrawConfig::PSSelector& sel)
+{
+	// Same locking as GetTFXVertexShader.
+	{
+		std::unique_lock lock(m_tfx_shader_mutex);
+		const auto it = m_tfx_fragment_shaders.find(sel);
+		if (it != m_tfx_fragment_shaders.end())
+			return it->second;
+	}
+
+	GSCompileStats::Add(GSCompileStats::ShaderSources, 1);
+	std::optional<GSCompileStats::ScopedTimer> source_timer(std::in_place, GSCompileStats::ShaderSourceNs);
+	std::string source = BuildTFXFragmentSource(sel);
 	source_timer.reset();
+#ifdef __ANDROID__
+	// Bench: debug.armsx2.dumpfs=1 writes every generated TFX fragment source to files/fs/<hi>_<lo>.glsl.
+	static const bool s_dump_fs = [] { char v[PROP_VALUE_MAX] = {}; return __system_property_get("debug.armsx2.dumpfs", v) > 0 && v[0] == '1'; }();
+	if (s_dump_fs)
+	{
+		mkdir("/sdcard/Android/data/com.armsx2/files/fs", 0775);
+		const std::string path = fmt::format("/sdcard/Android/data/com.armsx2/files/fs/{:016x}_{:016x}.glsl", sel.key_hi, sel.key_lo);
+		if (FILE* f = std::fopen(path.c_str(), "w"))
+		{
+			std::fwrite(source.data(), 1, source.size(), f);
+			std::fclose(f);
+		}
+	}
+#endif
 
 	VkShaderModule mod = g_vulkan_shader_cache->GetFragmentShader(source);
 	if (mod)
@@ -8559,7 +8579,9 @@ VkPipeline GSDeviceVK::CreateTFXPipeline(const PipelineSelector& p)
 	}
 
 	VkShaderModule vs = GetTFXVertexShader(p.vs);
-	VkShaderModule fs = GetTFXFragmentShader(pps);
+	if (p.fused && p.fused > m_fused_modules.size())
+		return VK_NULL_HANDLE;
+	VkShaderModule fs = p.fused ? m_fused_modules[p.fused - 1] : GetTFXFragmentShader(pps);
 	if (vs == VK_NULL_HANDLE || fs == VK_NULL_HANDLE)
 		return VK_NULL_HANDLE;
 
@@ -12210,6 +12232,7 @@ void GSDeviceVK::UpdateHWPipelineSelector(GSHWDrawConfig& config, PipelineSelect
 		pipe.feedback_loop_flags |= FeedbackLoopFlag_ReadDepth;
 	pipe.raster_order = config.raster_order && config.road.rt_loop;
 	pipe.stencil_counter = 0;
+	pipe.fused = config.fused_id;
 
 	// enable point size in the vertex shader if we're rendering points regardless of upscaling.
 	pipe.vs.point_size |= (config.topology == GSHWDrawConfig::Topology::Point);

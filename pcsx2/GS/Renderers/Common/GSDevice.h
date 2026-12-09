@@ -1393,6 +1393,7 @@ struct alignas(16) GSHWDrawConfig
 	bool offset_read_hits_write; ///< An offset read of the RT whose filter reaches pixels this draw writes; see GSDrawRoadDraw
 	bool raster_order;         ///< The draw's barriers were dropped on a road that orders overlapping primitives only on request (FeatureSupport::declared_loop_overlap_needs_raster_order), and its primitives may overlap: the backend must request rasterization-order access.
 	GSDrawRoad road;           ///< How the draw's self-read is served; decided by the renderer, see GSDrawRoad.h
+	u8 fused_id = 0;           ///< Non-zero: draw with the fused fragment shader of this id (GSDevice::CreateFusedShader) in place of the TFX one.
 
 	enum : u32
 	{
@@ -1844,7 +1845,53 @@ protected:
 	void FlushDeferredDrawsImpl();
 	bool DeferredDrawsReference(const GSTexture* tex) const;
 
+	/// Strip shuffle fusion (GSStripFuse.cpp). A channel shuffle done one strip at a time through a
+	/// small target S - per strip: S <- f(X strip), X <- g(X strip) in place, X <- h(S) - is held
+	/// here whole and emitted with every S write going to its own block of a wide temporary, so the
+	/// strips' S draws share one render pass and their X draws another. Anything that does not fit
+	/// the pattern, or any observation of a held texture, emits the held draws in their order.
+	struct StripFuseDraw
+	{
+		GSHWDrawConfig config;
+		std::vector<GSVertex> verts;
+		std::vector<u16> indices;
+		std::vector<size_t> drawlist;
+		std::vector<GSVector4i> drawlist_bbox;
+	};
+	std::vector<StripFuseDraw> m_strip_fuse;
+	void StripFuseEmitShader(size_t strips);
+	int m_strip_fuse_on = -1; ///< -1 not read yet
+	u32 m_strip_fuse_fused = 0, m_strip_fuse_fallback = 0;
+	bool StripFuseTake(GSHWDrawConfig& config);
+	void StripFuseEmit();
+	void StripFuseEmitInOrder(size_t first);
+	bool StripFuseReferences(const GSTexture* tex) const;
+
 	bool AcquireWindow(bool recreate_window);
+
+public:
+	/// Fused-shader generator: a per-pixel program of TFX steps run in one draw. Every step is a TFX draw whose
+	/// texture read and render-target read are proven to land on the pixel being shaded (or on a fixed offset
+	/// of it, per instance), so its inputs can come from registers instead of memory.
+	struct FuseStep
+	{
+		GSHWDrawConfig::PSSelector ps;
+		GSHWDrawConfig::PSConstantBuffer cb;
+		u8 dst = 0;    ///< register written: 0 X (the fused draw's target), 1 S (the side target)
+		u8 src = 0xff; ///< register its texture reads (0 X, 1 S), 0xff none
+		u8 wrgba = 0;  ///< colour mask
+		u32 color = 0; ///< flat vertex colour, RGBA8
+	};
+	struct FuseProgram
+	{
+		GSHWDrawConfig::PSSelector base; ///< the selector whose declarations the fused shader keeps (RT read + Texture)
+		std::vector<FuseStep> steps;     ///< run in order on every pixel
+		std::vector<GSVector4i> inst;    ///< per instance: x0, x1 (columns of X it covers), S offset x, y (S pixel = X pixel - off)
+	};
+	/// Builds (or finds) the fused shader for the program; 0 when the backend cannot.
+	virtual u8 CreateFusedShader(const FuseProgram& prog) { return 0; }
+
+protected:
 
 	virtual GSTexture* CreateSurface(GSTexture::Usage usage, int width, int height, int levels, GSTexture::Format format) = 0;
 

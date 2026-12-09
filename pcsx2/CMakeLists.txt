@@ -635,6 +635,7 @@ set(pcsx2GSSources
 	GS/Renderers/Common/GSGPUProfileAdreno.cpp
 	GS/Renderers/Common/GSGPUProfilePowerVR.cpp
 	GS/Renderers/Common/GSPassScheduler.cpp
+	GS/Renderers/Common/GSStripFuse.cpp
 	GS/Renderers/Common/GSRenderer.cpp
 	GS/Renderers/Common/GSTexture.cpp
 	GS/Renderers/Common/GSVertexTrace.cpp
@@ -865,6 +866,7 @@ endif()
 if(USE_VULKAN)
 	list(APPEND pcsx2GSSources
 		GS/Renderers/Vulkan/GSDeviceVK.cpp
+		GS/Renderers/Vulkan/GSFuseGenVK.cpp
 		GS/Renderers/Vulkan/GSLsfg.cpp
 		GS/Renderers/Vulkan/GSRunEmitterVK.cpp
 		GS/Renderers/Vulkan/GSTextureVK.cpp

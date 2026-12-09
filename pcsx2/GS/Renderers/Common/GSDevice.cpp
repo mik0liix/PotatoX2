@@ -580,6 +580,7 @@ void GSDevice::Destroy()
 	// Drop rather than emit: nothing is going to present these, and the targets they name
 	// are about to be destroyed.
 	m_pass_scheduler->Clear();
+	m_strip_fuse.clear();
 	RowsDrop();
 	m_rows->Clear();
 	m_deferred_draw_count = 0;
@@ -1289,6 +1290,8 @@ void GSDevice::StretchRectAutoMask(GSTexture* sTex, GSTexture* dTex, bool red, b
 
 void GSDevice::RenderHW(GSHWDrawConfig& config)
 {
+	if (StripFuseTake(config))
+		return;
 	if (m_rows_defer)
 		RowsOtherDraw();
 	// m_flushing: we are already inside Emit(), so this is a draw the backend is issuing
@@ -1320,12 +1323,15 @@ void GSDevice::RenderHW(GSHWDrawConfig& config)
 
 bool GSDevice::DeferredDrawsReference(const GSTexture* tex) const
 {
-	return m_pass_scheduler->References(tex) || m_rows->References(tex);
+	return m_pass_scheduler->References(tex) || m_rows->References(tex) || StripFuseReferences(tex);
 }
 
 void GSDevice::DrawRow(GSHWDrawConfig& config, GSRowDeviceCache& cache)
 {
 	m_rows_serial++;
+	// A row is drawn like any other draw when held for strip fusion (the row's device cache only speeds it up).
+	if (StripFuseTake(config))
+		return;
 	// m_flushing: a row drawn while pending rows are recorded. The scheduler holds draws only with coalescing on, and
 	// the two would have to be ordered against each other: rows wait only with it off.
 	// Colour clipping is a state machine across draws that lives in the caller's configuration: the backend writes its
@@ -1394,7 +1400,8 @@ void GSDevice::FlushDeferredRows()
 
 void GSDevice::UpdateDeferredCount()
 {
-	m_deferred_draw_count = m_pass_scheduler->GetCount() + m_rows->Pending() + (RowsOpen() ? 1u : 0u);
+	m_deferred_draw_count = m_pass_scheduler->GetCount() + m_rows->Pending() + (RowsOpen() ? 1u : 0u) +
+							static_cast<u32>(m_strip_fuse.size());
 }
 
 void GSDevice::FlushDeferredDrawsImpl()
@@ -1402,6 +1409,8 @@ void GSDevice::FlushDeferredDrawsImpl()
 	pxAssert(!m_flushing);
 
 	m_flushing = true;
+	// Held strip draws came after everything the scheduler holds: it is emptied before a strip is held.
+	StripFuseEmit();
 	m_pass_scheduler->Emit(this);
 	RowsEmit();
 	m_rows->Clear();

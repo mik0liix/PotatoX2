@@ -51,6 +51,8 @@ public:
 	/// compilation runs outside any lock.
 	VkShaderModule GetVertexShader(std::string_view shader_code);
 	VkShaderModule GetFragmentShader(std::string_view shader_code);
+	/// The fragment source run through the GLSL preprocessor only (fused-shader generator); empty on failure.
+	std::string PreprocessFragment(std::string_view shader_code);
 	VkShaderModule GetComputeShader(std::string_view shader_code);
 
 	/// Loads the GLSL compiler and runs it once on a trivial shader of each stage, so the first real
