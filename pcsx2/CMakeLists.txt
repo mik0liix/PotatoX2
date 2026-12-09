@@ -101,6 +101,7 @@ set(pcsx2Sources
 	INISettingsInterface.cpp
 	Interpreter.cpp
 	ee2/Ee2.cpp
+	ee2/Ee2Vu.cpp
 	IopBios.cpp
 	IopCounters.cpp
 	IopDma.cpp

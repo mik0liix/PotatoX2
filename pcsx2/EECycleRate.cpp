@@ -46,6 +46,11 @@ s8 EECycleRate::GetEffective()
 	return s_effective;
 }
 
+const s8* EECycleRate::EffectivePtr()
+{
+	return &s_effective;
+}
+
 s8 EECycleRate::GetConfigured()
 {
 	return EmuConfig.Speedhacks.EECycleRate;

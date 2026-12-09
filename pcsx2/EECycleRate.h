@@ -31,6 +31,8 @@ namespace EECycleRate
 {
 	// The value all runtime consumers read. CPU-thread owned.
 	s8 GetEffective();
+	// Where GetEffective() reads from, for generated code (EE2) that tests it inline.
+	const s8* EffectivePtr();
 
 	// EmuConfig.Speedhacks.EECycleRate — the configured baseline.
 	s8 GetConfigured();

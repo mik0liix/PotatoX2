@@ -53,4 +53,19 @@ namespace ee2
 	// Runs the booted EE forever; leaves only through the interpreter's
 	// fastjmp (exit or cancel).
 	[[noreturn]] void RunLoop();
+
+	// A VU0 macro FMAC instruction (COP2 ADD/SUB/MUL/MADD/MSUB, any form), or an
+	// EE<->VU0 transfer (QMFC2 QMTC2 CFC2 LQC2 SQC2), as one C++ call
+	// (Ee2Vu.cpp). Returns false, having done nothing, when VU0 is busy (or an
+	// LQC2/SQC2 address is not plain memory): the interpreter's handler must
+	// run then. QMFC2 and CFC2 write GPR rt in cpuRegs.
+	using VuMacroFn = bool (*)(u32 code);
+	// The function for `code`, or null if it is not one of those.
+	VuMacroFn LookupVuMacro(u32 code);
+
+	// COP1 ADD.S SUB.S MUL.S C.EQ/LT/LE.S as drop-in replacements for the
+	// interpreter's handlers (same reads of cpuRegs.code and fpuRegs, same
+	// results and FCR31), or null.
+	using FpuFastFn = void (*)();
+	FpuFastFn LookupFpuFast(u32 code);
 } // namespace ee2

@@ -452,6 +452,11 @@ void intEE2EventTest()
 	intEventTest();
 }
 
+u32* intEE2LastBranchToPtr()
+{
+	return &intLastBranchTo;
+}
+
 void intDoBranch(u32 target)
 {
 	//Console.WriteLn("Interpreter Branch ");

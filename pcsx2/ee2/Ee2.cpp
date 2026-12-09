@@ -10,8 +10,11 @@
 #include "vtlb.h"
 #include "Memory.h"
 #include "arm64/AsmHelpers.h"
+#include "common/Perf.h"
+#include "EECycleRate.h"
 
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <unordered_map>
@@ -31,6 +34,7 @@ extern void intExecOneForEE2();
 extern void intEE2TakenBranch(u32 tar);
 extern void intEE2UpdateAndEventTest();
 extern void intEE2EventTest();
+extern u32* intEE2LastBranchToPtr();
 
 namespace a64 = vixl::aarch64;
 
@@ -39,6 +43,7 @@ namespace ee2
 	namespace
 	{
 		using namespace R5900;
+		u32 Off();
 
 		struct Inst
 		{
@@ -77,6 +82,8 @@ namespace ee2
 				bool likely = false;
 				bool reg_jump = false; // JR/JALR: target from rs
 				bool test_nt = false; // BEQ/BNE: event test when not taken, before the slot
+				bool test_likely_nt = true; // likely not taken: event test (not BC1xL)
+				bool fcc = false;     // BC1x: on the FPU condition bit
 				u32 rs = 0, rt = 0;
 				u32 link = 0;         // register written with the return address, 0 if none
 				u32 target = 0;       // static target
@@ -96,12 +103,19 @@ namespace ee2
 		struct CacheEntry
 		{
 			u32 pc;
+			u32 pad;
+			const void* entry; // the block's code if dispatch may enter it unchecked (not manual), else null
 			Block* block;
+			u64 pad2;
 		};
+		static_assert(sizeof(CacheEntry) == 32);
 		constexpr u32 kCacheBits = 16;
 		CacheEntry s_cache[1u << kCacheBits];
 		__fi CacheEntry& CacheSlot(u32 pc) { return s_cache[(pc >> 2) & ((1u << kCacheBits) - 1)]; }
 		void ClearCache() { std::memset(s_cache, 0, sizeof(s_cache)); }
+		u32 s_cache_eighths = 0; // the cycle scale the cache's entries were checked against
+		bool s_fpr_relocated = false; // the FPR slot format the code was compiled for
+		u32 s_compiled_cfg = ~0u;      // the settings the code was compiled under
 
 		// Blocks dropped while one of them may still be running; freed at the next block boundary.
 		std::vector<std::unique_ptr<Block>> s_graveyard;
@@ -208,6 +222,18 @@ namespace ee2
 				case 0x06: case 0x07: case 0x16: case 0x17: // BLEZ BGTZ BLEZL BGTZL
 					p.cond = (op & 1) ? a64::gt : a64::le;
 					p.likely = op >= 0x16;
+					p.target = btarget;
+					break;
+				case 0x11: // BC1F BC1T BC1FL BC1TL
+					if (rs != 8 || rt > 3 || (Off() & 32))
+					{
+						ok = false;
+						break;
+					}
+					p.fcc = true;
+					p.cond = (rt & 1) ? a64::ne : a64::eq;
+					p.likely = (rt & 2) != 0;
+					p.test_likely_nt = false;
 					p.target = btarget;
 					break;
 				default:
@@ -325,7 +351,7 @@ namespace ee2
 			}
 			Block* r = LookupSlow(pc);
 			if (r)
-				ce = {pc, r};
+				ce = {pc, 0, r->manual ? nullptr : r->code, r, 0};
 			return r;
 		}
 
@@ -390,9 +416,18 @@ namespace ee2
 		u8* s_code_end = nullptr;
 		constexpr size_t kCodeSlack = 256 * 1024; // a block never needs more
 
-		const a64::Register RSTATE = a64::x19;  // &cpuRegs
-		const a64::Register RCYCLES = a64::x20; // &cpuBlockCycles (the interpreter's)
-		const a64::Register RBREAK = a64::x21;  // &g_ee2Break
+		// Pinned while blocks run (set by the enter stub). x22, x23: branch
+		// condition and register-jump target across the delay slot. x21 and
+		// x26-x28 (callee-saved) and x5-x15 cache guest registers.
+		const a64::Register RSTATE = a64::x19;   // &cpuRegs
+		const a64::Register RCYCLES = a64::x20;  // &cpuBlockCycles (the interpreter's)
+		const a64::Register RVMAP = a64::x24;    // vtlbdata.vmap
+		const a64::Register RCYC = a64::w25;     // cpuBlockCycles' value
+
+		constexpr size_t kStubBytes = 4096;
+		const u8* s_enter = nullptr;
+		const u8* s_exit = nullptr;
+		const u8* s_dispatch = nullptr;
 
 		constexpr s64 GprOff(u32 r) { return static_cast<s64>(offsetof(cpuRegisters, GPR) + r * sizeof(GPR_reg)); }
 		constexpr s64 kOffHI = static_cast<s64>(offsetof(cpuRegisters, HI));
@@ -400,39 +435,193 @@ namespace ee2
 		constexpr s64 kOffPC = static_cast<s64>(offsetof(cpuRegisters, pc));
 		constexpr s64 kOffCode = static_cast<s64>(offsetof(cpuRegisters, code));
 		constexpr s64 kOffBranch = static_cast<s64>(offsetof(cpuRegisters, branch));
+		constexpr s64 kOffCycle = static_cast<s64>(offsetof(cpuRegisters, cycle));
+		constexpr s64 kOffNextEvent = static_cast<s64>(offsetof(cpuRegisters, nextEventCycle));
 
 		a64::MemOperand Gpr(u32 r) { return a64::MemOperand(RSTATE, GprOff(r)); }
 
-		// rs's low 64 bits into x (r0 reads as zero: it is never written).
-		void LoadGpr(const a64::Register& x, u32 r)
+		//////////////////////////////////////////////////////////////////////
+		// Guest register cache
+		//
+		// Within a block the low 64 bits of EE GPRs live in host registers and
+		// reach cpuRegs only where something else reads them: before a call
+		// into C and on the way out. Callee-saved host registers survive pure
+		// handler calls; caller-saved ones are given up across every call.
+		//////////////////////////////////////////////////////////////////////
+
+		// TEMP bisect: debug.armsx2.ee2off bits disable 1 regcache, 2 memfast, 4 trap, 8 pure, 16 chain, 32 bc1, 64 fpr mem
+		u32 Off()
 		{
-			if (r == 0)
-				armAsm->Mov(x, 0);
-			else
-				armAsm->Ldr(x, Gpr(r));
+			static const u32 v = [] {
+				char b[PROP_VALUE_MAX] = {};
+				return __system_property_get("debug.armsx2.ee2off", b) > 0 ? static_cast<u32>(strtoul(b, nullptr, 0)) : 0u;
+			}();
+			return v;
 		}
-		void LoadGpr32(const a64::Register& w, u32 r)
+
+		// TEMP profiling aid (ee2off bit 0x10000): every compiled block appended to
+		// ee2code.bin as {'E2BK', guest pc, guest count, host size, host addr (u64),
+		// guest words, host bytes}, for disassembling the hot blocks off-device.
+		template <typename B>
+		void DumpBlock(const B& b, const u8* host, u32 size)
+		{
+			static FILE* f = std::fopen("/sdcard/Android/data/com.armsx2/files/ee2code.bin", "wb");
+			if (!f)
+				return;
+			const u32 head[4] = {0x4B423245u, b.start, static_cast<u32>(b.insts.size()), size};
+			const u64 addr = reinterpret_cast<uptr>(host);
+			std::fwrite(head, sizeof(head), 1, f);
+			std::fwrite(&addr, sizeof(addr), 1, f);
+			for (const auto& in : b.insts)
+				std::fwrite(&in.code, 4, 1, f);
+			std::fwrite(host, 1, size, f);
+			std::fflush(f);
+		}
+
+		constexpr int kPool = 15;
+		constexpr int kCalleePool = 4;
+		const a64::Register kPoolRegs[kPool] = {a64::x21, a64::x26, a64::x27, a64::x28,
+			a64::x5, a64::x6, a64::x7, a64::x8, a64::x9, a64::x10, a64::x11, a64::x12, a64::x13, a64::x14, a64::x15};
+
+		struct Alloc
+		{
+			s8 host_of[32];
+			s8 guest_of[kPool];
+			bool dirty[kPool];
+			u32 last[kPool];
+			u32 clock;
+		};
+		Alloc A;
+
+		void AllocReset()
+		{
+			std::memset(A.host_of, -1, sizeof(A.host_of));
+			std::memset(A.guest_of, -1, sizeof(A.guest_of));
+			std::memset(A.dirty, 0, sizeof(A.dirty));
+			std::memset(A.last, 0, sizeof(A.last));
+			A.clock = 1;
+		}
+
+		void StoreBack(int h)
+		{
+			armAsm->Str(kPoolRegs[h], Gpr(static_cast<u32>(A.guest_of[h])));
+		}
+
+		void Unmap(int h)
+		{
+			if (A.guest_of[h] >= 0)
+				A.host_of[A.guest_of[h]] = -1;
+			A.guest_of[h] = -1;
+			A.dirty[h] = false;
+		}
+
+		int Pick()
+		{
+			int best = -1;
+			for (int h = 0; h < kPool; h++)
+			{
+				if (A.guest_of[h] < 0)
+					return h;
+				if (best < 0 || A.last[h] < A.last[best])
+					best = h;
+			}
+			if (A.dirty[best])
+				StoreBack(best);
+			Unmap(best);
+			return best;
+		}
+
+		// The guest register's value in a host register (r0: `zero_scratch`, zeroed).
+		a64::Register Read(u32 r, const a64::Register& zero_scratch)
 		{
 			if (r == 0)
-				armAsm->Mov(w, 0);
-			else
-				armAsm->Ldr(w, Gpr(r));
+			{
+				armAsm->Mov(zero_scratch, 0);
+				return zero_scratch;
+			}
+			int h = A.host_of[r];
+			if (h < 0)
+			{
+				h = Pick();
+				armAsm->Ldr(kPoolRegs[h], Gpr(r));
+				A.host_of[r] = static_cast<s8>(h);
+				A.guest_of[h] = static_cast<s8>(r);
+			}
+			A.last[h] = A.clock++;
+			return kPoolRegs[h];
+		}
+
+		// A host register that becomes the guest register's value (r != 0); its
+		// old value stays if it was cached.
+		a64::Register Write(u32 r)
+		{
+			int h = A.host_of[r];
+			if (h < 0)
+			{
+				h = Pick();
+				A.host_of[r] = static_cast<s8>(h);
+				A.guest_of[h] = static_cast<s8>(r);
+			}
+			A.dirty[h] = true;
+			A.last[h] = A.clock++;
+			return kPoolRegs[h];
+		}
+
+		void WriteBackAll()
+		{
+			for (int h = 0; h < kPool; h++)
+				if (A.dirty[h])
+				{
+					StoreBack(h);
+					A.dirty[h] = false;
+				}
+		}
+
+		// On a side path: what `s` holds dirty to cpuRegs, state unchanged.
+		void WriteBackOf(const Alloc& s)
+		{
+			for (int h = 0; h < kPool; h++)
+				if (s.dirty[h])
+					armAsm->Str(kPoolRegs[h], Gpr(static_cast<u32>(s.guest_of[h])));
+		}
+
+		// On a side path after a call: every register `s` caches, from cpuRegs.
+		void ReloadOf(const Alloc& s)
+		{
+			for (int h = 0; h < kPool; h++)
+				if (s.guest_of[h] >= 0)
+					armAsm->Ldr(kPoolRegs[h], Gpr(static_cast<u32>(s.guest_of[h])));
+		}
+
+		void InvalidateCallerSaved()
+		{
+			for (int h = kCalleePool; h < kPool; h++)
+				Unmap(h);
+		}
+
+		void InvalidateGuest(u32 r)
+		{
+			if (r != 0 && A.host_of[r] >= 0)
+				Unmap(A.host_of[r]);
+		}
+
+		void InvalidateAll()
+		{
+			for (int h = 0; h < kPool; h++)
+				Unmap(h);
 		}
 
 		// The instructions with a native body: pure register arithmetic that
 		// cannot raise, touch memory or read cpuRegs.code / pc. Each mirrors the
-		// interpreter's implementation (R5900OpcodeImpl.cpp) bit for bit,
-		// writing only UD[0] of the destination and nothing for r0.
+		// interpreter's implementation (R5900OpcodeImpl.cpp) bit for bit on the
+		// low 64 bits of the destination, nothing for r0.
 		bool EmitNative(u32 code)
 		{
 			const u32 op = code >> 26;
 			const u32 rs = (code >> 21) & 31, rt = (code >> 16) & 31, rd = (code >> 11) & 31, sa = (code >> 6) & 31;
 			const s64 imm = static_cast<s16>(code & 0xFFFF);
 			const u64 immu = code & 0xFFFF;
-			const a64::Register x0 = a64::x0, x1 = a64::x1, w0 = a64::w0, w1 = a64::w1;
-
-			auto store64 = [&](u32 r) { armAsm->Str(x0, Gpr(r)); };
-			auto sext32_store = [&](u32 r) { armAsm->Sxtw(x0, w0); armAsm->Str(x0, Gpr(r)); };
+			const a64::Register x0 = a64::x0, x1 = a64::x1;
 
 			if (op == 0)
 			{
@@ -442,87 +631,99 @@ namespace ee2
 					case 0x00: // SLL (also NOP)
 					case 0x02: // SRL
 					case 0x03: // SRA
+					{
 						if (rd == 0)
 							return true;
-						LoadGpr32(w0, rt);
+						const a64::Register t = Read(rt, x0);
+						const a64::Register d = Write(rd);
 						if (fn == 0x00)
-							armAsm->Lsl(w0, w0, sa);
+							armAsm->Lsl(d.W(), t.W(), sa);
 						else if (fn == 0x02)
-							armAsm->Lsr(w0, w0, sa);
+							armAsm->Lsr(d.W(), t.W(), sa);
 						else
-							armAsm->Asr(w0, w0, sa);
-						sext32_store(rd);
+							armAsm->Asr(d.W(), t.W(), sa);
+						armAsm->Sxtw(d, d.W());
 						return true;
+					}
 					case 0x04: // SLLV
 					case 0x06: // SRLV
 					case 0x07: // SRAV
+					{
 						if (rd == 0)
 							return true;
-						LoadGpr32(w0, rt);
-						LoadGpr32(w1, rs); // the shift uses the low 5 bits; the w-form shifts mask them the same
+						const a64::Register t = Read(rt, x0);
+						const a64::Register s = Read(rs, x1); // the w-form shifts use the low 5 bits, as & 0x1f does
+						const a64::Register d = Write(rd);
 						if (fn == 0x04)
-							armAsm->Lsl(w0, w0, w1);
+							armAsm->Lsl(d.W(), t.W(), s.W());
 						else if (fn == 0x06)
-							armAsm->Lsr(w0, w0, w1);
+							armAsm->Lsr(d.W(), t.W(), s.W());
 						else
-							armAsm->Asr(w0, w0, w1);
-						sext32_store(rd);
+							armAsm->Asr(d.W(), t.W(), s.W());
+						armAsm->Sxtw(d, d.W());
 						return true;
+					}
 					case 0x0A: // MOVZ
 					case 0x0B: // MOVN
 					{
 						if (rd == 0)
 							return true;
-						a64::Label skip;
-						LoadGpr(x1, rt);
-						if (fn == 0x0A)
-							armAsm->Cbnz(x1, &skip);
-						else
-							armAsm->Cbz(x1, &skip);
-						LoadGpr(x0, rs);
-						store64(rd);
-						armAsm->Bind(&skip);
+						const a64::Register t = Read(rt, x0);
+						const a64::Register s = Read(rs, x1);
+						Read(rd, a64::x2);
+						const a64::Register d = Write(rd);
+						armAsm->Cmp(t, 0);
+						armAsm->Csel(d, s, d, fn == 0x0A ? a64::eq : a64::ne);
 						return true;
 					}
 					case 0x10: // MFHI
 					case 0x12: // MFLO
+					{
 						if (rd == 0)
 							return true;
-						armAsm->Ldr(x0, a64::MemOperand(RSTATE, fn == 0x10 ? kOffHI : kOffLO));
-						store64(rd);
+						const a64::Register d = Write(rd);
+						armAsm->Ldr(d, a64::MemOperand(RSTATE, fn == 0x10 ? kOffHI : kOffLO));
 						return true;
+					}
 					case 0x11: // MTHI
 					case 0x13: // MTLO
-						LoadGpr(x0, rs);
-						armAsm->Str(x0, a64::MemOperand(RSTATE, fn == 0x11 ? kOffHI : kOffLO));
+					{
+						const a64::Register s = Read(rs, x0);
+						armAsm->Str(s, a64::MemOperand(RSTATE, fn == 0x11 ? kOffHI : kOffLO));
 						return true;
+					}
 					case 0x14: // DSLLV
 					case 0x16: // DSRLV
 					case 0x17: // DSRAV
+					{
 						if (rd == 0)
 							return true;
-						LoadGpr(x0, rt);
-						LoadGpr(x1, rs); // the x-form shifts mask the amount to 6 bits, as & 0x3f does
+						const a64::Register t = Read(rt, x0);
+						const a64::Register s = Read(rs, x1); // the x-form shifts use the low 6 bits, as & 0x3f does
+						const a64::Register d = Write(rd);
 						if (fn == 0x14)
-							armAsm->Lsl(x0, x0, x1);
+							armAsm->Lsl(d, t, s);
 						else if (fn == 0x16)
-							armAsm->Lsr(x0, x0, x1);
+							armAsm->Lsr(d, t, s);
 						else
-							armAsm->Asr(x0, x0, x1);
-						store64(rd);
+							armAsm->Asr(d, t, s);
 						return true;
+					}
 					case 0x21: // ADDU
 					case 0x23: // SUBU
+					{
 						if (rd == 0)
 							return true;
-						LoadGpr32(w0, rs);
-						LoadGpr32(w1, rt);
+						const a64::Register s = Read(rs, x0);
+						const a64::Register t = Read(rt, x1);
+						const a64::Register d = Write(rd);
 						if (fn == 0x21)
-							armAsm->Add(w0, w0, w1);
+							armAsm->Add(d.W(), s.W(), t.W());
 						else
-							armAsm->Sub(w0, w0, w1);
-						sext32_store(rd);
+							armAsm->Sub(d.W(), s.W(), t.W());
+						armAsm->Sxtw(d, d.W());
 						return true;
+					}
 					case 0x24: // AND
 					case 0x25: // OR
 					case 0x26: // XOR
@@ -531,23 +732,25 @@ namespace ee2
 					case 0x2F: // DSUBU
 					case 0x2A: // SLT
 					case 0x2B: // SLTU
+					{
 						if (rd == 0)
 							return true;
-						LoadGpr(x0, rs);
-						LoadGpr(x1, rt);
+						const a64::Register s = Read(rs, x0);
+						const a64::Register t = Read(rt, x1);
+						const a64::Register d = Write(rd);
 						switch (fn)
 						{
-							case 0x24: armAsm->And(x0, x0, x1); break;
-							case 0x25: armAsm->Orr(x0, x0, x1); break;
-							case 0x26: armAsm->Eor(x0, x0, x1); break;
-							case 0x27: armAsm->Orr(x0, x0, x1); armAsm->Mvn(x0, x0); break;
-							case 0x2D: armAsm->Add(x0, x0, x1); break;
-							case 0x2F: armAsm->Sub(x0, x0, x1); break;
-							case 0x2A: armAsm->Cmp(x0, x1); armAsm->Cset(x0, a64::lt); break;
-							case 0x2B: armAsm->Cmp(x0, x1); armAsm->Cset(x0, a64::lo); break;
+							case 0x24: armAsm->And(d, s, t); break;
+							case 0x25: armAsm->Orr(d, s, t); break;
+							case 0x26: armAsm->Eor(d, s, t); break;
+							case 0x27: armAsm->Orr(d, s, t); armAsm->Mvn(d, d); break;
+							case 0x2D: armAsm->Add(d, s, t); break;
+							case 0x2F: armAsm->Sub(d, s, t); break;
+							case 0x2A: armAsm->Cmp(s, t); armAsm->Cset(d, a64::lt); break;
+							case 0x2B: armAsm->Cmp(s, t); armAsm->Cset(d, a64::lo); break;
 						}
-						store64(rd);
 						return true;
+					}
 					case 0x38: // DSLL
 					case 0x3A: // DSRL
 					case 0x3B: // DSRA
@@ -558,14 +761,14 @@ namespace ee2
 						if (rd == 0)
 							return true;
 						const u32 amount = sa + (fn >= 0x3C ? 32 : 0);
-						LoadGpr(x0, rt);
+						const a64::Register t = Read(rt, x0);
+						const a64::Register d = Write(rd);
 						if (fn == 0x38 || fn == 0x3C)
-							armAsm->Lsl(x0, x0, amount);
+							armAsm->Lsl(d, t, amount);
 						else if (fn == 0x3A || fn == 0x3E)
-							armAsm->Lsr(x0, x0, amount);
+							armAsm->Lsr(d, t, amount);
 						else
-							armAsm->Asr(x0, x0, amount);
-						store64(rd);
+							armAsm->Asr(d, t, amount);
 						return true;
 					}
 					default:
@@ -576,70 +779,82 @@ namespace ee2
 			switch (op)
 			{
 				case 0x09: // ADDIU
+				{
 					if (rt == 0)
 						return true;
-					LoadGpr32(w0, rs);
-					armAsm->Add(w0, w0, static_cast<u32>(static_cast<s32>(imm)));
-					sext32_store(rt);
+					const a64::Register s = Read(rs, x0);
+					const a64::Register d = Write(rt);
+					armAsm->Add(d.W(), s.W(), imm);
+					armAsm->Sxtw(d, d.W());
 					return true;
+				}
 				case 0x19: // DADDIU
+				{
 					if (rt == 0)
 						return true;
-					LoadGpr(x0, rs);
-					armAsm->Add(x0, x0, imm);
-					store64(rt);
+					const a64::Register s = Read(rs, x0);
+					const a64::Register d = Write(rt);
+					armAsm->Add(d, s, imm);
 					return true;
+				}
 				case 0x0A: // SLTI
 				case 0x0B: // SLTIU
+				{
 					if (rt == 0)
 						return true;
-					LoadGpr(x0, rs);
+					const a64::Register s = Read(rs, x0);
 					armAsm->Mov(x1, imm); // SLTIU compares against the sign-extended immediate as unsigned
-					armAsm->Cmp(x0, x1);
-					armAsm->Cset(x0, op == 0x0A ? a64::lt : a64::lo);
-					store64(rt);
+					const a64::Register d = Write(rt);
+					armAsm->Cmp(s, x1);
+					armAsm->Cset(d, op == 0x0A ? a64::lt : a64::lo);
 					return true;
+				}
 				case 0x0C: // ANDI
 				case 0x0D: // ORI
 				case 0x0E: // XORI
+				{
 					if (rt == 0)
 						return true;
-					LoadGpr(x0, rs);
+					const a64::Register s = Read(rs, x0);
+					const a64::Register d = Write(rt);
 					if (op == 0x0C)
-						armAsm->And(x0, x0, immu);
+						armAsm->And(d, s, immu);
 					else if (op == 0x0D)
-						armAsm->Orr(x0, x0, immu);
+						armAsm->Orr(d, s, immu);
 					else
-						armAsm->Eor(x0, x0, immu);
-					store64(rt);
+						armAsm->Eor(d, s, immu);
 					return true;
+				}
 				case 0x0F: // LUI
+				{
 					if (rt == 0)
 						return true;
-					armAsm->Mov(x0, static_cast<s64>(static_cast<s32>(code << 16)));
-					store64(rt);
+					const a64::Register d = Write(rt);
+					armAsm->Mov(d, static_cast<s64>(static_cast<s32>(code << 16)));
 					return true;
+				}
 				default:
 					return false;
 			}
 		}
 
+		// Charges batch in `pending` and fold into RCYC (the interpreter's
+		// cpuBlockCycles, kept in a register while blocks run) wherever both
+		// sides of a join must agree and before anything reads it.
 		void AddCycles(u32 eighths)
 		{
-			if (eighths == 0)
-				return;
-			armAsm->Ldr(a64::w0, a64::MemOperand(RCYCLES));
-			armAsm->Add(a64::w0, a64::w0, eighths);
-			armAsm->Str(a64::w0, a64::MemOperand(RCYCLES));
+			if (eighths != 0)
+				armAsm->Add(RCYC, RCYC, eighths);
 		}
 
-		void EmitEpilogue()
+		// A call into C: the cycle register goes to memory around it (the
+		// callee may charge, convert or longjmp). Guest registers are the
+		// caller's business.
+		void CallC(const void* fn)
 		{
-			armAsm->Ldp(a64::x23, a64::x24, a64::MemOperand(a64::sp, 48));
-			armAsm->Ldp(a64::x21, a64::x22, a64::MemOperand(a64::sp, 32));
-			armAsm->Ldp(a64::x19, a64::x20, a64::MemOperand(a64::sp, 16));
-			armAsm->Ldp(a64::x29, a64::x30, a64::MemOperand(a64::sp, 64, a64::PostIndex));
-			armAsm->Ret();
+			armAsm->Str(RCYC, a64::MemOperand(RCYCLES));
+			armEmitCall(fn);
+			armAsm->Ldr(RCYC, a64::MemOperand(RCYCLES));
 		}
 
 		void StorePC(u32 pc)
@@ -648,19 +863,377 @@ namespace ee2
 			armAsm->Str(a64::w0, a64::MemOperand(RSTATE, kOffPC));
 		}
 
+		void StoreCode(u32 code)
+		{
+			armAsm->Mov(a64::w0, code);
+			armAsm->Str(a64::w0, a64::MemOperand(RSTATE, kOffCode));
+		}
+
 		void Arm(u32 charge)
 		{
+			armMoveAddressToReg(a64::x2, &g_ee2Break);
 			armAsm->Mov(a64::w0, 1);
 			armAsm->Mov(a64::w1, charge);
-			armAsm->Stp(a64::w0, a64::w1, a64::MemOperand(RBREAK));
+			armAsm->Stp(a64::w0, a64::w1, a64::MemOperand(a64::x2));
 		}
 
 		// After an armed call: to `consumed` if an exception broke the path, else disarm.
 		void Disarm(a64::Label* consumed)
 		{
-			armAsm->Ldr(a64::w0, a64::MemOperand(RBREAK));
+			armMoveAddressToReg(a64::x2, &g_ee2Break);
+			armAsm->Ldr(a64::w0, a64::MemOperand(a64::x2));
 			armAsm->Cbz(a64::w0, consumed);
-			armAsm->Str(a64::wzr, a64::MemOperand(RBREAK));
+			armAsm->Str(a64::wzr, a64::MemOperand(a64::x2));
+		}
+
+		// The dispatch sequence (see EmitStubs), here or at the stub. Each block
+		// exit carries its own copy, so each has its own indirect branch for the
+		// host to predict instead of all of them sharing the stub's one.
+		void EmitDispatch()
+		{
+			a64::Label out;
+			armMoveAddressToReg(a64::x1, &s_pending_any);
+			armAsm->Ldrb(a64::w0, a64::MemOperand(a64::x1));
+			armAsm->Cbnz(a64::w0, &out);
+			armAsm->Ldr(a64::w0, a64::MemOperand(RSTATE, kOffPC));
+			armMoveAddressToReg(a64::x2, s_cache);
+			armAsm->Ubfx(a64::x1, a64::x0, 2, kCacheBits);
+			armAsm->Add(a64::x1, a64::x2, a64::Operand(a64::x1, a64::LSL, 5));
+			armAsm->Ldr(a64::w2, a64::MemOperand(a64::x1));
+			armAsm->Cmp(a64::w2, a64::w0);
+			armAsm->B(a64::ne, &out);
+			armAsm->Ldr(a64::x3, a64::MemOperand(a64::x1, 8));
+			armAsm->Cbz(a64::x3, &out);
+			armAsm->Br(a64::x3);
+			armAsm->Bind(&out);
+			armEmitJmp(s_exit);
+		}
+
+		void JumpTo(const u8* stub)
+		{
+			if (stub == s_dispatch && (Off() & 16))
+				stub = s_exit;
+			if (stub == s_dispatch)
+			{
+				EmitDispatch();
+				return;
+			}
+			armEmitJmp(stub);
+		}
+
+		void SetPendingFlag()
+		{
+			armMoveAddressToReg(a64::x2, &s_pending_any);
+			armAsm->Mov(a64::w0, 1);
+			armAsm->Strb(a64::w0, a64::MemOperand(a64::x2));
+		}
+
+		// Handlers that only compute on registers: no exception, no memory, no
+		// pc, no cycle reads (COP1 arithmetic and moves, MMI, MULT/DIV, SA moves).
+		bool IsPureHandler(u32 code)
+		{
+			if (Off() & 8)
+				return false;
+			const u32 op = code >> 26;
+			if (op == 0x1C) // MMI
+				return true;
+			if (op == 0x11) // COP1 but its branches
+				return ((code >> 21) & 31) != 8;
+			if (op == 0x00)
+			{
+				switch (code & 63)
+				{
+					case 0x0F: // SYNC
+					case 0x18: case 0x19: case 0x1A: case 0x1B: // MULT MULTU DIV DIVU
+					case 0x28: case 0x29: // MFSA MTSA
+						return true;
+				}
+			}
+			return false;
+		}
+
+		// A pure handler: it reads guest registers from cpuRegs and may write
+		// rd or rt (MMI, MULT, MFSA: rd; MFC1, CFC1: rt).
+		void EmitPureCall(u32 code, void (*fn)())
+		{
+			if (const FpuFastFn fast = (Off() & 256) ? nullptr : LookupFpuFast(code))
+				fn = fast;
+			WriteBackAll();
+			StoreCode(code);
+			armEmitCall(reinterpret_cast<const void*>(fn));
+			InvalidateCallerSaved();
+			InvalidateGuest((code >> 11) & 31);
+			InvalidateGuest((code >> 16) & 31);
+		}
+
+		// The handler call itself, as execI makes it: pc past the instruction,
+		// code set, the path-break charge armed for an exception (which exits:
+		// the vector is in pc). A redirect without one (ERET) ends the path.
+		// Guest registers must be in cpuRegs.
+		// In a taken branch's delay slot (`taken_slot`) the handler runs with
+		// cpuRegs.branch set, and after an exception doBranch still converts the
+		// cycles and tests events.
+		void EmitHandlerCallRaw(const Inst& in, u32 pc, a64::Label& exit, bool taken_slot = false)
+		{
+			StorePC(pc + 4);
+			StoreCode(in.code);
+			if (taken_slot)
+			{
+				armAsm->Mov(a64::w0, 1);
+				armAsm->Str(a64::w0, a64::MemOperand(RSTATE, kOffBranch));
+			}
+			Arm(in.end_none);
+			CallC(reinterpret_cast<const void*>(in.fn));
+			if (taken_slot)
+			{
+				a64::Label exc, ok;
+				Disarm(&exc);
+				armAsm->B(&ok);
+				armAsm->Bind(&exc);
+				CallC(reinterpret_cast<const void*>(&intEE2UpdateAndEventTest));
+				armAsm->B(&exit);
+				armAsm->Bind(&ok);
+			}
+			else
+				Disarm(&exit);
+			a64::Label next;
+			armAsm->Ldr(a64::w0, a64::MemOperand(RSTATE, kOffPC));
+			armAsm->Mov(a64::w1, pc + 4);
+			armAsm->Cmp(a64::w0, a64::w1);
+			armAsm->B(a64::eq, &next);
+			AddCycles(in.end_none);
+			armAsm->B(&exit);
+			armAsm->Bind(&next);
+			// COP0 writes may change the cycle scale (Config) or the interrupt
+			// state: stop chaining after this block so RunLoop looks again.
+			if ((in.code >> 26) == 0x10)
+				SetPendingFlag();
+		}
+
+		void EmitHandlerCall(const Inst& in, u32 pc, a64::Label& exit, bool taken_slot = false)
+		{
+			WriteBackAll();
+			EmitHandlerCallRaw(in, pc, exit, taken_slot);
+			InvalidateAll();
+		}
+
+		// A VU0 macro FMAC: the whole-vector C++ op (Ee2Vu.cpp), which touches
+		// only VU0 and cpuRegs.code; while VU0 is busy it declines and the
+		// interpreter's handler runs (finishing VU0 moves the cycle count).
+		void EmitVuMacro(const Inst& in, u32 pc, a64::Label& exit, VuMacroFn fn)
+		{
+			WriteBackAll();
+			armAsm->Mov(a64::w0, in.code);
+			armEmitCall(reinterpret_cast<const void*>(fn));
+			InvalidateCallerSaved();
+			if ((in.code >> 26) == 0x12 && !((in.code >> 25) & 1))
+				InvalidateGuest((in.code >> 16) & 31); // QMFC2 CFC2 write rt
+			a64::Label done;
+			armAsm->Cbnz(a64::w0, &done);
+			EmitHandlerCallRaw(in, pc, exit);
+			InvalidateAll();
+			armAsm->Bind(&done);
+		}
+
+		// The side path of a fast path: from state `before` (what held at the
+		// branch to it), the handler, then every register of `after` (the fast
+		// path's end state) reloaded so both paths join with the same cache.
+		void EmitSlowPath(const Inst& in, u32 pc, const Alloc& before, const Alloc& after, a64::Label& exit, bool taken_slot)
+		{
+			WriteBackOf(before);
+			EmitHandlerCallRaw(in, pc, exit, taken_slot);
+			ReloadOf(after);
+		}
+
+		// Loads and stores of GPRs: straight to host memory when the vtlb maps
+		// the page to memory and the address is aligned, else the handler
+		// (MMIO, TLB misses, address errors, all through the interpreter's code).
+		bool EmitMemory(const Inst& in, u32 pc, a64::Label& exit, bool taken_slot = false)
+		{
+			const u32 code = in.code;
+			const u32 op = code >> 26, rs = (code >> 21) & 31, rt = (code >> 16) & 31;
+			u32 size = 0;
+			bool store = false, sign = false, fpr = false;
+			if (Off() & 2)
+				return false;
+			switch (op)
+			{
+				case 0x31: size = 4; fpr = true; break;               // LWC1
+				case 0x39: size = 4; fpr = true; store = true; break; // SWC1
+				case 0x20: size = 1; sign = true; break; // LB
+				case 0x24: size = 1; break;              // LBU
+				case 0x21: size = 2; sign = true; break; // LH
+				case 0x25: size = 2; break;              // LHU
+				case 0x23: size = 4; sign = true; break; // LW
+				case 0x27: size = 4; break;              // LWU
+				case 0x37: size = 8; break;              // LD
+				case 0x1E: size = 16; break;             // LQ
+				case 0x28: size = 1; store = true; break; // SB
+				case 0x29: size = 2; store = true; break; // SH
+				case 0x2B: size = 4; store = true; break; // SW
+				case 0x3F: size = 8; store = true; break; // SD
+				case 0x1F: size = 16; store = true; break; // SQ
+				default: return false;
+			}
+			if (!store && rt == 0 && !fpr)
+				return false; // a read for its side effects only: rare, the handler does it
+			if (fpr && (Off() & 64))
+				return false;
+			if (fpr && g_eeFprSlotsRelocated)
+				return false; // the slot holds a relocated format: Word()/SetWord() convert
+			if (!CHECK_EEREC && CHECK_CACHE)
+				return false; // the interpreter's data cache model owns memory
+
+			const a64::Register addr = a64::w2, host = a64::x3;
+			const s32 imm = static_cast<s16>(code & 0xFFFF);
+			const a64::Register base = Read(rs, a64::x2);
+			a64::Register val = a64::x0;
+			if (store && size <= 8 && !fpr)
+				val = Read(rt, a64::x0);
+			if (store && size == 16 && A.host_of[rt] >= 0 && A.dirty[A.host_of[rt]])
+			{
+				StoreBack(A.host_of[rt]); // SQ stores all 128 bits from cpuRegs
+				A.dirty[A.host_of[rt]] = false;
+			}
+			if (imm != 0)
+				armAsm->Add(addr, base.W(), static_cast<s64>(imm));
+			else
+				armAsm->Mov(addr, base.W());
+			const Alloc before = A;
+
+			a64::Label slow, done;
+			if (size == 16)
+				armAsm->And(addr, addr, ~15u);
+			else if (size > 1)
+			{
+				armAsm->Tst(addr, size - 1);
+				armAsm->B(a64::ne, &slow);
+			}
+			armAsm->Lsr(a64::w4, addr, 12);
+			armAsm->Ldr(host, a64::MemOperand(RVMAP, a64::x4, a64::LSL, 3));
+			armAsm->Add(host, host, a64::Operand(addr, a64::UXTW));
+			armAsm->Tbnz(host, 63, &slow);
+			const a64::MemOperand mem(host);
+			if (fpr)
+			{
+				armMoveAddressToReg(a64::x1, &fpuRegs.fpr[rt]);
+				if (store)
+				{
+					armAsm->Ldr(a64::w0, a64::MemOperand(a64::x1));
+					armAsm->Str(a64::w0, mem);
+				}
+				else
+				{
+					armAsm->Ldr(a64::w0, mem);
+					armAsm->Str(a64::x0, a64::MemOperand(a64::x1)); // SetWord: the word, zero-extended
+				}
+			}
+			else if (store)
+			{
+				switch (size)
+				{
+					case 1: armAsm->Strb(val.W(), mem); break;
+					case 2: armAsm->Strh(val.W(), mem); break;
+					case 4: armAsm->Str(val.W(), mem); break;
+					case 8: armAsm->Str(val, mem); break;
+					case 16: armAsm->Ldr(a64::q0, Gpr(rt)); armAsm->Str(a64::q0, mem); break;
+				}
+			}
+			else if (size == 16)
+			{
+				armAsm->Ldr(a64::q0, mem);
+				armAsm->Str(a64::q0, Gpr(rt));
+				InvalidateGuest(rt); // clean or stale: cpuRegs has all 128 bits now
+			}
+			else
+			{
+				const a64::Register d = Write(rt);
+				switch (size)
+				{
+					case 1: if (sign) armAsm->Ldrsb(d, mem); else armAsm->Ldrb(d.W(), mem); break;
+					case 2: if (sign) armAsm->Ldrsh(d, mem); else armAsm->Ldrh(d.W(), mem); break;
+					case 4: if (sign) armAsm->Ldrsw(d, mem); else armAsm->Ldr(d.W(), mem); break;
+					case 8: armAsm->Ldr(d, mem); break;
+				}
+			}
+			const Alloc after = A;
+			armAsm->B(&done);
+			armAsm->Bind(&slow);
+			EmitSlowPath(in, pc, before, after, exit, taken_slot);
+			armAsm->Bind(&done);
+			return true;
+		}
+
+		// ADD ADDI SUB DADD DADDI DSUB: the interpreter's overflow test is a
+		// signed add of rs and (rt, imm or the negated rt) at 32 or 64 bits;
+		// ADDS's V flag is exactly that. Overflow goes to the handler, which
+		// raises the exception without writing.
+		bool EmitTrapArith(const Inst& in, u32 pc, a64::Label& exit, bool taken_slot = false)
+		{
+			const u32 code = in.code, op = code >> 26;
+			const u32 rs = (code >> 21) & 31, rt = (code >> 16) & 31, rd = (code >> 11) & 31;
+			if (Off() & 4)
+				return false;
+			bool wide, neg = false, use_imm = false;
+			u32 dst;
+			if (op == 0x08 || op == 0x18) // ADDI DADDI
+			{
+				wide = op == 0x18;
+				use_imm = true;
+				dst = rt;
+			}
+			else if (op == 0x00 && ((code & 63) == 0x20 || (code & 63) == 0x22 || (code & 63) == 0x2C || (code & 63) == 0x2E))
+			{
+				const u32 fn = code & 63; // ADD SUB DADD DSUB
+				wide = fn >= 0x2C;
+				neg = (fn & 2) != 0;
+				dst = rd;
+			}
+			else
+				return false;
+
+			const s64 imm = static_cast<s16>(code & 0xFFFF);
+			const a64::Register s = Read(rs, a64::x0);
+			const a64::Register t = use_imm ? a64::x1 : Read(rt, a64::x1);
+			const Alloc before = A;
+			a64::Label slow, done;
+			if (use_imm)
+				armAsm->Mov(a64::x1, imm);
+			if (wide)
+			{
+				if (neg)
+				{
+					armAsm->Neg(a64::x1, t);
+					armAsm->Adds(a64::x0, s, a64::x1);
+				}
+				else
+					armAsm->Adds(a64::x0, s, t);
+			}
+			else
+			{
+				if (neg)
+				{
+					armAsm->Neg(a64::w1, t.W());
+					armAsm->Adds(a64::w0, s.W(), a64::w1);
+				}
+				else
+					armAsm->Adds(a64::w0, s.W(), t.W());
+			}
+			armAsm->B(a64::vs, &slow);
+			if (dst != 0)
+			{
+				const a64::Register d = Write(dst);
+				if (wide)
+					armAsm->Mov(d, a64::x0);
+				else
+					armAsm->Sxtw(d, a64::w0);
+			}
+			const Alloc after = A;
+			armAsm->B(&done);
+			armAsm->Bind(&slow);
+			EmitSlowPath(in, pc, before, after, exit, taken_slot);
+			armAsm->Bind(&done);
+			return true;
 		}
 
 		// The delay slot, as the interpreter runs it: in a taken branch with
@@ -671,118 +1244,293 @@ namespace ee2
 			AddCycles(p.slot_eighths);
 			if (EmitNative(p.slot_code))
 				return;
-			StorePC(spc + 4);
-			armAsm->Mov(a64::w0, p.slot_code);
-			armAsm->Str(a64::w0, a64::MemOperand(RSTATE, kOffCode));
-			if (taken)
+			if (IsPureHandler(p.slot_code))
 			{
-				armAsm->Mov(a64::w0, 1);
-				armAsm->Str(a64::w0, a64::MemOperand(RSTATE, kOffBranch));
-			}
-			Arm(p.slot_break);
-			armEmitCall(reinterpret_cast<const void*>(p.slot_fn));
-			if (!taken)
-			{
-				Disarm(&exit);
+				EmitPureCall(p.slot_code, p.slot_fn);
 				return;
 			}
-			a64::Label exc, ok;
-			Disarm(&exc);
-			armAsm->B(&ok);
-			armAsm->Bind(&exc);
-			armEmitCall(reinterpret_cast<const void*>(&intEE2UpdateAndEventTest));
-			armAsm->B(&exit);
-			armAsm->Bind(&ok);
+			Inst in;
+			in.code = p.slot_code;
+			in.fn = p.slot_fn;
+			in.end_none = p.slot_break;
+			if (!EmitMemory(in, spc, exit, taken) && !EmitTrapArith(in, spc, exit, taken))
+				EmitHandlerCall(in, spc, exit, taken);
+		}
+
+		// cpuRegs.cycle += the block's cycles as intUpdateCPUCycles converts them
+		// at the default cycle rate (the caller has checked it is 0): eighths >> 3,
+		// at least 1, the remainder kept. Leaves the new cycle in x2.
+		// intUpdateCPUCycles at rate 0: cycle += max(1, c >> 3), c &= 7; plus
+		// `extra` (w3, 0 or 1) for a second conversion right behind the first,
+		// which finds c below 8 and so adds exactly 1. x2 = the new cycle.
+		void EmitUpdateCycles(bool extra = false)
+		{
+			armAsm->Ldr(a64::x2, a64::MemOperand(RSTATE, kOffCycle));
+			armAsm->Lsr(a64::w0, RCYC, 3);
+			armAsm->Cmp(a64::w0, 0);
+			armAsm->Csinc(a64::w0, a64::w0, a64::wzr, a64::ne);
+			armAsm->Add(a64::x2, a64::x2, a64::x0);
+			if (extra)
+				armAsm->Add(a64::x2, a64::x2, a64::x3);
+			armAsm->Str(a64::x2, a64::MemOperand(RSTATE, kOffCycle));
+			armAsm->And(RCYC, RCYC, 7);
+		}
+
+		// To `skip` unless an event is due: (s64)(cycle - nextEventCycle) < 0
+		// skips, as the gated intEventTest does. Cycle in x2.
+		void EmitEventDueCheck(a64::Label& skip)
+		{
+			armAsm->Ldr(a64::x3, a64::MemOperand(RSTATE, kOffNextEvent));
+			armAsm->Sub(a64::x3, a64::x2, a64::x3);
+			armAsm->Tbnz(a64::x3, 63, &skip);
+		}
+
+		// Is the idle-loop skip in intTakenBranchTail possible for this static
+		// target? Only for the BIOS idle loop or a short loop over unmapped words.
+		bool WaitLoopMaySkip(u32 tar, u32 pc_after_slot)
+		{
+			if (tar == 0x81fc0)
+				return true;
+			if ((pc_after_slot - tar) >= 4 * 10)
+				return false;
+			for (u32 i = tar; i < pc_after_slot; i += 4)
+				if (PSM(i) != nullptr)
+					return false;
+			return true;
+		}
+
+		// The taken branch's tail, Interpreter.cpp's intTakenBranchTail +
+		// intUpdateCPUCycles + intEventTest, inline for the default cycle rate.
+		// A repeat of the last taken target with the wait-loop speedhack on
+		// converts the cycles twice (the interpreter's own check does); where
+		// the idle-loop skip could apply, and at any other cycle rate, the C tail.
+		// The block being emitted: its start, for a loop back onto it.
+		a64::Label* s_entry = nullptr;
+		u32 s_entry_pc = 0;
+
+		void EmitTakenTail(const Block::Plan& p, u32 bpc)
+		{
+			const u32 pc_after = bpc + 8;
+			const bool waitloop = EmuConfig.Speedhacks.WaitLoop;
+			a64::Label slow, done_update, no_event;
+			if (p.reg_jump)
+				armAsm->Mov(a64::w1, a64::w23);
+			else
+				armAsm->Mov(a64::w1, p.target);
+			StorePC(pc_after); // the idle-loop check measures from here
+
+			if (!p.reg_jump && waitloop && WaitLoopMaySkip(p.target, pc_after))
+			{
+				armAsm->Mov(a64::w0, a64::w1);
+				CallC(reinterpret_cast<const void*>(&intEE2TakenBranch));
+				JumpTo(s_dispatch);
+				return;
+			}
+			armMoveAddressToReg(a64::x4, EECycleRate::EffectivePtr());
+			armAsm->Ldrsb(a64::w0, a64::MemOperand(a64::x4));
+			armAsm->Cbnz(a64::w0, &slow);
+			armMoveAddressToReg(a64::x4, intEE2LastBranchToPtr());
+			if (waitloop)
+			{
+				// A repeat of the last target gets the wait-loop check's own
+				// conversion first; it is folded into the one below (w3 = 1).
+				armAsm->Ldr(a64::w0, a64::MemOperand(a64::x4));
+				armAsm->Cmp(a64::w0, a64::w1);
+				armAsm->Cset(a64::w3, a64::eq);
+				if (p.reg_jump)
+				{
+					// A short backward register jump might be an idle loop over
+					// unmapped words, or the BIOS one: the C tail decides.
+					a64::Label not_repeat;
+					armAsm->B(a64::ne, &not_repeat);
+					armAsm->Mov(a64::w0, pc_after);
+					armAsm->Sub(a64::w0, a64::w0, a64::w1);
+					armAsm->Cmp(a64::w0, 4 * 10);
+					armAsm->B(a64::lo, &slow);
+					armAsm->Mov(a64::w0, 0x81fc0);
+					armAsm->Cmp(a64::w1, a64::w0);
+					armAsm->B(a64::eq, &slow);
+					armAsm->Bind(&not_repeat);
+				}
+			}
+			armAsm->Str(a64::w1, a64::MemOperand(a64::x4));
+			armAsm->Str(a64::w1, a64::MemOperand(RSTATE, kOffPC));
+			armAsm->Str(a64::wzr, a64::MemOperand(RSTATE, kOffBranch));
+			EmitUpdateCycles(waitloop);
+			if (!p.reg_jump && p.target == s_entry_pc && s_entry)
+			{
+				// A loop onto this block's own start: straight back to it while
+				// no event is due and nothing is pending (what dispatch checks).
+				a64::Label due, to_dispatch;
+				EmitEventDueCheck(no_event);
+				armAsm->B(&due);
+				armAsm->Bind(&no_event);
+				armMoveAddressToReg(a64::x1, &s_pending_any);
+				armAsm->Ldrb(a64::w0, a64::MemOperand(a64::x1));
+				armAsm->Cbnz(a64::w0, &to_dispatch);
+				armAsm->B(s_entry);
+				armAsm->Bind(&due);
+				CallC(reinterpret_cast<const void*>(&intEE2EventTest));
+				armAsm->Bind(&to_dispatch);
+				JumpTo(s_dispatch);
+			}
+			else
+			{
+				EmitEventDueCheck(no_event);
+				CallC(reinterpret_cast<const void*>(&intEE2EventTest));
+				armAsm->Bind(&no_event);
+				JumpTo(s_dispatch);
+			}
+
+			armAsm->Bind(&slow);
+			armAsm->Mov(a64::w0, a64::w1);
+			CallC(reinterpret_cast<const void*>(&intEE2TakenBranch));
+			JumpTo(s_dispatch);
 		}
 
 		// The path's branch and delay slot with the interpreter's semantics
-		// (Interpreter.cpp's handlers and doBranch), every charge precomputed.
+		// (Interpreter.cpp's handlers and doBranch, FPU.cpp's BC1), every charge
+		// precomputed. Leaves through the dispatcher.
 		void EmitBranch(const Block& b, u32 bpc, u32 pending, a64::Label& exit)
 		{
 			const Block::Plan& p = b.plan;
 			AddCycles(pending);
 			if (p.reg_jump)
-				LoadGpr32(a64::w23, p.rs); // JALR reads rs before the link (rd may be rs)
+				armAsm->Mov(a64::w23, Read(p.rs, a64::x0).W()); // JALR reads rs before the link (rd may be rs)
 			else if (p.link != 0)
 			{
 				// BLTZAL & co. link first and then compare (rs may be ra).
-				armAsm->Mov(a64::x0, static_cast<u64>(bpc + 8));
-				armAsm->Str(a64::x0, Gpr(p.link));
+				armAsm->Mov(Write(p.link), static_cast<u64>(bpc + 8));
 			}
-			if (p.cond != 0xFF)
+			if (p.fcc)
 			{
-				LoadGpr(a64::x0, p.rs);
+				armMoveAddressToReg(a64::x1, &fpuRegs.fprc[31]);
+				armAsm->Ldr(a64::w0, a64::MemOperand(a64::x1));
+				armAsm->Tst(a64::w0, 0x00800000);
+				armAsm->Cset(a64::w22, static_cast<a64::Condition>(p.cond));
+			}
+			else if (p.cond != 0xFF)
+			{
+				const a64::Register s = Read(p.rs, a64::x0);
 				if (p.cmp_rt)
-				{
-					LoadGpr(a64::x1, p.rt);
-					armAsm->Cmp(a64::x0, a64::x1);
-				}
+					armAsm->Cmp(s, Read(p.rt, a64::x1));
 				else
-					armAsm->Cmp(a64::x0, 0);
+					armAsm->Cmp(s, 0);
 				armAsm->Cset(a64::w22, static_cast<a64::Condition>(p.cond));
 			}
 			if (p.reg_jump && p.link != 0)
-			{
-				armAsm->Mov(a64::x0, static_cast<u64>(bpc + 8));
-				armAsm->Str(a64::x0, Gpr(p.link));
-			}
+				armAsm->Mov(Write(p.link), static_cast<u64>(bpc + 8));
 			a64::Label nt;
+			const Alloc split = A;
 			if (p.cond != 0xFF)
 				armAsm->Cbz(a64::w22, &nt);
 
 			// Taken.
 			EmitSlot(p, bpc + 4, true, exit);
+			WriteBackAll();
 			AddCycles(p.taken_end);
-			StorePC(bpc + 8); // the idle-loop check measures from here
-			if (p.reg_jump)
-				armAsm->Mov(a64::w0, a64::w23);
-			else
-				armAsm->Mov(a64::w0, p.target);
-			armEmitCall(reinterpret_cast<const void*>(&intEE2TakenBranch));
+			EmitTakenTail(p, bpc);
 			if (p.cond == 0xFF)
 				return;
-			armAsm->B(&exit);
 
 			armAsm->Bind(&nt);
+			A = split;
 			if (p.likely)
 			{
+				WriteBackAll();
 				AddCycles(p.likely_nt_end);
 				StorePC(bpc + 8);
-				armEmitCall(reinterpret_cast<const void*>(&intEE2EventTest));
+				if (p.test_likely_nt)
+				{
+					a64::Label no_event;
+					armAsm->Ldr(a64::x2, a64::MemOperand(RSTATE, kOffCycle));
+					EmitEventDueCheck(no_event);
+					CallC(reinterpret_cast<const void*>(&intEE2EventTest));
+					armAsm->Bind(&no_event);
+				}
+				JumpTo(s_dispatch);
 				return;
 			}
 			if (p.test_nt)
 			{
+				// Only when an event is due; the cache stays as it is otherwise.
+				a64::Label no_event;
+				const Alloc keep = A;
+				armAsm->Ldr(a64::x2, a64::MemOperand(RSTATE, kOffCycle));
+				EmitEventDueCheck(no_event);
+				WriteBackOf(keep);
 				StorePC(bpc + 4);
 				Arm(p.branch_break);
-				armEmitCall(reinterpret_cast<const void*>(&intEE2EventTest));
+				CallC(reinterpret_cast<const void*>(&intEE2EventTest));
 				Disarm(&exit);
+				ReloadOf(keep);
+				armAsm->Bind(&no_event);
 			}
 			EmitSlot(p, bpc + 4, false, exit);
+			WriteBackAll();
 			AddCycles(p.nt_end);
 			StorePC(bpc + 8);
+			JumpTo(s_dispatch);
 		}
 
-		// A block as one host function. Instructions with a native body run in
-		// place; every other one is a call to its interpreter handler with the
-		// same pc/code/cycle/path-break bookkeeping the interpreter does.
-		// Charges of native instructions are batched into the next call or exit:
-		// nothing reads the cycle accumulator in between.
+		// The shared stubs at the head of the code region: enter (from RunLoop,
+		// x0 = block code), exit (back to RunLoop) and dispatch (to the block at
+		// cpuRegs.pc if the cache has an enterable one and nothing is pending,
+		// else exit). Blocks have no frame of their own and jump between each
+		// other through dispatch; guest registers are in cpuRegs at every jump.
+		void EmitStubs()
+		{
+			armSetAsmPtr(SysMemory::GetEE2Rec(), kStubBytes, nullptr);
+			armStartBlock();
+
+			s_exit = armGetCurrentCodePointer();
+			armAsm->Str(RCYC, a64::MemOperand(RCYCLES));
+			armAsm->Ldp(a64::x27, a64::x28, a64::MemOperand(a64::sp, 80));
+			armAsm->Ldp(a64::x25, a64::x26, a64::MemOperand(a64::sp, 64));
+			armAsm->Ldp(a64::x23, a64::x24, a64::MemOperand(a64::sp, 48));
+			armAsm->Ldp(a64::x21, a64::x22, a64::MemOperand(a64::sp, 32));
+			armAsm->Ldp(a64::x19, a64::x20, a64::MemOperand(a64::sp, 16));
+			armAsm->Ldp(a64::x29, a64::x30, a64::MemOperand(a64::sp, 96, a64::PostIndex));
+			armAsm->Ret();
+
+			s_enter = armGetCurrentCodePointer();
+			armAsm->Stp(a64::x29, a64::x30, a64::MemOperand(a64::sp, -96, a64::PreIndex));
+			armAsm->Mov(a64::x29, a64::sp);
+			armAsm->Stp(a64::x19, a64::x20, a64::MemOperand(a64::sp, 16));
+			armAsm->Stp(a64::x21, a64::x22, a64::MemOperand(a64::sp, 32));
+			armAsm->Stp(a64::x23, a64::x24, a64::MemOperand(a64::sp, 48));
+			armAsm->Stp(a64::x25, a64::x26, a64::MemOperand(a64::sp, 64));
+			armAsm->Stp(a64::x27, a64::x28, a64::MemOperand(a64::sp, 80));
+			armMoveAddressToReg(RSTATE, &cpuRegs);
+			armMoveAddressToReg(RCYCLES, &intBlockCyclesRef());
+			armMoveAddressToReg(RVMAP, &vtlb_private::vtlbdata.vmap);
+			armAsm->Ldr(RVMAP, a64::MemOperand(RVMAP));
+			armAsm->Ldr(RCYC, a64::MemOperand(RCYCLES));
+			armAsm->Br(a64::x0);
+
+			s_dispatch = armGetCurrentCodePointer();
+			EmitDispatch();
+
+			u8* const end = armEndBlock();
+			armSetAsmPtr(nullptr, 0, nullptr);
+			Perf::ee.Register(s_exit, static_cast<size_t>(end - s_exit), "EE2_stubs");
+		}
+
+		// A block as frameless host code entered through the stubs. Native
+		// instructions run in place on cached guest registers, pure handlers
+		// are plain calls, memory goes straight to host memory when it can,
+		// everything else calls its interpreter handler with execI's bookkeeping.
 		bool Emit(Block& b)
 		{
 			if (!s_code_ptr || static_cast<size_t>(s_code_end - s_code_ptr) < kCodeSlack)
 				return false;
 			armSetAsmPtr(s_code_ptr, s_code_end - s_code_ptr, nullptr);
 			u8* const start = armStartBlock();
-
-			armAsm->Stp(a64::x29, a64::x30, a64::MemOperand(a64::sp, -64, a64::PreIndex));
-			armAsm->Mov(a64::x29, a64::sp);
-			armAsm->Stp(a64::x19, a64::x20, a64::MemOperand(a64::sp, 16));
-			armAsm->Stp(a64::x21, a64::x22, a64::MemOperand(a64::sp, 32));
-			armAsm->Stp(a64::x23, a64::x24, a64::MemOperand(a64::sp, 48));
-			armMoveAddressToReg(RSTATE, &cpuRegs);
-			armMoveAddressToReg(RCYCLES, &intBlockCyclesRef());
-			armMoveAddressToReg(RBREAK, &g_ee2Break);
+			AllocReset();
+			a64::Label entry;
+			armAsm->Bind(&entry);
+			s_entry = (Off() & 512) ? nullptr : &entry;
+			s_entry_pc = b.start;
 
 			a64::Label exit;
 			u32 pending = 0;
@@ -792,55 +1540,63 @@ namespace ee2
 				pending += in.eighths;
 				if (EmitNative(in.code))
 				{
+					if (Off() & 1)
+					{
+						WriteBackAll();
+						InvalidateAll();
+					}
+					pc += 4;
+					continue;
+				}
+				if (IsPureHandler(in.code))
+				{
+					EmitPureCall(in.code, in.fn);
+					pc += 4;
+					continue;
+				}
+				if (const VuMacroFn vfn = (Off() & 128) ? nullptr : LookupVuMacro(in.code))
+				{
+					AddCycles(pending);
+					pending = 0;
+					EmitVuMacro(in, pc, exit, vfn);
 					pc += 4;
 					continue;
 				}
 				AddCycles(pending);
 				pending = 0;
-				armAsm->Mov(a64::w0, pc + 4);
-				armAsm->Str(a64::w0, a64::MemOperand(RSTATE, kOffPC));
-				armAsm->Mov(a64::w0, in.code);
-				armAsm->Str(a64::w0, a64::MemOperand(RSTATE, kOffCode));
-				armAsm->Mov(a64::w0, 1);
-				armAsm->Mov(a64::w1, in.end_none);
-				armAsm->Stp(a64::w0, a64::w1, a64::MemOperand(RBREAK));
-				armEmitCall(reinterpret_cast<const void*>(in.fn));
-				armAsm->Ldr(a64::w0, a64::MemOperand(RBREAK));
-				armAsm->Cbz(a64::w0, &exit); // an exception broke the path; charged in intIssuePathBreak
-				armAsm->Str(a64::wzr, a64::MemOperand(RBREAK));
-				a64::Label next;
-				armAsm->Ldr(a64::w0, a64::MemOperand(RSTATE, kOffPC));
-				armAsm->Mov(a64::w1, pc + 4);
-				armAsm->Cmp(a64::w0, a64::w1);
-				armAsm->B(a64::eq, &next);
-				AddCycles(in.end_none); // a redirect without an exception (ERET)
-				armAsm->B(&exit);
-				armAsm->Bind(&next);
+				if (!EmitMemory(in, pc, exit) && !EmitTrapArith(in, pc, exit))
+					EmitHandlerCall(in, pc, exit);
 				pc += 4;
 			}
 
 			if (b.end == End::None)
 			{
+				WriteBackAll();
 				AddCycles(pending + b.insts.back().end_none);
-				armAsm->Mov(a64::w0, pc);
-				armAsm->Str(a64::w0, a64::MemOperand(RSTATE, kOffPC));
+				StorePC(pc);
+				JumpTo(s_dispatch);
 			}
 			else if (!b.plan.native)
 			{
+				WriteBackAll();
 				AddCycles(pending);
 				armMoveAddressToReg(a64::x0, &b);
-				armEmitCall(reinterpret_cast<const void*>(&RunBranch));
+				CallC(reinterpret_cast<const void*>(&RunBranch));
 			}
 			else
 			{
 				EmitBranch(b, pc, pending + b.branch_eighths, exit);
 			}
 			armAsm->Bind(&exit);
-			EmitEpilogue();
+			JumpTo(s_exit);
 
 			s_code_ptr = armEndBlock();
 			armSetAsmPtr(nullptr, 0, nullptr);
+			s_entry = nullptr;
 			b.code = start;
+			Perf::ee.RegisterKey(start, static_cast<size_t>(s_code_ptr - start), "EE2_", b.start);
+			if (Off() & 0x10000)
+				DumpBlock(b, start, static_cast<u32>(s_code_ptr - start));
 			return true;
 		}
 	} // namespace
@@ -894,14 +1650,15 @@ namespace ee2
 			ClearCache();
 			s_by_vpage.clear();
 			s_by_ppage.clear();
-			s_code_ptr = SysMemory::GetEE2Rec();
+			s_code_ptr = SysMemory::GetEE2Rec() + kStubBytes;
 			s_code_end = SysMemory::GetEE2RecEnd();
 		}
 	} // namespace
 
 	void Reset()
 	{
-		s_code_ptr = SysMemory::GetEE2Rec();
+		EmitStubs();
+		s_code_ptr = SysMemory::GetEE2Rec() + kStubBytes;
 		s_code_end = SysMemory::GetEE2RecEnd();
 		for (auto& kv : s_blocks)
 			s_graveyard.push_back(std::move(kv.second));
@@ -965,12 +1722,28 @@ namespace ee2
 			if (!s_graveyard.empty())
 				s_graveyard.clear();
 			FlushOpenPath();
+			const u32 cfg = (EmuConfig.Speedhacks.WaitLoop ? 1u : 0u) | (EmuConfig.Gamefixes.GoemonTlbHack ? 2u : 0u);
+			if (cfg != s_compiled_cfg)
+			{
+				s_compiled_cfg = cfg; // compiled into the branch tails and plans
+				DropAllCode();
+			}
+			if (g_eeFprSlotsRelocated != s_fpr_relocated)
+			{
+				s_fpr_relocated = g_eeFprSlotsRelocated; // LWC1/SWC1 compiled for the other FPR format
+				DropAllCode();
+			}
+			if (EighthsPerCycle() != s_cache_eighths)
+			{
+				s_cache_eighths = EighthsPerCycle();
+				ClearCache();
+			}
 			if ((++st_loops & ((1u << 24) - 1)) == 0)
 				__android_log_print(ANDROID_LOG_INFO, "EE2", "loops=%llu builds=%llu stale=%llu fallback=%llu manual=%llu clears=%llu flush=%llu blocks=%zu",
 					(unsigned long long)st_loops, (unsigned long long)st_builds, (unsigned long long)st_stale, (unsigned long long)st_fallback,
 					(unsigned long long)st_manual, (unsigned long long)st_clears, (unsigned long long)st_flush, s_blocks.size());
 			if (const Block* b = Lookup(cpuRegs.pc))
-				reinterpret_cast<void (*)()>(const_cast<void*>(b->code))();
+				reinterpret_cast<void (*)(const void*)>(const_cast<u8*>(s_enter))(b->code);
 			else
 			{
 				st_fallback++;
