@@ -68,6 +68,10 @@ namespace ee2
 	// Drops every compiled block (intReset, intShutdown, settings changes).
 	void Reset();
 
+	// A page fault at host `pc`: if it is one of EE2's fastmem accesses, the
+	// site is patched to its page-table path and true returned (retry there).
+	bool HandleFault(uptr pc);
+
 	// Code at [addr, addr + size_words * 4) changed: drop the blocks over it.
 	// `addr` may be virtual (COP0 TLB changes) or physical (write protection).
 	void Clear(u32 addr, u32 size_words);

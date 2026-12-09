@@ -427,15 +427,25 @@ namespace ee2
 		u8* s_code_ptr = nullptr;
 		u8* s_block_start = nullptr; // of the block being emitted
 		bool s_slot_handler = false;  // its taken slot may run a handler
+		// Fastmem sites: the access instruction and its page-table path, so a
+		// fault there can patch the site to that path (HandleFault).
+		struct PendingFault
+		{
+			ptrdiff_t site;
+			a64::Label* vm;
+		};
+		std::vector<PendingFault> s_new_faults;
+		std::unordered_map<uptr, uptr> s_fault_sites; // site -> page-table path
 		u8* s_code_end = nullptr;
 		constexpr size_t kCodeSlack = 256 * 1024; // a block never needs more
 
-		// Pinned while blocks run (set by the enter stub). x22, x23: branch
-		// condition and register-jump target across the delay slot. x21 and
+		// Pinned while blocks run (set by the enter stub). x22: the fastmem
+		// base. x23: the register-jump target across the delay slot. x21 and
 		// x26-x28 (callee-saved) and x5-x15 cache guest registers.
 		const a64::Register RSTATE = a64::x19;   // &cpuRegs
 		const a64::Register RCYCLES = a64::x20;  // &cpuBlockCycles (the interpreter's)
 		const a64::Register RVMAP = a64::x24;    // vtlbdata.vmap
+		const a64::Register RFASTMEM = a64::x22; // vtlbdata.fastmem_base
 		const a64::Register RCYC = a64::w25;     // cpuBlockCycles' value
 
 		constexpr size_t kStubBytes = 4096;
@@ -1112,6 +1122,75 @@ namespace ee2
 			ReloadOf(after);
 		}
 
+		// One load or store's register side (EmitMemory): w2 = the address,
+		// x1 = &fpr for LWC1/SWC1, `val` the stored GPR, `d` the loaded one.
+		struct Access
+		{
+			u32 size;
+			bool store, sign, fpr;
+			u32 rt;
+			a64::Register val, d;
+		};
+		ptrdiff_t EmitAccess(const Access& a, const a64::MemOperand& mem)
+		{
+			ptrdiff_t site;
+			auto here = [] { return armGetCurrentCodePointer() - s_block_start; };
+			if (a.fpr)
+			{
+				if (a.store)
+				{
+					armAsm->Ldr(a64::w0, a64::MemOperand(a64::x1));
+					site = here();
+					armAsm->Str(a64::w0, mem);
+				}
+				else
+				{
+					site = here();
+					armAsm->Ldr(a64::w0, mem);
+					armAsm->Str(a64::x0, a64::MemOperand(a64::x1)); // SetWord: the word, zero-extended
+				}
+				return site;
+			}
+			if (a.store)
+			{
+				if (a.size == 16)
+					armAsm->Ldr(a64::q0, Gpr(a.rt));
+				site = here();
+				switch (a.size)
+				{
+					case 1: armAsm->Strb(a.val.W(), mem); break;
+					case 2: armAsm->Strh(a.val.W(), mem); break;
+					case 4: armAsm->Str(a.val.W(), mem); break;
+					case 8: armAsm->Str(a.val, mem); break;
+					case 16: armAsm->Str(a64::q0, mem); break;
+				}
+				return site;
+			}
+			site = here();
+			switch (a.size)
+			{
+				case 1: if (a.sign) armAsm->Ldrsb(a.d, mem); else armAsm->Ldrb(a.d.W(), mem); break;
+				case 2: if (a.sign) armAsm->Ldrsh(a.d, mem); else armAsm->Ldrh(a.d.W(), mem); break;
+				case 4: if (a.sign) armAsm->Ldrsw(a.d, mem); else armAsm->Ldr(a.d.W(), mem); break;
+				case 8: armAsm->Ldr(a.d, mem); break;
+				case 16:
+					armAsm->Ldr(a64::q0, mem);
+					armAsm->Str(a64::q0, Gpr(a.rt));
+					break;
+			}
+			return site;
+		}
+		// Through the vtlb's page table (a handler page goes to `slow`).
+		void EmitVmapAccess(const Access& a, a64::Label* slow)
+		{
+			armAsm->Lsr(a64::w4, a64::w2, 12);
+			armAsm->Ldr(a64::x3, a64::MemOperand(RVMAP, a64::x4, a64::LSL, 3));
+			armAsm->Add(a64::x3, a64::x3, a64::Operand(a64::w2, a64::UXTW));
+			armAsm->Tbnz(a64::x3, 63, slow);
+			EmitAccess(a, a64::MemOperand(a64::x3));
+		}
+		bool UseFastmem() { return CHECK_FASTMEM && vtlb_private::vtlbdata.fastmem_base != 0 && !(Off() & 0x400000); }
+
 		// Loads and stores of GPRs: straight to host memory when the vtlb maps
 		// the page to memory and the address is aligned, else the handler
 		// (MMIO, TLB misses, address errors, all through the interpreter's code).
@@ -1177,58 +1256,40 @@ namespace ee2
 				armAsm->Tst(addr, size - 1);
 				armAsm->B(a64::ne, slow);
 			}
-			armAsm->Lsr(a64::w4, addr, 12);
-			armAsm->Ldr(host, a64::MemOperand(RVMAP, a64::x4, a64::LSL, 3));
-			armAsm->Add(host, host, a64::Operand(addr, a64::UXTW));
-			armAsm->Tbnz(host, 63, slow);
-			const a64::MemOperand mem(host);
+			// The access itself, the same on both maps; returns where the
+			// instruction that touches guest memory starts.
+			Access acc{size, store, sign, fpr, rt, val, a64::x0};
 			if (fpr)
 			{
 				armAsm->Ldr(a64::x1, Ctx(kCtxFpu));
 				armAsm->Add(a64::x1, a64::x1, static_cast<s64>(reinterpret_cast<u8*>(&fpuRegs.fpr[rt]) - reinterpret_cast<u8*>(&fpuRegs)));
-				if (store)
-				{
-					armAsm->Ldr(a64::w0, a64::MemOperand(a64::x1));
-					armAsm->Str(a64::w0, mem);
-				}
-				else
-				{
-					armAsm->Ldr(a64::w0, mem);
-					armAsm->Str(a64::x0, a64::MemOperand(a64::x1)); // SetWord: the word, zero-extended
-				}
 			}
-			else if (store)
+			else if (!store && size < 16)
+				acc.d = Write(rt);
+			const bool fast = UseFastmem();
+			a64::Label* const vm = fast ? NewLabel() : slow;
+			if (fast)
 			{
-				switch (size)
-				{
-					case 1: armAsm->Strb(val.W(), mem); break;
-					case 2: armAsm->Strh(val.W(), mem); break;
-					case 4: armAsm->Str(val.W(), mem); break;
-					case 8: armAsm->Str(val, mem); break;
-					case 16: armAsm->Ldr(a64::q0, Gpr(rt)); armAsm->Str(a64::q0, mem); break;
-				}
-			}
-			else if (size == 16)
-			{
-				armAsm->Ldr(a64::q0, mem);
-				armAsm->Str(a64::q0, Gpr(rt));
-				InvalidateGuest(rt); // clean or stale: cpuRegs has all 128 bits now
+				// Through the fastmem window: one instruction. A page that is not
+				// plain memory there faults once, and the site is patched to the
+				// page-table path below for good.
+				const ptrdiff_t site = EmitAccess(acc, a64::MemOperand(RFASTMEM, addr, a64::UXTW));
+				s_new_faults.push_back({site, vm});
 			}
 			else
-			{
-				const a64::Register d = Write(rt);
-				switch (size)
-				{
-					case 1: if (sign) armAsm->Ldrsb(d, mem); else armAsm->Ldrb(d.W(), mem); break;
-					case 2: if (sign) armAsm->Ldrsh(d, mem); else armAsm->Ldrh(d.W(), mem); break;
-					case 4: if (sign) armAsm->Ldrsw(d, mem); else armAsm->Ldr(d.W(), mem); break;
-					case 8: armAsm->Ldr(d, mem); break;
-				}
-			}
+				EmitVmapAccess(acc, slow);
+			if (!store && size == 16 && !fpr)
+				InvalidateGuest(rt); // clean or stale: cpuRegs has all 128 bits now
 			const Alloc after = A;
 			if (Off() & 1024)
 				armAsm->B(done);
 			Cold([=, &exit] {
+				if (fast)
+				{
+					armAsm->Bind(vm);
+					EmitVmapAccess(acc, slow);
+					armAsm->B(done);
+				}
 				armAsm->Bind(slow);
 				EmitSlowPath(in, pc, before, after, exit, taken_slot);
 				armAsm->B(done);
@@ -1643,7 +1704,7 @@ namespace ee2
 				armAsm->Ldr(a64::x1, Ctx(kCtxFpu));
 				armAsm->Ldr(a64::w0, a64::MemOperand(a64::x1, reinterpret_cast<u8*>(&fpuRegs.fprc[31]) - reinterpret_cast<u8*>(&fpuRegs)));
 				armAsm->Tst(a64::w0, 0x00800000);
-				armAsm->Cset(a64::w22, static_cast<a64::Condition>(p.cond));
+				armAsm->Cset(a64::w3, static_cast<a64::Condition>(p.cond));
 			}
 			else if (p.cond != 0xFF)
 			{
@@ -1652,14 +1713,14 @@ namespace ee2
 					armAsm->Cmp(s, Read(p.rt, a64::x1));
 				else
 					armAsm->Cmp(s, 0);
-				armAsm->Cset(a64::w22, static_cast<a64::Condition>(p.cond));
+				armAsm->Cset(a64::w3, static_cast<a64::Condition>(p.cond));
 			}
 			if (p.reg_jump && p.link != 0)
 				armAsm->Mov(Write(p.link), static_cast<u64>(bpc + 8));
 			a64::Label nt;
 			const Alloc split = A;
 			if (p.cond != 0xFF)
-				armAsm->Cbz(a64::w22, &nt);
+				armAsm->Cbz(a64::w3, &nt);
 
 			// Taken.
 			EmitSlot(p, bpc + 4, true, exit);
@@ -1743,6 +1804,8 @@ namespace ee2
 			armMoveAddressToReg(RCYCLES, &g_ee2Ctx); // block_cycles first
 			armMoveAddressToReg(RVMAP, &vtlb_private::vtlbdata.vmap);
 			armAsm->Ldr(RVMAP, a64::MemOperand(RVMAP));
+			armMoveAddressToReg(RFASTMEM, &vtlb_private::vtlbdata.fastmem_base);
+			armAsm->Ldr(RFASTMEM, a64::MemOperand(RFASTMEM));
 			armAsm->Ldr(RCYC, a64::MemOperand(RCYCLES));
 			armAsm->Br(a64::x0);
 
@@ -1766,6 +1829,7 @@ namespace ee2
 			u8* const start = armStartBlock();
 			s_block_start = start;
 			s_new_links.clear();
+			s_new_faults.clear();
 			s_slot_handler = false;
 			AllocReset();
 			a64::Label entry;
@@ -1845,6 +1909,9 @@ namespace ee2
 					Patch(site, it->second->code);
 			}
 			s_new_links.clear();
+			for (const PendingFault& f : s_new_faults)
+				s_fault_sites[reinterpret_cast<uptr>(start + f.site)] = reinterpret_cast<uptr>(start + f.vm->GetLocation());
+			s_new_faults.clear();
 			s_labels.clear();
 			armSetAsmPtr(nullptr, 0, nullptr);
 			s_entry = nullptr;
@@ -1855,6 +1922,17 @@ namespace ee2
 			return true;
 		}
 	} // namespace
+
+	bool HandleFault(uptr pc)
+	{
+		// A fastmem access of EE2's that found no plain memory: from now on that
+		// site takes the page-table path, which the access retries at once.
+		auto it = s_fault_sites.find(pc);
+		if (it == s_fault_sites.end())
+			return false;
+		Patch(reinterpret_cast<u8*>(it->first), reinterpret_cast<const void*>(it->second));
+		return true;
+	}
 
 	bool Enabled()
 	{
@@ -1903,6 +1981,7 @@ namespace ee2
 				s_graveyard.push_back(std::move(kv.second));
 			s_blocks.clear();
 			s_links.clear(); // the code they patch is gone
+			s_fault_sites.clear();
 			ClearCache();
 			s_by_vpage.clear();
 			s_by_ppage.clear();
@@ -1919,6 +1998,8 @@ namespace ee2
 		for (auto& kv : s_blocks)
 			s_graveyard.push_back(std::move(kv.second));
 		s_blocks.clear();
+		s_links.clear(); // the code is gone: nothing may be patched there again
+		s_fault_sites.clear();
 		ClearCache();
 		s_by_vpage.clear();
 		s_by_ppage.clear();
