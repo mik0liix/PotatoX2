@@ -19,10 +19,26 @@
 // instruction or a page edge). Its cycle charges are worked out once, when the
 // block is built, from the same R5900::Issue model the interpreter steps at run
 // time, so the two charge every path the same.
+// Armed by EE2 around a handler call: the charge for breaking the path there,
+// which an exception (cpuException -> intIssuePathBreak) adds instead of the
+// interpreter's own (EE2 keeps that state empty outside branches). The JIT
+// writes both words with one store pair.
+struct Ee2BreakState
+{
+	u32 armed;
+	u32 charge;
+};
+extern Ee2BreakState g_ee2Break;
+
 namespace ee2
 {
 	// The engine is selected for this boot (bench switch debug.armsx2.ee2=1 for now).
 	bool Enabled();
+	// The event test at a branch only once an event is due (cycle has reached
+	// nextEventCycle), the way the recompiler tests, instead of the
+	// interpreter's at every branch. On under EE2; debug.armsx2.eeint=2 gives the
+	// plain interpreter the same rule, as EE2's byte-exact reference.
+	bool GateEventTests();
 
 	// Bench reference: the plain interpreter in the same configuration (debug.armsx2.eeint=1).
 	bool BenchForceInterpreter();

@@ -57,15 +57,14 @@ void intIssueLikelyNotTaken()
 // empty and the path's charges worked out when the block was built. While it
 // runs an instruction it arms the charge for breaking the path there, which an
 // exception (cpuException -> here) adds instead of the empty state's.
-bool g_ee2BreakArmed = false;
-u32 g_ee2BreakCharge = 0;
+Ee2BreakState g_ee2Break = {};
 
 void intIssuePathBreak()
 {
-	if (g_ee2BreakArmed)
+	if (g_ee2Break.armed)
 	{
-		g_ee2BreakArmed = false;
-		cpuBlockCycles += g_ee2BreakCharge;
+		g_ee2Break.armed = 0;
+		cpuBlockCycles += g_ee2Break.charge;
 		R5900::Issue::Reset(s_issue);
 		return;
 	}
@@ -77,6 +76,7 @@ static fastjmp_buf intJmpBuf;
 static u32 intLastBranchTo;
 
 void intEventTest();
+static bool s_gateEventTests = false; // ee2::GateEventTests(), latched at reset
 
 // Charge raw block cycles for a syscall handler the interpreter
 // SKIPPED (FlushCache/iFlushCache under g_skip_flushcache_syscall), mirroring the
@@ -366,6 +366,48 @@ static bool execCachedI(u32 pc, u32 code, const OPCODE& opcode)
 	return (opcode.flags & IS_BRANCH) == 0 && cpuRegs.pc == (pc + 4);
 }
 
+// A taken branch after its delay slot: the idle-loop skip, then to the target.
+// Shared with EE2 (ee2/Ee2.cpp), which reaches it from its compiled blocks.
+static __fi void intTakenBranchTail(u32 tar)
+{
+	if (Cpu == &intCpu)
+	{
+		if (intLastBranchTo == tar && EmuConfig.Speedhacks.WaitLoop)
+		{
+			intUpdateCPUCycles();
+			bool can_skip = true;
+			if (tar != 0x81fc0)
+			{
+				if ((cpuRegs.pc - tar) < (4 * 10))
+				{
+					for (u32 i = tar; i < cpuRegs.pc; i += 4)
+					{
+						if (PSM(i) != 0)
+						{
+							can_skip = false;
+							break;
+						}
+					}
+				}
+				else
+					can_skip = false;
+			}
+	
+			if (can_skip)
+			{
+				if (static_cast<s64>(cpuRegs.nextEventCycle - cpuRegs.cycle) > 0)
+					cpuRegs.cycle = cpuRegs.nextEventCycle;
+				else
+					cpuRegs.nextEventCycle = cpuRegs.cycle;
+				eeFastForwardKind |= IopThread::FastForward::Interpreter;
+			}
+		}
+	}
+	intLastBranchTo = tar;
+	cpuRegs.pc = tar;
+	cpuRegs.branch = 0;
+}
+
 static __fi void _doBranch_shared(u32 tar)
 {
 	branch2 = cpuRegs.branch = 1;
@@ -380,42 +422,7 @@ static __fi void _doBranch_shared(u32 tar)
 		// it already, in cpuException.)
 		intIssueEndPath(R5900::Issue::ExitFor(s_issue, tar));
 
-		if (Cpu == &intCpu)
-		{
-			if (intLastBranchTo == tar && EmuConfig.Speedhacks.WaitLoop)
-			{
-				intUpdateCPUCycles();
-				bool can_skip = true;
-				if (tar != 0x81fc0)
-				{
-					if ((cpuRegs.pc - tar) < (4 * 10))
-					{
-						for (u32 i = tar; i < cpuRegs.pc; i += 4)
-						{
-							if (PSM(i) != 0)
-							{
-								can_skip = false;
-								break;
-							}
-						}
-					}
-					else
-						can_skip = false;
-				}
-
-				if (can_skip)
-				{
-					if (static_cast<s64>(cpuRegs.nextEventCycle - cpuRegs.cycle) > 0)
-						cpuRegs.cycle = cpuRegs.nextEventCycle;
-					else
-						cpuRegs.nextEventCycle = cpuRegs.cycle;
-					eeFastForwardKind |= IopThread::FastForward::Interpreter;
-				}
-			}
-		}
-		intLastBranchTo = tar;
-		cpuRegs.pc = tar;
-		cpuRegs.branch = 0;
+		intTakenBranchTail(tar);
 	}
 }
 
@@ -423,6 +430,25 @@ static void doBranch( u32 target )
 {
 	_doBranch_shared( target );
 	intUpdateCPUCycles();
+	intEventTest();
+}
+
+// EE2's way into the taken-branch tail and the event test (ee2/Ee2.cpp).
+void intEE2TakenBranch(u32 tar)
+{
+	intTakenBranchTail(tar);
+	intUpdateCPUCycles();
+	intEventTest();
+}
+
+void intEE2UpdateAndEventTest()
+{
+	intUpdateCPUCycles();
+	intEventTest();
+}
+
+void intEE2EventTest()
+{
 	intEventTest();
 }
 
@@ -716,6 +742,7 @@ static void intReset()
 	cpuRegs.branch = 0;
 	branch2 = 0;
 	NoJITImprovements::ResetEEBlockCache();
+	s_gateEventTests = ee2::GateEventTests();
 	if (ee2::Enabled())
 		ee2::Reset();
 }
@@ -727,6 +754,9 @@ CpuEventTestFn g_intEventTestShared = &_cpuEventTest_Shared<IopThreadMode::Off>;
 
 void intEventTest()
 {
+	if (s_gateEventTests && static_cast<s64>(cpuRegs.cycle - cpuRegs.nextEventCycle) < 0)
+		return;
+
 	// Perform counters, ints, and IOP updates:
 	g_intEventTestShared();
 
