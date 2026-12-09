@@ -102,7 +102,7 @@ namespace Perf
 		if (s_dump.size() > 2 && s_dump.find(std::string(",") + symbol + ",") != std::string::npos)
 		{
 			char path[256];
-			snprintf(path, std::size(path), "/sdcard/Android/data/com.armsx2/files/jit-%s.bin", symbol);
+			snprintf(path, std::size(path), "/sdcard/Android/data/com.armsx2/files/jit-%s-%zx.bin", symbol, size);
 			if (std::FILE* fp = std::fopen(path, "wb"))
 			{
 				std::fwrite(ptr, 1, size, fp);
