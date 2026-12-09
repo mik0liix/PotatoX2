@@ -3,7 +3,6 @@
 
 #include "Common.h"
 #include "Vif_Dma.h"
-#include "VifShadow.h"
 #include "Vif_Dynarec.h"
 
 //------------------------------------------------------------------
@@ -35,15 +34,6 @@ _vifT void vifTransferLoop(u32* &data) {
 
 			vifXRegs.code = data[0];
 			vifX.cmd	  = data[0] >> 24;
-			if (idx)
-			{
-				VifShadowCheck(data);
-				const u32 c = vifX.cmd & 0x7f;
-				BenchVifAdd(BV_CODE);
-				BenchVifAdd(c >= 0x60 ? BV_UNPACK : (c == 0x14 || c == 0x15 || c == 0x17) ? BV_MSCAL :
-							(c == 0x50 || c == 0x51) ? BV_DIRECT : (c == 0x10 || c == 0x11 || c == 0x13) ? BV_FLUSH :
-							c == 0x4a ? BV_MPG : BV_SMALL);
-			}
 
 
 			VIF_LOG("New VifCMD %x tagsize %x irq %d", vifX.cmd, vifX.tag.size, vifX.irq);
@@ -53,8 +43,6 @@ _vifT void vifTransferLoop(u32* &data) {
 			}
 		}
 
-		if (idx)
-			BenchVifAdd(BV_LOOP);
 		ret = vifCmdHandler[idx][vifX.cmd & 0x7f](vifX.pass, data);
 		data   += ret;
 		pSize  -= ret;
@@ -90,8 +78,6 @@ _vifT static __fi bool vifTransfer(u32 *data, int size, bool TTE) {
 		//Always needs to be set to return to the correct offset if there is data left.
 		vifX.vifstalled.enabled = VifStallEnable(vifXch);
 		vifX.vifstalled.value = VIF_IRQ_STALL;
-		if (idx)
-			BenchVifAdd(BV_VIFIRQ);
 	}
 
 	if (!TTE) // *WARNING* - Tags CAN have interrupts! so lets just ignore the dma modifying stuffs (GT4)
@@ -127,10 +113,6 @@ _vifT static __fi bool vifTransfer(u32 *data, int size, bool TTE) {
 bool VIF0transfer(u32 *data, int size, bool TTE) {
 	return vifTransfer<0>(data, size, TTE);
 }
-std::atomic<u64> g_bench_vif[BV_COUNT] = {};
-u32 g_bench_vif_dma_start = 0, g_bench_vif_last_xfer = 0;
 bool VIF1transfer(u32 *data, int size, bool TTE) {
-	BenchVifAdd(BV_XFER);
-	g_bench_vif_last_xfer = cpuRegs.cycle;
 	return vifTransfer<1>(data, size, TTE);
 }

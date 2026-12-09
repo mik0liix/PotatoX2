@@ -8,12 +8,6 @@
 #include "VUmicro.h"
 #include "Vif_Dma.h"
 #include "Vif_Dynarec.h"
-#include "VifShadow.h"
-
-#include <algorithm>
-#ifdef __ANDROID__
-#include <sys/system_properties.h>
-#endif
 
 u32 g_vif1Cycles = 0;
 
@@ -105,7 +99,6 @@ void vif1TransferToMemory()
 bool _VIF1chain()
 {
 	u32* pMem;
-	BenchVifAdd(BV_CHAIN);
 
 	if (vif1ch.qwc == 0)
 	{
@@ -135,80 +128,17 @@ bool _VIF1chain()
 	VIF_LOG("VIF1chain size=%d, madr=%lx, tadr=%lx",
 		vif1ch.qwc, vif1ch.madr, vif1ch.tadr);
 
-	DmaWatchRead(pMem, vif1ch.qwc * 16);
 	if (vif1.irqoffset.enabled)
 		return VIF1transfer(pMem + vif1.irqoffset.value, vif1ch.qwc * 4 - vif1.irqoffset.value, false);
 	else
 		return VIF1transfer(pMem, vif1ch.qwc * 4, false);
 }
 
-// Bench (debug.armsx2.vifpf=1): ask the CPU for VIF1 DMA data before the transfer reads it. The chain's blocks are
-// small (~730 bytes on GoW2) and spread over memory, so the hardware prefetcher never gets going and the EE thread
-// waits on every line. Only cache hints: what the DMA reads, and when, is unchanged.
-static const void* Vif1PfAddr(u32 addr)
-{
-	if (DMA_TAG(addr).SPR)
-		return &eeMem->Scratch[addr & 0x3ff0];
-	addr &= 0x1ffffff0;
-	return addr < Ps2MemSize::ExposedRam ? &eeMem->Main[addr] : nullptr;
-}
-static void Vif1PfRegion(u32 addr, u32 bytes)
-{
-	const u8* p = static_cast<const u8*>(Vif1PfAddr(addr));
-	if (!p)
-		return;
-	bytes = std::min<u32>(bytes, 8192);
-	const u32 lim = DMA_TAG(addr).SPR ? 0x4000 - (addr & 0x3ff0) : Ps2MemSize::ExposedRam - (addr & 0x1ffffff0);
-	bytes = std::min(bytes, lim);
-	for (u32 o = 0; o < bytes; o += 64)
-		__builtin_prefetch(p + o, 0, 3);
-}
-static void Vif1Prefetch()
-{
-	static int on = -1;
-	if (on < 0)
-	{
-#ifdef __ANDROID__
-		char v[PROP_VALUE_MAX] = {};
-		on = __system_property_get("debug.armsx2.vifpf", v) > 0 && v[0] == '1';
-#else
-		on = 0;
-#endif
-	}
-	if (!on)
-		return;
-	// This block's data, then the next tag (fetched on the last call, so it should be here by now) tells where the
-	// next block's data and the tag after it are.
-	if (vif1ch.qwc)
-		Vif1PfRegion(vif1ch.madr, vif1ch.qwc * 16);
-	if (vif1.done)
-		return;
-	const tDMA_TAG* nt = static_cast<const tDMA_TAG*>(Vif1PfAddr(vif1ch.tadr));
-	if (!nt)
-		return;
-	const u32 t = vif1ch.tadr, id = nt[0].ID, qwc = nt[0].QWC, adr = nt[1]._u32;
-	u32 data = t + 16, next = 0;
-	switch (id)
-	{
-		case TAG_CNT: next = t + 16 + qwc * 16; break;
-		case TAG_NEXT: next = adr; break;
-		case TAG_REF: case TAG_REFS: data = adr; next = t + 16; break;
-		case TAG_REFE: data = adr; break;
-		default: break;
-	}
-	Vif1PfRegion(data, qwc * 16);
-	if (next)
-		Vif1PfRegion(next, 16);
-}
-
 __fi void vif1SetupTransfer()
 {
 	tDMA_TAG* ptag;
-	BenchVifAdd(BV_TAG);
 
 	ptag = dmaGetAddr(vif1ch.tadr, false); //Set memory pointer to TADR
-	if (ptag)
-		DmaWatchRead(ptag, 16);
 
 	if (!(vif1ch.transfer("Vif1 Tag", ptag)))
 		return;
@@ -272,7 +202,6 @@ __fi void vif1SetupTransfer()
 	vif1.irqoffset.enabled = false;
 
 	vif1.done |= hwDmacSrcChainWithStack(vif1ch, ptag->ID);
-	Vif1Prefetch();
 
 	if (vif1ch.qwc > 0)
 		vif1.inprogress |= 1;
@@ -347,7 +276,6 @@ __fi void vif1VUFinish()
 
 __fi void vif1Interrupt()
 {
-	BenchVifAdd(BV_INTR);
 	VIF_LOG("vif1Interrupt: %8.8llx chcr %x, done %x, qwc %x", cpuRegs.cycle, vif1ch.chcr._u32, vif1.done, vif1ch.qwc);
 
 	g_vif1Cycles = 0;
@@ -532,20 +460,6 @@ __fi void vif1Interrupt()
 	if (vif1ch.chcr.DIR)
 		vif1Regs.stat.FQC = std::min(vif1ch.qwc, (u32)16);
 
-	{
-		// Bench: EE cycles from the last data transfer of this DMA to its end (how long a stage that copies the data
-		// later would have before the game is told the DMA is over), and from the DMA's start.
-		const u32 slack = cpuRegs.cycle - g_bench_vif_last_xfer;
-		BenchVifAdd(BV_END);
-		BenchVifAdd(BV_SLACK_SUM, slack);
-		BenchVifAdd(slack < 500 ? BV_SLACK_LT500 : slack < 2000 ? BV_SLACK_LT2K : slack < 10000 ? BV_SLACK_LT10K : BV_COUNT - 1, slack < 10000 ? 1 : 0);
-		const u64 m = g_bench_vif[BV_SLACK_MIN].load(std::memory_order_relaxed);
-		if (m == 0 || slack + 1 < m)
-			g_bench_vif[BV_SLACK_MIN].store(slack + 1, std::memory_order_relaxed);
-		BenchVifAdd(BV_WINDOW_SUM, cpuRegs.cycle - g_bench_vif_dma_start);
-	}
-	DmaWatchArm();
-	VifShadowEnd();
 	vif1ch.chcr.STR = false;
 	vif1.vifstalled.enabled = false;
 	vif1.irqoffset.enabled = false;
@@ -567,10 +481,6 @@ void dmaVIF1()
 	g_vif1Cycles = 0;
 	vif1.inprogress = 0;
 	CPU_SET_DMASTALL(DMAC_VIF1, false);
-	BenchVifAdd(BV_DMA);
-	g_bench_vif_dma_start = cpuRegs.cycle;
-	DmaWatchStart();
-	VifShadowStart();
 
 	if (vif1ch.qwc > 0) // Normal Mode
 	{

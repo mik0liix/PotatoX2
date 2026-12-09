@@ -6,7 +6,6 @@
 #include "Vif_Dma.h"
 #include "Vif_Dynarec.h"
 #include "MTVU.h"
-#include "VifShadow.h"
 
 enum UnpackOffset {
 	OFFSET_X = 0,
@@ -361,8 +360,6 @@ _vifT int nVifUnpack(const u8* data)
 			else
 				_nVifUnpack(idx, data, vifRegs.mode, isFill);
 		}
-		else if (const u8* staged = (data != v.buffer) ? VifStageLookup(data, size) : nullptr)
-			vu1Thread.VifUnpackRef(vif, vifRegs, staged, size, VifStageCheckSum(data, size)); // sum of the live data (bench check)
 		else
 			vu1Thread.VifUnpack(vif, vifRegs, (u8*)data, size);
 

@@ -157,7 +157,6 @@ set(pcsx2Sources
 	Vif.cpp
 	Vif_Codes.cpp
 	Vif_Transfer.cpp
-	VifShadow.cpp
 	Vif_Unpack.cpp
 	VMManager.cpp
 	vtlb.cpp

@@ -4,8 +4,6 @@
 #include "Common.h"
 #include "Hardware.h"
 #include "IopHw.h"
-#include "Vif.h"
-#include "Vif_Dma.h"
 #include "ps2/HwInternal.h"
 #include "ps2/eeHwTraceLog.inl"
 
@@ -29,21 +27,6 @@ template< uint page, bool intcstathack >
 mem32_t _hwRead32(u32 mem)
 {
 	pxAssume( (mem & 0x03) == 0 );
-	// Bench: does the game look at VIF1 / DMA channel 1 state while a VIF1 DMA is running?
-	if constexpr (page == 0x03)
-	{
-		if (mem >= EEMemoryMap::VIF1_Start && mem < EEMemoryMap::VIF1_Start + 0x400)
-		{
-			BenchVifAdd(BV_RD_VIF1);
-			if (vif1ch.chcr.STR)
-				BenchVifAdd(BV_RD_VIF1_ACTIVE);
-		}
-	}
-	if constexpr (page == 0x09)
-	{
-		if (vif1ch.chcr.STR && (mem & 0xff00) == 0x9000)
-			BenchVifAdd((mem & 0xff) == 0 ? BV_RD_D1CHCR_ACTIVE : BV_RD_D1OTHER_ACTIVE);
-	}
 
 	switch( page )
 	{

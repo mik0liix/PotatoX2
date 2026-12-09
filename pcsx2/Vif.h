@@ -239,23 +239,4 @@ extern void dmaVIF1();
 extern void mfifoVIF1transfer();
 extern bool VIF0transfer(u32 *data, int size, bool TTE=0);
 extern bool VIF1transfer(u32 *data, int size, bool TTE=0);
-
-// Bench: VIF1 work counters on the EE thread (read per perf window by PerformanceMetrics).
-#include <atomic>
-enum BenchVif : int { BV_DMA, BV_TAG, BV_CHAIN, BV_INTR, BV_XFER, BV_LOOP, BV_CODE, BV_UNPACK, BV_UNPACK_BYTES, BV_MSCAL,
-	BV_DIRECT, BV_FLUSH, BV_MPG, BV_SMALL, BV_RING_PKT, BV_RING_YIELD, BV_RING_KICK_SLEEP,
-	BV_END, BV_SLACK_SUM, BV_SLACK_LT500, BV_SLACK_LT2K, BV_SLACK_LT10K, BV_SLACK_MIN, BV_WINDOW_SUM, BV_VIFIRQ,
-	BV_RD_VIF1, BV_RD_VIF1_ACTIVE, BV_RD_D1CHCR_ACTIVE, BV_RD_D1OTHER_ACTIVE,
-	BV_DW_ARMED, BV_DW_FAULT, BV_HZ_REUSE, BV_HZ_CHASE, BV_DW_SPR_KB, BV_DW_FAULT_IDLE,
-	BV_SH_DMA, BV_SH_BAIL, BV_SH_CARRY, BV_SH_CODES, BV_SH_MATCH, BV_SH_MISS, BV_SH_DONE, BV_SH_SHORT, BV_SH_NS,
-	BV_SHB_MFIFO, BV_SHB_DIR, BV_SHB_ADDR, BV_SHB_REFS, BV_SHB_GUARD,
-	BV_ST_DMA, BV_ST_KB, BV_ST_REF_KB, BV_ST_MISS, BV_ST_WAIT, BV_ST_NS, BV_ST_SLOTWAIT, BV_ST_ENDWAIT_NS, BV_ST_VUWAIT, BV_ST_VUWAIT_NS, BV_PU_ENTRY, BV_PU_KB, BV_PU_PLACE, BV_PU_NOMATCH, BV_PU_NOTREADY, BV_PU_NOENTRY, BV_PUC_OK, BV_PUC_BAD, BV_STC_EMIT_OK, BV_STC_EMIT_BAD, BV_STC_USE_OK, BV_STC_USE_BAD, BV_COUNT };
-// Bench (debug.armsx2.dmawatch=1): write-watch of VIF1 DMA source pages (vtlb.cpp).
-extern bool g_dw_on;
-void DmaWatchStart();
-void DmaWatchRead(const void* p, u32 bytes);
-void DmaWatchArm();
-extern u32 g_bench_vif_dma_start, g_bench_vif_last_xfer;
-extern std::atomic<u64> g_bench_vif[BV_COUNT];
-static inline void BenchVifAdd(int i, u64 n = 1) { g_bench_vif[i].store(g_bench_vif[i].load(std::memory_order_relaxed) + n, std::memory_order_relaxed); }
 extern void vifMFIFOInterrupt();

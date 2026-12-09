@@ -40,10 +40,6 @@
 #include "GS/GSVector.h"
 
 #include <algorithm>
-#include <vector>
-#ifdef __ANDROID__
-#include <sys/system_properties.h>
-#endif
 #include <bit>
 #include <map>
 #include <unordered_map>
@@ -1631,98 +1627,6 @@ static __fi void mmap_ClearCpuBlock(uint offset)
 	Cpu->Clear(m_PageProtectInfo[rampage].ReverseRamMap, __pagesize);
 }
 
-// Bench (debug.armsx2.dmawatch=1): which VIF1 DMA source pages the game writes, and when. Pages a DMA read are
-// write-protected at its end; a write faults once, is counted (during a DMA: to a page this DMA already read =
-// "reuse"; a page this DMA reads after it was written during it = "chase"), and the page is opened again.
-#include "Vif.h"
-bool g_dw_on = false;
-static std::vector<u8> s_dw_watched;
-static std::vector<u16> s_dw_read, s_dw_write;
-static std::vector<u32> s_dw_pending;
-static u16 s_dw_serial = 0;
-static bool s_dw_active = false;
-static void DmaWatchInit()
-{
-	static bool done = false;
-	if (done)
-		return;
-	done = true;
-#ifdef __ANDROID__
-	char v[PROP_VALUE_MAX] = {};
-	g_dw_on = __system_property_get("debug.armsx2.dmawatch", v) > 0 && v[0] == '1';
-#endif
-	const size_t n = Ps2MemSize::ExposedRam >> __pageshift;
-	s_dw_watched.assign(n, 0);
-	s_dw_read.assign(n, 0);
-	s_dw_write.assign(n, 0);
-}
-void DmaWatchStart()
-{
-	DmaWatchInit();
-	s_dw_serial++;
-	s_dw_active = true;
-}
-void DmaWatchRead(const void* p, u32 bytes)
-{
-	if (!g_dw_on || !eeMem || !bytes)
-		return;
-	const uptr off = reinterpret_cast<uptr>(p) - reinterpret_cast<uptr>(eeMem->Main);
-	if (off >= Ps2MemSize::ExposedRam)
-	{
-		BenchVifAdd(BV_DW_SPR_KB, bytes);
-		return;
-	}
-	const size_t first = off >> __pageshift, last = std::min<size_t>((off + bytes - 1) >> __pageshift, s_dw_watched.size() - 1);
-	for (size_t pg = first; pg <= last; pg++)
-	{
-		if (s_dw_write[pg] == s_dw_serial)
-			BenchVifAdd(BV_HZ_CHASE);
-		s_dw_read[pg] = s_dw_serial;
-		if (s_dw_watched[pg] == 0)
-		{
-			s_dw_watched[pg] = 2; // pending
-			s_dw_pending.push_back(static_cast<u32>(pg));
-		}
-	}
-}
-void DmaWatchArm()
-{
-	s_dw_active = false;
-	if (!g_dw_on)
-		return;
-	for (u32 pg : s_dw_pending)
-	{
-		if (s_dw_watched[pg] != 2)
-			continue;
-		s_dw_watched[pg] = 1;
-		BenchVifAdd(BV_DW_ARMED);
-		if (m_PageProtectInfo[pg].Mode == ProtMode_Write)
-			continue; // already read-only for code tracking: its fault comes to us first
-		HostSys::MemProtect(&eeMem->Main[static_cast<uptr>(pg) << __pageshift], __pagesize, PageAccess_ReadOnly());
-		vtlb_UpdateFastmemProtection(pg << __pageshift, __pagesize, PageAccess_ReadOnly());
-	}
-	s_dw_pending.clear();
-}
-// 0: not a watched page; 1: handled, continue; 2: counted, the code-tracking path must run as well.
-static int DmaWatchFault(uptr offset)
-{
-	if (!g_dw_on || offset >= Ps2MemSize::ExposedRam)
-		return 0;
-	const size_t pg = offset >> __pageshift;
-	if (s_dw_watched[pg] != 1)
-		return 0;
-	s_dw_watched[pg] = 0;
-	BenchVifAdd(BV_DW_FAULT);
-	if (s_dw_active)
-		BenchVifAdd(s_dw_read[pg] == s_dw_serial ? BV_HZ_REUSE : BV_DW_FAULT_IDLE, 1);
-	s_dw_write[pg] = s_dw_serial;
-	if (m_PageProtectInfo[pg].Mode == ProtMode_Write)
-		return 2;
-	HostSys::MemProtect(&eeMem->Main[pg << __pageshift], __pagesize, PageAccess_ReadWrite());
-	vtlb_UpdateFastmemProtection(static_cast<u32>(pg << __pageshift), __pagesize, PageAccess_ReadWrite());
-	return 1;
-}
-
 PageFaultHandler::HandlerResult PageFaultHandler::HandlePageFault(void* exception_pc, void* fault_address, bool is_write)
 {
 	pxAssert(eeMem);
@@ -1741,8 +1645,6 @@ PageFaultHandler::HandlerResult PageFaultHandler::HandlePageFault(void* exceptio
 		// had this check; this one never did.
 		uptr ptr = (uptr)PSM(vaddr);
 		uptr offset = (ptr - (uptr)eeMem->Main);
-		if (ptr && DmaWatchFault(offset) == 1)
-			return HandlerResult::ContinueExecution;
 		if (ptr && offset < Ps2MemSize::ExposedRam &&
 			m_PageProtectInfo[offset >> __pageshift].Mode == ProtMode_Write)
 		{
@@ -1775,9 +1677,6 @@ PageFaultHandler::HandlerResult PageFaultHandler::HandlePageFault(void* exceptio
 		uptr offset = reinterpret_cast<uptr>(fault_address) - reinterpret_cast<uptr>(eeMem->Main);
 		if (offset >= Ps2MemSize::ExposedRam)
 			return HandlerResult::ExecuteNextHandler;
-		const int dw = DmaWatchFault(offset);
-		if (dw == 1)
-			return HandlerResult::ContinueExecution;
 
 		mmap_ClearCpuBlock(offset);
 		return HandlerResult::ContinueExecution;
@@ -1790,11 +1689,6 @@ PageFaultHandler::HandlerResult PageFaultHandler::HandlePageFault(void* exceptio
 //  (this function is called by default from the eerecReset).
 void mmap_ResetBlockTracking()
 {
-	if (!s_dw_watched.empty())
-	{
-		std::fill(s_dw_watched.begin(), s_dw_watched.end(), 0);
-		s_dw_pending.clear();
-	}
 	//DbgCon.WriteLn( "vtlb/mmap: Block Tracking reset..." );
 	std::memset(m_PageProtectInfo, 0, sizeof(m_PageProtectInfo));
 	if (eeMem)
