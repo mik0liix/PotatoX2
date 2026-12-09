@@ -53,6 +53,8 @@ public:
 	VkShaderModule GetFragmentShader(std::string_view shader_code);
 	/// The fragment source run through the GLSL preprocessor only (fused-shader generator); empty on failure.
 	std::string PreprocessFragment(std::string_view shader_code);
+	/// Optimised SPIR-V of a fragment source, uncached (fused-shader channel proofs); empty on failure.
+	std::vector<u32> CompileFragmentSPIRV(std::string_view shader_code, bool compute = false);
 	VkShaderModule GetComputeShader(std::string_view shader_code);
 
 	/// Loads the GLSL compiler and runs it once on a trivial shader of each stage, so the first real

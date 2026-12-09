@@ -899,7 +899,24 @@ private:
 	VkShaderModule GetTFXVertexShader(GSHWDrawConfig::VSSelector sel);
 	VkShaderModule GetTFXFragmentShader(const GSHWDrawConfig::PSSelector& sel);
 	std::string BuildTFXFragmentSource(const GSHWDrawConfig::PSSelector& sel);
-	std::string GenerateFusedSource(const FuseProgram& prog);
+	/// How to build a fused source. Default: the fused shader itself. probe_step >= 0: a probe of that one step
+	/// (fragment: inputs probe_src/probe_rt/probe_fc for GSFuseAnalyzeProbe; compute: the exhaustive check, over
+	/// the register slots in dom, R0.rgba = 0-3 and R1.rgba = 4-7, of "zeroing the slots in drop never changes
+	/// what the step writes"; mem marks the slots whose value is a texel read, not a stored step result).
+	struct FuseGenOpt
+	{
+		int probe_step = -1;
+		bool compute = false;
+		u8 mem = 0;
+		u8 drop = 0;
+		std::vector<u8> dom;
+		bool s_dead = false; ///< fused shader: S is proven unread, do not fetch it
+	};
+	std::string GenerateFusedSource(const FuseProgram& prog, const FuseGenOpt& opt);
+	/// Proof that the fused program's result never depends on what S holds in memory (see GSFuseGenVK.cpp).
+	bool ProveSourceDead(const FuseProgram& prog);
+	/// Runs a probe compute shader over `groups` groups of 64; returns its failure count, -1 if it could not run.
+	s64 RunFuseProof(const std::string& src, u32 groups);
 	std::vector<VkShaderModule> m_fused_modules;
 	std::unordered_map<std::string, u8> m_fused_ids;
 

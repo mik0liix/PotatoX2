@@ -867,6 +867,7 @@ if(USE_VULKAN)
 	list(APPEND pcsx2GSSources
 		GS/Renderers/Vulkan/GSDeviceVK.cpp
 		GS/Renderers/Vulkan/GSFuseGenVK.cpp
+		GS/Renderers/Vulkan/GSFuseProof.cpp
 		GS/Renderers/Vulkan/GSLsfg.cpp
 		GS/Renderers/Vulkan/GSRunEmitterVK.cpp
 		GS/Renderers/Vulkan/GSTextureVK.cpp

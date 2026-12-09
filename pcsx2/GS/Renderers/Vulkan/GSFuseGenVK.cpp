@@ -17,6 +17,7 @@
 
 #include "GS/Renderers/Vulkan/GSDeviceVK.h"
 #include "GS/Renderers/Vulkan/VKShaderCache.h"
+#include "GS/Renderers/Vulkan/GSFuseProof.h"
 
 #include "common/Console.h"
 
@@ -25,6 +26,10 @@
 #include <cctype>
 #include <cstring>
 #include <set>
+#include <algorithm>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 
 namespace
 {
@@ -235,13 +240,15 @@ namespace
 	}
 } // namespace
 
-std::string GSDeviceVK::GenerateFusedSource(const FuseProgram& prog)
+std::string GSDeviceVK::GenerateFusedSource(const FuseProgram& prog, const FuseGenOpt& opt)
 {
 	auto pre = [&](const GSHWDrawConfig::PSSelector& sel) {
 		return g_vulkan_shader_cache->PreprocessFragment(BuildTFXFragmentSource(sel));
 	};
-	auto fail = [](const char* why) {
-		Console.Error("Fused shader: %s", why);
+	const bool probe = opt.probe_step >= 0;
+	auto fail = [probe](const char* why) {
+		if (!probe)
+			Console.Error("Fused shader: %s", why);
 		return std::string();
 	};
 
@@ -265,11 +272,26 @@ std::string GSDeviceVK::GenerateFusedSource(const FuseProgram& prog)
 			rt_read = "subpassLoad(RtSampler)";
 		else if (it.text.find("RtSampler") != std::string::npos && rt_read.empty())
 			rt_read = "texelFetch(RtSampler, ivec2(gl_FragCoord.xy), 0)";
+		// A probe has its own interface: no input, output, uniform block or attachment of the draw's. Textures stay
+		// declared, since functions the step never calls name them; a probe that still reads one is refused
+		// (GSFuseAnalyzeProbe reads it as unknown, RunFuseProof refuses any set but its own).
+		if (probe)
+		{
+			const std::string& t = it.text;
+			const bool tex = t.find("uniform sampler") != std::string::npos || t.find("uniform texture") != std::string::npos ||
+							 t.find("uniform usampler") != std::string::npos || t.find("uniform isampler") != std::string::npos;
+			if (!tex && (t.find("uniform") != std::string::npos || t.find("layout") != std::string::npos ||
+							t.rfind("in ", 0) == 0 || t.rfind("out ", 0) == 0 ||
+							t.find(" in ") != std::string::npos || t.find(" out ") != std::string::npos))
+				continue;
+			if (t.find("subpassInput") != std::string::npos)
+				continue;
+		}
 		decls += it.text + "\n";
 	}
 	if (rt_read.empty())
 		return fail("base has no RT read");
-	if (decls.find("out vec4 o_col0") == std::string::npos)
+	if (!probe && decls.find("out vec4 o_col0") == std::string::npos)
 		return fail("base has no o_col0");
 
 	std::string out = directives;
@@ -290,6 +312,8 @@ std::string GSDeviceVK::GenerateFusedSource(const FuseProgram& prog)
 		if (!SplitItems(pre(st.ps), items, dir))
 			return fail("cannot split a step");
 		const std::string sfx = fmt::format("_s{}", k);
+		const bool emit = !probe || static_cast<int>(k) == opt.probe_step;
+		std::string sec;
 
 		// The step's vsIn fields.
 		std::string vso;
@@ -331,9 +355,9 @@ std::string GSDeviceVK::GenerateFusedSource(const FuseProgram& prog)
 					vf.emplace_back(w[w.size() - 2], w.back());
 			}
 		}
-		out += "struct VSO" + sfx + " {" + vso + "};\nVSO" + sfx + " vsIn" + sfx + ";\nvec4 o" + sfx + ";\n";
+		sec += "struct VSO" + sfx + " {" + vso + "};\nVSO" + sfx + " vsIn" + sfx + ";\nvec4 o" + sfx + ";\n";
 		for (const Field& f : fields)
-			out += f.type + " " + f.name + sfx + " = " +
+			sec += f.type + " " + f.name + sfx + " = " +
 				   ConstOf(f, reinterpret_cast<const u8*>(&st.cb), sizeof(st.cb)) + ";\n";
 
 		for (const Item& it : items)
@@ -394,8 +418,82 @@ std::string GSDeviceVK::GenerateFusedSource(const FuseProgram& prog)
 					r += t[i++];
 			}
 			// "{ g_discard = true; return; };" is fine GLSL.
-			out += r + "\n";
+			sec += r + "\n";
 		}
+		if (emit)
+			out += sec;
+	}
+
+	// One step's call: vsIn as the draw had it (coordinates zero, the flat colour), o cleared, the step's main.
+	auto call_step = [&](size_t k, const std::string& ind) {
+		const FuseStep& st = prog.steps[k];
+		const std::string sfx = fmt::format("_s{}", k);
+		std::string c = ind + "g_discard = false;\n";
+		for (const auto& [type, name] : vso_fields[k])
+			c += ind + "vsIn" + sfx + "." + name + " = " + type + "(0);\n";
+		c += ind + fmt::format("vsIn{}.c = vec4({}.0f, {}.0f, {}.0f, {}.0f);\n", sfx, st.color & 0xff, (st.color >> 8) & 0xff,
+			(st.color >> 16) & 0xff, st.color >> 24);
+		c += ind + "o" + sfx + " = vec4(0.0f);\n";
+		c += ind + "main" + sfx + "();\n";
+		return c;
+	};
+	// What a step leaves: each written channel of its UNORM8 store, -1 where it discarded, 0 where it writes nothing.
+	auto step_result = [&](size_t k) {
+		const FuseStep& st = prog.steps[k];
+		const std::string q = fmt::format("fuse_store(o_s{})", k);
+		std::string r = "vec4(";
+		static const char* ch = "rgba";
+		for (int c = 0; c < 4; c++)
+			r += fmt::format("{}{}", c ? ", " : "",
+				(st.wrgba & (1 << c)) ? fmt::format("(g_discard ? -1.0f : {}.{})", q, ch[c]) : std::string("0.0f"));
+		return r + ")";
+	};
+
+	if (probe && !opt.compute)
+	{
+		const size_t k = static_cast<size_t>(opt.probe_step);
+		out += "layout(location = 0) flat in uvec4 probe_src;\nlayout(location = 1) flat in uvec4 probe_rt;\n"
+			   "layout(location = 2) in vec4 probe_fc;\nlayout(location = 0) out vec4 probe_out;\n";
+		out += "void main()\n{\n";
+		out += std::string("\tg_src = ") + (prog.steps[k].src == 0xff ? "vec4(0.0f)" : "vec4(probe_src) / 255.0f") + ";\n";
+		out += "\tg_rt = vec4(probe_rt) / 255.0f;\n\tg_fc = probe_fc;\n";
+		out += call_step(k, "\t");
+		out += "\tprobe_out = " + step_result(k) + ";\n}\n";
+		return out;
+	}
+	if (probe)
+	{
+		const size_t k = static_cast<size_t>(opt.probe_step);
+		const FuseStep& st = prog.steps[k];
+		const size_t n = opt.dom.size();
+		out += "layout(local_size_x = 64) in;\n"
+			   "layout(set = 0, binding = 0) uniform samplerBuffer probe_vals;\n"
+			   "layout(std430, set = 0, binding = 1) buffer ProbeRes { uint probe_bad; uint probe_first; };\n";
+		// A slot's value as the fused shader has it: a texel read, or a step's stored result.
+		out += "float probe_val(uint slot, uint v)\n{\n"
+			   "\treturn ((" + std::to_string(opt.mem) + "u >> slot) & 1u) != 0u ? texelFetch(probe_vals, int(v)).x :"
+			   " fuse_store(vec4(float(v) / 255.0f)).x;\n}\n";
+		out += "vec4 probe_run(uint s[8])\n{\n"
+			   "\tvec4 R0 = vec4(probe_val(0u, s[0]), probe_val(1u, s[1]), probe_val(2u, s[2]), probe_val(3u, s[3]));\n"
+			   "\tvec4 R1 = vec4(probe_val(4u, s[4]), probe_val(5u, s[5]), probe_val(6u, s[6]), probe_val(7u, s[7]));\n";
+		out += std::string("\tg_src = ") + (st.src == 1 ? "R1" : st.src == 0 ? "R0" : "vec4(0.0f)") + ";\n";
+		out += std::string("\tg_rt = ") + (st.dst ? "R1" : "R0") + ";\n\tg_fc = vec4(0.5f, 0.5f, 0.0f, 1.0f);\n";
+		out += call_step(k, "\t");
+		out += "\treturn " + step_result(k) + ";\n}\n";
+		out += "void main()\n{\n\tuint id = gl_GlobalInvocationID.x;\n";
+		out += fmt::format("\tif (id >= {}u)\n\t\treturn;\n", n <= 1 ? 1u : (1u << (8 * (n - 1))));
+		out += fmt::format("\tfor (uint i = 0u; i < {}u; i++)\n\t{{\n", n == 0 ? 1 : 256);
+		out += "\t\tuint code = id * 256u + i;\n\t\tuint s[8] = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);\n";
+		for (size_t j = 0; j < n; j++)
+			out += fmt::format("\t\ts[{}] = (code >> {}u) & 255u;\n", opt.dom[j], 8 * j);
+		out += "\t\tvec4 a = probe_run(s);\n";
+		for (int sl = 0; sl < 8; sl++)
+			if (opt.drop & (1 << sl))
+				out += fmt::format("\t\ts[{}] = 0u;\n", sl);
+		out += "\t\tvec4 b = probe_run(s);\n"
+			   "\t\tif (any(notEqual(floatBitsToUint(a), floatBitsToUint(b))))\n\t\t{\n"
+			   "\t\t\tif (atomicAdd(probe_bad, 1u) == 0u)\n\t\t\t\tprobe_first = code;\n\t\t}\n\t}\n}\n";
+		return out;
 	}
 
 	// The fused main.
@@ -406,23 +504,25 @@ std::string GSDeviceVK::GenerateFusedSource(const FuseProgram& prog)
 		out += fmt::format("\t{}if (P.x >= {} && P.x < {}) off = ivec2({}, {});\n", i ? "else " : "", v.x, v.y, v.z, v.w);
 	}
 	out += "\tvec4 R0 = " + rt_read + ";\n";
-	out += "\tvec4 R1 = texelFetch(Texture, P - off, 0);\n";
-	for (size_t k = 0; k < prog.steps.size(); k++)
+	out += opt.s_dead ? "\tvec4 R1 = vec4(0.0f); // S proven unread (ProveSourceDead)\n" : "\tvec4 R1 = texelFetch(Texture, P - off, 0);\n";
+	// Bench: debug.armsx2.fusecut=N runs only the first N steps (wrong picture; for cost breakdown).
+	size_t cut = prog.steps.size();
+#ifdef __ANDROID__
+	{
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.fusecut", v) > 0 && v[0] >= '0' && v[0] <= '9')
+			cut = std::min<size_t>(cut, static_cast<size_t>(v[0] - '0'));
+	}
+#endif
+	for (size_t k = 0; k < cut; k++)
 	{
 		const FuseStep& st = prog.steps[k];
 		const std::string sfx = fmt::format("_s{}", k);
 		const std::string dst = st.dst ? "R1" : "R0";
-		out += "\tg_discard = false;\n";
 		out += "\tg_src = " + std::string(st.src == 1 ? "R1" : st.src == 0 ? "R0" : "vec4(0.0f)") + ";\n";
 		out += "\tg_rt = " + dst + ";\n";
 		out += std::string("\tg_fc = vec4(vec2(P") + (st.dst ? " - off" : "") + ") + 0.5f, gl_FragCoord.zw);\n";
-		// Zero every vsIn field (declared "type name;"), then the colour.
-		for (const auto& [type, name] : vso_fields[k])
-			out += "\tvsIn" + sfx + "." + name + " = " + type + "(0);\n";
-		out += fmt::format("\tvsIn{}.c = vec4({}.0f, {}.0f, {}.0f, {}.0f);\n", sfx, st.color & 0xff, (st.color >> 8) & 0xff,
-			(st.color >> 16) & 0xff, st.color >> 24);
-		out += "\to" + sfx + " = vec4(0.0f);\n";
-		out += "\tmain" + sfx + "();\n";
+		out += call_step(k, "\t");
 		out += "\tif (!g_discard)\n\t{\n\t\tvec4 q = fuse_store(o" + sfx + ");\n";
 		static const char* ch = "rgba";
 		for (int c = 0; c < 4; c++)
@@ -432,6 +532,228 @@ std::string GSDeviceVK::GenerateFusedSource(const FuseProgram& prog)
 	}
 	out += "\to_col0 = R0;\n}\n";
 	return out;
+}
+
+// Proof that what S holds in memory never reaches the result, so the fused shader need not fetch it.
+// Registers are slots: R0.rgba 0-3 (X), R1.rgba 4-7 (S). A slot of S is "memory" until a step that cannot discard
+// writes it. For every step that reads S (as source or as its own target) while a slot of S is still memory:
+//  1. the step's probe (its exact code, inputs as plain values) is compiled and its SPIR-V analysed: the slots
+//     each written channel, and the discard, can depend on (GSFuseAnalyzeProbe only over-approximates);
+//  2. if a memory slot of S is among them, the same code runs on this GPU for every value of every slot it can
+//     depend on (at most 3 bytes, 16.7M cases), each value made the way the fused shader makes it (a texel
+//     read, or a step's UNORM8 store), and the written result must be bit-identical with those S slots at 0.
+// Any step not proven, or anything not understood, keeps the fetch.
+bool GSDeviceVK::ProveSourceDead(const FuseProgram& prog)
+{
+	enum : u8 { MEM, COMPUTED, MIXED };
+	u8 origin[8] = {MEM, MEM, MEM, MEM, MEM, MEM, MEM, MEM};
+	for (size_t k = 0; k < prog.steps.size(); k++)
+	{
+		const FuseStep& st = prog.steps[k];
+		FuseGenOpt opt;
+		opt.probe_step = static_cast<int>(k);
+		const std::string frag = GenerateFusedSource(prog, opt);
+		if (frag.empty())
+			return false;
+		const bool can_discard = frag.find("g_discard = true") != std::string::npos;
+		const bool reads_s = st.src == 1 || st.dst == 1;
+		bool s_mem = false;
+		for (int c = 4; c < 8; c++)
+			s_mem |= origin[c] != COMPUTED;
+
+		if (reads_s && s_mem && st.wrgba)
+		{
+			const std::vector<u32> spv = g_vulkan_shader_cache->CompileFragmentSPIRV(frag);
+			const GSFuseDeps deps = GSFuseAnalyzeProbe(spv);
+			if (!deps.ok)
+			{
+				Console.WriteLn("Fused proof: step %zu not analysed", k);
+				return false;
+			}
+			u16 groups = 0;
+			for (int c = 0; c < 4; c++)
+				if (st.wrgba & (1 << c))
+					groups |= deps.out[c];
+			u8 dom = 0;
+			for (int g = 0; g < 4; g++)
+				if ((groups >> g & 1) && st.src != 0xff)
+					dom |= 1u << (st.src * 4 + g);
+			for (int g = 0; g < 4; g++)
+				if (groups >> (4 + g) & 1)
+					dom |= 1u << ((st.dst ? 4 : 0) + g);
+			u8 drop = 0;
+			for (int sl = 4; sl < 8; sl++)
+				if ((dom >> sl & 1) && origin[sl] != COMPUTED)
+					drop |= 1u << sl;
+			Console.WriteLn("Fused proof: step %zu depends on slots %02x%s, S memory slots among them %02x", k, dom,
+				(groups & 0x100) ? " and the pixel position" : "", drop);
+			if (drop)
+			{
+				opt.compute = true;
+				opt.drop = drop;
+				for (int sl = 0; sl < 8; sl++)
+				{
+					if (!(dom >> sl & 1))
+						continue;
+					if (origin[sl] == MIXED || (groups & 0x100))
+						return false;
+					opt.dom.push_back(static_cast<u8>(sl));
+					if (origin[sl] == MEM)
+						opt.mem |= 1u << sl;
+				}
+				if (opt.dom.size() > 3)
+				{
+					Console.WriteLn("Fused proof: step %zu needs %zu bytes, too many to try", k, opt.dom.size());
+					return false;
+				}
+				const std::string comp = GenerateFusedSource(prog, opt);
+				const u32 cases = 1u << (8 * opt.dom.size());
+				const u32 inv = opt.dom.size() <= 1 ? 1u : cases / 256u;
+				const s64 bad = comp.empty() ? -1 : RunFuseProof(comp, (inv + 63) / 64);
+				Console.WriteLn("Fused proof: step %zu, %u cases on the GPU: %lld differ", k, cases, static_cast<long long>(bad));
+				if (bad != 0)
+					return false;
+			}
+		}
+		for (int c = 0; c < 4; c++)
+		{
+			if (!(st.wrgba & (1 << c)))
+				continue;
+			u8& o = origin[(st.dst ? 4 : 0) + c];
+			o = !can_discard ? COMPUTED : (o == COMPUTED ? COMPUTED : MIXED);
+		}
+	}
+	return true;
+}
+
+s64 GSDeviceVK::RunFuseProof(const std::string& src, u32 groups)
+{
+	const std::vector<u32> spv = g_vulkan_shader_cache->CompileFragmentSPIRV(src, true);
+	if (spv.size() < 5)
+		return -1;
+	// Only set 0 (the probe's own) may be decorated: a texture of the draw still read would have no descriptor.
+	for (size_t i = 5; i < spv.size();)
+	{
+		const u32 n = spv[i] >> 16, op = spv[i] & 0xffff;
+		if (n == 0 || i + n > spv.size())
+			return -1;
+		if (op == 71 && n >= 4 && spv[i + 2] == 34 && spv[i + 3] != 0) // OpDecorate DescriptorSet != 0
+		{
+			Console.WriteLn("Fused proof: the probe still reads a resource of the draw");
+			return -1;
+		}
+		i += n;
+	}
+	VkDevice dev = m_device;
+	VkShaderModule mod = VK_NULL_HANDLE;
+	const VkShaderModuleCreateInfo smci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, spv.size() * 4, spv.data()};
+	if (vkCreateShaderModule(dev, &smci, nullptr, &mod) != VK_SUCCESS)
+		return -1;
+	s64 result = -1;
+	VkBuffer vals = VK_NULL_HANDLE, res = VK_NULL_HANDLE;
+	VmaAllocation vals_a = VK_NULL_HANDLE, res_a = VK_NULL_HANDLE;
+	VmaAllocationInfo vals_i = {}, res_i = {};
+	VkBufferView view = VK_NULL_HANDLE;
+	VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+	VkPipelineLayout pl = VK_NULL_HANDLE;
+	VkPipeline pipe = VK_NULL_HANDLE;
+	VkDescriptorPool pool = VK_NULL_HANDLE;
+	VkCommandPool cpool = VK_NULL_HANDLE;
+	VkFence fence = VK_NULL_HANDLE;
+	do
+	{
+		const VmaAllocationCreateInfo aci = {VMA_ALLOCATION_CREATE_MAPPED_BIT, VMA_MEMORY_USAGE_CPU_ONLY, 0, 0};
+		const VkBufferCreateInfo vbci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, 1024,
+			VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT, VK_SHARING_MODE_EXCLUSIVE};
+		const VkBufferCreateInfo rbci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, 16,
+			VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_SHARING_MODE_EXCLUSIVE};
+		if (vmaCreateBuffer(m_allocator, &vbci, &aci, &vals, &vals_a, &vals_i) != VK_SUCCESS ||
+			vmaCreateBuffer(m_allocator, &rbci, &aci, &res, &res_a, &res_i) != VK_SUCCESS)
+			break;
+		// Texel v of the value buffer is (v, v, v, v): a texel read of byte v, converted by the hardware.
+		for (u32 v = 0; v < 256; v++)
+			std::memset(static_cast<u8*>(vals_i.pMappedData) + v * 4, static_cast<int>(v), 4);
+		std::memset(res_i.pMappedData, 0, 16);
+		vmaFlushAllocation(m_allocator, vals_a, 0, VK_WHOLE_SIZE);
+		vmaFlushAllocation(m_allocator, res_a, 0, VK_WHOLE_SIZE);
+
+		const VkBufferViewCreateInfo bvci = {VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, nullptr, 0, vals,
+			VK_FORMAT_R8G8B8A8_UNORM, 0, 1024};
+		if (vkCreateBufferView(dev, &bvci, nullptr, &view) != VK_SUCCESS)
+			break;
+		const VkDescriptorSetLayoutBinding b[2] = {
+			{0, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+			{1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+		const VkDescriptorSetLayoutCreateInfo dslci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 2, b};
+		if (vkCreateDescriptorSetLayout(dev, &dslci, nullptr, &dsl) != VK_SUCCESS)
+			break;
+		const VkPipelineLayoutCreateInfo plci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl, 0, nullptr};
+		if (vkCreatePipelineLayout(dev, &plci, nullptr, &pl) != VK_SUCCESS)
+			break;
+		const VkComputePipelineCreateInfo cpci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, nullptr, 0,
+			{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main", nullptr},
+			pl, VK_NULL_HANDLE, -1};
+		if (vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &pipe) != VK_SUCCESS)
+			break;
+		const VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
+		const VkDescriptorPoolCreateInfo dpci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 1, 2, ps};
+		if (vkCreateDescriptorPool(dev, &dpci, nullptr, &pool) != VK_SUCCESS)
+			break;
+		VkDescriptorSet set = VK_NULL_HANDLE;
+		const VkDescriptorSetAllocateInfo dsai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, pool, 1, &dsl};
+		if (vkAllocateDescriptorSets(dev, &dsai, &set) != VK_SUCCESS)
+			break;
+		const VkDescriptorBufferInfo rbi = {res, 0, 16};
+		const VkWriteDescriptorSet wr[2] = {
+			{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, nullptr, nullptr, &view},
+			{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &rbi, nullptr}};
+		vkUpdateDescriptorSets(dev, 2, wr, 0, nullptr);
+
+		const VkCommandPoolCreateInfo cpi = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
+			VK_COMMAND_POOL_CREATE_TRANSIENT_BIT, m_graphics_queue_family_index};
+		if (vkCreateCommandPool(dev, &cpi, nullptr, &cpool) != VK_SUCCESS)
+			break;
+		VkCommandBuffer cb = VK_NULL_HANDLE;
+		const VkCommandBufferAllocateInfo cbai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cpool,
+			VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
+		if (vkAllocateCommandBuffers(dev, &cbai, &cb) != VK_SUCCESS)
+			break;
+		const VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr,
+			VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr};
+		vkBeginCommandBuffer(cb, &bi);
+		vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+		vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &set, 0, nullptr);
+		vkCmdDispatch(cb, groups, 1, 1);
+		const VkMemoryBarrier mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+		vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+		if (vkEndCommandBuffer(cb) != VK_SUCCESS)
+			break;
+		const VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
+		if (vkCreateFence(dev, &fci, nullptr, &fence) != VK_SUCCESS)
+			break;
+		const VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cb, 0, nullptr};
+		WaitPresentIdle(); // the present thread may present on this queue
+		if (vkQueueSubmit(m_graphics_queue, 1, &si, fence) != VK_SUCCESS)
+			break;
+		if (vkWaitForFences(dev, 1, &fence, VK_TRUE, 10'000'000'000ull) != VK_SUCCESS)
+			break;
+		vmaInvalidateAllocation(m_allocator, res_a, 0, VK_WHOLE_SIZE);
+		const u32* r = static_cast<const u32*>(res_i.pMappedData);
+		result = r[0];
+		if (r[0])
+			Console.WriteLn("Fused proof: first differing case %08x", r[1]);
+	} while (false);
+	vkDestroyShaderModule(dev, mod, nullptr);
+	if (fence) vkDestroyFence(dev, fence, nullptr);
+	if (cpool) vkDestroyCommandPool(dev, cpool, nullptr);
+	if (pool) vkDestroyDescriptorPool(dev, pool, nullptr);
+	if (pipe) vkDestroyPipeline(dev, pipe, nullptr);
+	if (pl) vkDestroyPipelineLayout(dev, pl, nullptr);
+	if (dsl) vkDestroyDescriptorSetLayout(dev, dsl, nullptr);
+	if (view) vkDestroyBufferView(dev, view, nullptr);
+	if (vals) vmaDestroyBuffer(m_allocator, vals, vals_a);
+	if (res) vmaDestroyBuffer(m_allocator, res, res_a);
+	return result;
 }
 
 u8 GSDeviceVK::CreateFusedShader(const FuseProgram& prog)
@@ -456,7 +778,36 @@ u8 GSDeviceVK::CreateFusedShader(const FuseProgram& prog)
 		return 0;
 
 	u8 id = 0;
-	const std::string src = GenerateFusedSource(prog);
+	FuseGenOpt gen;
+	gen.s_dead = ProveSourceDead(prog);
+	Console.WriteLn("Fused shader: S %s", gen.s_dead ? "proven unread, not fetched" : "fetched");
+	std::string src = GenerateFusedSource(prog, gen);
+	if (!src.empty())
+	{
+		// The fused draw binds the base draw's resources only: a step that still reads one of its own (the
+		// palette: set 1, binding 1) would read the wrong one.
+		const std::vector<u32> spv = g_vulkan_shader_cache->CompileFragmentSPIRV(src);
+		std::unordered_map<u32, u32> set_of, binding_of;
+		for (size_t i = 5; i < spv.size();)
+		{
+			const u32 n = spv[i] >> 16, op = spv[i] & 0xffff;
+			if (n == 0 || i + n > spv.size())
+				break;
+			if (op == 71 && n >= 4 && spv[i + 2] == 34)
+				set_of[spv[i + 1]] = spv[i + 3];
+			if (op == 71 && n >= 4 && spv[i + 2] == 33)
+				binding_of[spv[i + 1]] = spv[i + 3];
+			i += n;
+		}
+		bool palette = spv.empty();
+		for (const auto& [id, set] : set_of)
+			palette |= set == 1 && binding_of.count(id) && binding_of[id] == 1;
+		if (palette)
+		{
+			Console.Error("Fused shader: a step reads its palette");
+			src.clear();
+		}
+	}
 	if (!src.empty())
 	{
 #ifdef __ANDROID__

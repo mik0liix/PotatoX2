@@ -457,6 +457,13 @@ std::string VKShaderCache::PreprocessFragment(std::string_view source)
 	return ret;
 }
 
+std::vector<u32> VKShaderCache::CompileFragmentSPIRV(std::string_view source, bool compute)
+{
+	std::optional<SPIRVCodeVector> spv =
+		CompileShaderToSPV(compute ? shaderc_glsl_compute_shader : shaderc_glsl_fragment_shader, source, false);
+	return spv.has_value() ? std::move(*spv) : std::vector<u32>();
+}
+
 VKShaderCache::VKShaderCache() = default;
 
 VKShaderCache::~VKShaderCache()
