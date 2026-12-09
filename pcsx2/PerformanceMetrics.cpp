@@ -19,6 +19,8 @@
 #include "IopThread/IopPlacement.h"
 #include "MTGS.h"
 #include "MTVU.h"
+#include "Vif.h"
+#include "fmt/format.h"
 #include "VMManager.h"
 
 #if defined(__ANDROID__)
@@ -710,6 +712,45 @@ void PerformanceMetrics::Update(bool gs_register_write, bool fb_blit, bool is_sk
 			g_bench_vk_images.load(std::memory_order_relaxed), g_android_affinity_mode, adpf_headroom, static_cast<unsigned long long>(s_frame_number), gpu_work, split);
 		__android_log_print(ANDROID_LOG_INFO, "ARMSX2PERF", "%s", line);
 		PerfFileAppendWindow(line);
+		{
+			// Bench: VIF1 work per frame over this window.
+			static u64 s_vif_last[BV_COUNT] = {};
+			static u64 s_vif_last_frame = 0;
+			const u64 frames = s_frame_number - s_vif_last_frame;
+			if (frames > 0)
+			{
+				static const char* names[BV_COUNT] = {"dma", "tag", "chain", "intr", "xfer", "loop", "code", "unpack",
+					"unpack_kb", "mscal", "direct", "flush", "mpg", "small", "ring_pkt", "ring_yield", "kick_wake", "end",
+					"slack_avg", "slack_lt500", "slack_lt2k", "slack_lt10k", "slack_min", "window_avg", "vifirq",
+					"rd_vif1", "rd_vif1_active", "rd_d1chcr_active", "rd_d1other_active", "dw_armed", "dw_fault", "hz_reuse",
+					"hz_chase", "dw_spr_kb", "dw_fault_other", "sh_dma", "sh_bail", "sh_carry", "sh_codes", "sh_match",
+					"sh_miss", "sh_done", "sh_short", "sh_us", "shb_mfifo", "shb_dir", "shb_addr", "shb_refs", "shb_guard",
+					"st_dma", "st_kb", "st_ref_kb", "st_miss", "st_wait", "st_us", "st_slotwait", "st_endwait_us", "st_vuwait", "st_vuwait_us", "pu_entry", "pu_kb", "pu_place", "pu_nomatch", "pu_notready", "pu_noentry", "puc_ok", "puc_bad", "stc_emit_ok", "stc_emit_bad",
+					"stc_use_ok", "stc_use_bad"};
+				std::string v = "VIFPERF";
+				const u64 ends_now = g_bench_vif[BV_END].load(std::memory_order_relaxed);
+				const u64 ends_win = ends_now - s_vif_last[BV_END];
+				for (int i = 0; i < BV_COUNT; i++)
+				{
+					const u64 now = g_bench_vif[i].load(std::memory_order_relaxed);
+					double per = static_cast<double>(now - s_vif_last[i]) / frames;
+					if (i == BV_SLACK_SUM || i == BV_WINDOW_SUM)
+					{
+						per = ends_win ? static_cast<double>(now - s_vif_last[i]) / ends_win : 0.0;
+					}
+					if (i == BV_SLACK_MIN)
+					{
+						per = now ? static_cast<double>(now - 1) : -1.0;
+						g_bench_vif[BV_SLACK_MIN].store(0, std::memory_order_relaxed);
+					}
+					v += fmt::format(" {}={:.1f}", names[i], (i == BV_SH_NS || i == BV_ST_NS || i == BV_ST_ENDWAIT_NS || i == BV_ST_VUWAIT_NS) ? per / 1000.0 : (i == BV_UNPACK_BYTES || i == BV_DW_SPR_KB || i == BV_ST_KB || i == BV_ST_REF_KB || i == BV_PU_KB) ? per / 1024.0 : per);
+					if (i != BV_SLACK_MIN)
+						s_vif_last[i] = now;
+				}
+				__android_log_print(ANDROID_LOG_INFO, "ARMSX2PERF", "%s", v.c_str());
+			}
+			s_vif_last_frame = s_frame_number;
+		}
 	}
 #endif
 

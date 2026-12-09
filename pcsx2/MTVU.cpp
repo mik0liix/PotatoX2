@@ -8,8 +8,13 @@
 #include "PerformanceMetrics.h"
 #include "VMManager.h"
 #include "Vif_Dynarec.h"
+#include "VifShadow.h"
 
 #include <thread>
+#include <cstdlib>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 
 VU_Thread vu1Thread;
 
@@ -28,6 +33,8 @@ enum MTVU_EVENT
 	MTVU_VIF_WRITE_ROW,  // Write to Vif row reg
 	MTVU_VIF_UNPACK,     // Execute Vif Unpack
 	MTVU_NULL_PACKET,    // Go back to beginning of buffer
+	MTVU_VIF_UNPACK_REF, // Vif Unpack from VIF stage memory (bench)
+	MTVU_STAGE_RELEASE,  // VIF stage buffer of one DMA no longer needed (bench)
 	MTVU_RESET
 };
 
@@ -119,6 +126,21 @@ void VU_Thread::Close()
 void VU_Thread::Reset()
 {
 	vuCycleIdx = 0;
+	m_ring_words = buffer_size;
+#ifdef __ANDROID__
+	{
+		// Bench: a smaller ring stays in the CPU caches (the EE writes ~3 MB of VIF data a frame on GoW2; in a 16 MB
+		// ring every line is cold). Only where the ring wraps changes; what the VU thread does is the same.
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.mtvuring", v) > 0)
+		{
+			const s32 kb = std::atoi(v);
+			if (kb >= 256 && kb * 1024 / static_cast<s32>(sizeof(s32)) <= buffer_size)
+				m_ring_words = kb * 1024 / static_cast<s32>(sizeof(s32));
+		}
+		Console.WriteLn("MTVU: ring %d KB", m_ring_words * static_cast<s32>(sizeof(s32)) / 1024);
+	}
+#endif
 	m_ato_write_pos = 0;
 	m_write_pos = 0;
 	m_ato_read_pos = 0;
@@ -203,6 +225,25 @@ void VU_Thread::ExecuteRingBuffer()
 				case MTVU_NULL_PACKET:
 					m_read_pos = 0;
 					break;
+				case MTVU_VIF_UNPACK_REF:
+				{
+					u32 vif_copy_size = static_cast<u32>((uptr)&vif.StructEnd - (uptr)&vif.tag);
+					Read(&vif.tag, vif_copy_size);
+					ReadRegs(&vifRegs);
+					const u32 size = Read();
+					u64 p = Read();
+					p |= static_cast<u64>(Read()) << 32;
+					const u32 sum = Read();
+					VifStageWaitReady(reinterpret_cast<const u8*>(p));
+					if (sum)
+						BenchVifAdd(VifStageCheckSum(reinterpret_cast<const u8*>(p), size) == sum ? BV_STC_USE_OK : BV_STC_USE_BAD);
+					if (!VifStageUnpack(reinterpret_cast<const u8*>(p), vif, vifRegs, MTVU_Unpack))
+						MTVU_Unpack(reinterpret_cast<void*>(p), vifRegs);
+					break;
+				}
+				case MTVU_STAGE_RELEASE:
+					VifStageReleased(Read());
+					break;
 					jNO_DEFAULT;
 			}
 
@@ -238,6 +279,7 @@ __ri void VU_Thread::WaitOnSize(s32 size, bool before_wrap)
 			if (wait_begin == 0)
 				wait_begin = EECycleRateSampler::BeginWait();
 			KickStart();
+			BenchVifAdd(BV_RING_YIELD);
 			// Locking might trigger a full flush of the ring buffer. Yield
 			// will be more aggressive, and only flush the minimal size.
 			// Performance will be smoother but it will consume extra CPU cycle
@@ -258,7 +300,7 @@ void VU_Thread::ReserveSpace(s32 size)
 	pxAssert(size < buffer_size);
 	pxAssert(size > 0);
 
-	if (m_write_pos + size > (buffer_size - 1))
+	if (m_write_pos + size > (m_ring_words - 1))
 	{
 		WaitOnSize(1, true); // Size of MTVU_NULL_PACKET
 		Write(MTVU_NULL_PACKET);
@@ -292,6 +334,7 @@ __fi u32* VU_Thread::GetWritePtr()
 __fi void VU_Thread::CommitWritePos()
 {
 	m_ato_write_pos.store(m_write_pos, std::memory_order_release);
+	BenchVifAdd(BV_RING_PKT);
 
 	if (MTVU_ALWAYS_KICK)
 		KickStart();
@@ -435,7 +478,8 @@ void VU_Thread::Apply_MTVUChanges(u32 interrupts)
 
 void VU_Thread::KickStart()
 {
-	semaEvent.NotifyOfWork();
+	if (semaEvent.NotifyOfWork())
+		BenchVifAdd(BV_RING_KICK_SLEEP);
 }
 
 bool VU_Thread::IsDone()
@@ -487,6 +531,33 @@ void VU_Thread::VifUnpack(vifStruct& _vif, VIFregisters& _vifRegs, const u8* dat
 	WriteRegs(&_vifRegs);
 	Write(size);
 	Write(data, size);
+	BenchVifAdd(BV_UNPACK_BYTES, size);
+	CommitWritePos();
+	KickStart();
+}
+
+void VU_Thread::VifUnpackRef(vifStruct& _vif, VIFregisters& _vifRegs, const u8* data, u32 size, u32 check_sum)
+{
+	u32 vif_copy_size = (u32)((uptr)&_vif.StructEnd - (uptr)&_vif.tag);
+	ReserveSpace(1 + size_u32(vif_copy_size) + size_u32(sizeof(VIFregistersMTVU)) + 4);
+	Write(MTVU_VIF_UNPACK_REF);
+	Write(&_vif.tag, vif_copy_size);
+	WriteRegs(&_vifRegs);
+	Write(size);
+	const u64 p = reinterpret_cast<uptr>(data);
+	Write(static_cast<u32>(p));
+	Write(static_cast<u32>(p >> 32));
+	Write(check_sum);
+	BenchVifAdd(BV_ST_REF_KB, size);
+	CommitWritePos();
+	KickStart();
+}
+
+void VU_Thread::StageRelease(u32 gen)
+{
+	ReserveSpace(2);
+	Write(MTVU_STAGE_RELEASE);
+	Write(gen);
 	CommitWritePos();
 	KickStart();
 }

@@ -25,6 +25,7 @@ class VU_Thread final {
 	alignas(__cachelinesize) std::atomic<int> m_ato_write_pos;    // Only modified by EE thread
 	alignas(__cachelinesize) int  m_read_pos; // temporary read pos (local to the VU thread)
 	int  m_write_pos; // temporary write pos (local to the EE thread)
+	s32  m_ring_words = buffer_size; // used part of buffer (bench: debug.armsx2.mtvuring=<KB>, set on Reset)
 	Threading::WorkSema semaEvent;
 	std::atomic_bool m_shutdown_flag{false};
 
@@ -94,6 +95,11 @@ public:
 	void ExecuteVU(u32 vu_addr, u32 vif_top, u32 vif_itop, u32 fbrst);
 
 	void VifUnpack(vifStruct& _vif, VIFregisters& _vifRegs, const u8* data, u32 size);
+
+	// Bench (VIF stage): the same unpack, but the data stays where the stage copied it; only its address
+	// goes through the ring. StageRelease tells the stage that everything of DMA `gen` has been consumed.
+	void VifUnpackRef(vifStruct& _vif, VIFregisters& _vifRegs, const u8* data, u32 size, u32 check_sum);
+	void StageRelease(u32 gen);
 
 	// Writes to VU's Micro Memory (size in bytes)
 	void WriteMicroMem(u32 vu_micro_addr, const void* data, u32 size);
