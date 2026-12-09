@@ -3,6 +3,7 @@
 
 // The vu-aot headers name things (Ft, Fs, X, Y ...) microVU's headers define as
 // macros, so they come first.
+bool cop2FlagPassOn(); // iCOP2-arm64.cpp
 #include "vuaot/VuAotBackground.h"
 #include "vuaot/VuAotLive.h"
 #include "vuaot/VuAotRegion.h"
@@ -2655,19 +2656,19 @@ void mVUmacroSetupCOP2State(int mode, u32 eeinstInfo)
 	microVU0.code = cpuRegs.code;
 	std::memset(&microVU0.prog.IRinfo.info[0], 0, sizeof(microVU0.prog.IRinfo.info[0]));
 
-	if ((mode & 0x08) && (!CHECK_VU_FLAGHACK || (eeinstInfo & EEINST_COP2_CLIP_FLAG)))
+	if ((mode & 0x08) && (!cop2FlagPassOn() || (eeinstInfo & EEINST_COP2_CLIP_FLAG)))
 	{
 		microVU0.prog.IRinfo.info[0].cFlag.write     = 0xff;
 		microVU0.prog.IRinfo.info[0].cFlag.lastWrite = 0xff;
 	}
-	if ((mode & 0x10) && (!CHECK_VU_FLAGHACK || (eeinstInfo & EEINST_COP2_STATUS_FLAG)))
+	if ((mode & 0x10) && (!cop2FlagPassOn() || (eeinstInfo & EEINST_COP2_STATUS_FLAG)))
 	{
 		microVU0.prog.IRinfo.info[0].sFlag.doFlag      = true;
 		microVU0.prog.IRinfo.info[0].sFlag.doNonSticky = true;
 		microVU0.prog.IRinfo.info[0].sFlag.write       = 0;
 		microVU0.prog.IRinfo.info[0].sFlag.lastWrite   = 0;
 	}
-	if ((mode & 0x10) && (!CHECK_VU_FLAGHACK || (eeinstInfo & EEINST_COP2_MAC_FLAG)))
+	if ((mode & 0x10) && (!cop2FlagPassOn() || (eeinstInfo & EEINST_COP2_MAC_FLAG)))
 	{
 		microVU0.prog.IRinfo.info[0].mFlag.doFlag = true;
 		microVU0.prog.IRinfo.info[0].mFlag.write  = 0xff;

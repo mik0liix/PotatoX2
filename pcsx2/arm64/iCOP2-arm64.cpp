@@ -14,6 +14,11 @@
 #include "VuMulBand.h"
 
 #include "common/Assertions.h"
+#if defined(__ANDROID__)
+#include <android/log.h>
+#include <sys/system_properties.h>
+#include <cstdlib>
+#endif
 
 namespace a64 = vixl::aarch64;
 
@@ -960,11 +965,27 @@ static void cop2EmitIntegerMin(const a64::VRegister& a, const a64::VRegister& b)
 // vuFlagHack on, the per-op status RMW (cop2EmitFlagUpdate's denorm-scratch
 // update) is emitted only when the status output is actually consumed by a
 // later CFC2; with the hack off, or when analysis info is missing, always.
+// Whether COP2FlagHackPass ran on the block: with the flag hack, or in its exact mode (g_cop2FlagPassExact), which is on
+// unless debug.armsx2.cop2exact=0. Exact mode keeps every status write, so a game the database keeps off the hack
+// (mvuFlag: 0) still loses the per-op status normalize/denormalize and the MAC writes nobody reads.
+bool cop2FlagPassOn()
+{
+	static const bool s_exact = [] {
+#if defined(__ANDROID__)
+		char v[PROP_VALUE_MAX] = {};
+		return !(__system_property_get("debug.armsx2.cop2exact", v) > 0 && v[0] == '0');
+#else
+		return true;
+#endif
+	}();
+	return EmuConfig.Speedhacks.vuFlagHack || s_exact;
+}
+
 static bool cop2StatusFlagLive()
 {
 	// CHECK_VU_FLAGHACK (microVU_Misc-arm64.h) expands to this; inlined here to
 	// avoid pulling a microVU header into the COP2 codegen TU.
-	return !EmuConfig.Speedhacks.vuFlagHack || !g_pCurInstInfo || (g_pCurInstInfo->info & EEINST_COP2_STATUS_FLAG);
+	return !cop2FlagPassOn() || !g_pCurInstInfo || (g_pCurInstInfo->info & EEINST_COP2_STATUS_FLAG);
 }
 
 // EP-4 lazy-normalization chain gates, mirroring x86 setupMacroOp/endMacroOp
@@ -979,12 +1000,12 @@ static bool cop2StatusFlagLive()
 // the per-op denormalize/normalize lockstep.
 static bool cop2StatusDenormAtSetup()
 {
-	return !EmuConfig.Speedhacks.vuFlagHack || !g_pCurInstInfo || (g_pCurInstInfo->info & EEINST_COP2_DENORMALIZE_STATUS_FLAG);
+	return !cop2FlagPassOn() || !g_pCurInstInfo || (g_pCurInstInfo->info & EEINST_COP2_DENORMALIZE_STATUS_FLAG);
 }
 
 static bool cop2StatusNormAtEnd()
 {
-	return !EmuConfig.Speedhacks.vuFlagHack || !g_pCurInstInfo || (g_pCurInstInfo->info & EEINST_COP2_NORMALIZE_STATUS_FLAG);
+	return !cop2FlagPassOn() || !g_pCurInstInfo || (g_pCurInstInfo->info & EEINST_COP2_NORMALIZE_STATUS_FLAG);
 }
 
 // Compile-time forwarding token: true when the emitted code just stored the
@@ -1103,7 +1124,7 @@ static void cop2EmitNormalizeStatusFlag()
 // is architecturally observable.
 static bool cop2MacFlagLive()
 {
-	return !EmuConfig.Speedhacks.vuFlagHack || !g_pCurInstInfo || (g_pCurInstInfo->info & EEINST_COP2_MAC_FLAG);
+	return !cop2FlagPassOn() || !g_pCurInstInfo || (g_pCurInstInfo->info & EEINST_COP2_MAC_FLAG);
 }
 
 // Emit code to update MAC and status flags from the result in RQSCRATCH.
@@ -1128,6 +1149,20 @@ static void cop2EmitFlagUpdate(int xyzw, const a64::VRegister& result = RQSCRATC
 	const bool statusLive = cop2StatusFlagLive();
 	const bool macLive = cop2MacFlagLive();
 
+#if defined(__ANDROID__)
+	{
+		// Bench (debug.armsx2.cop2info=<hex pc>): logs the flag gates of the COP2 ops within 0x200 bytes of that pc.
+		static const u32 s_watch = [] {
+			char v[PROP_VALUE_MAX] = {};
+			return __system_property_get("debug.armsx2.cop2info", v) > 0 ? static_cast<u32>(strtoul(v, nullptr, 16)) : 0u;
+		}();
+		extern u32 pc;
+		if (s_watch && pc - 4 >= s_watch && pc - 4 < s_watch + 0x200)
+			__android_log_print(ANDROID_LOG_INFO, "armsx2-cop2", "pc %08x info %04x hack %d status %d mac %d",
+				pc - 4, g_pCurInstInfo ? g_pCurInstInfo->info : 0xffff, EmuConfig.Speedhacks.vuFlagHack ? 1 : 0,
+				statusLive ? 1 : 0, macLive ? 1 : 0);
+	}
+#endif
 	if (!statusLive && !macLive)
 		return;
 

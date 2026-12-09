@@ -9,6 +9,11 @@
 #include "Memory.h"
 #include "DebugTools/Debug.h"
 
+// Exact mode of COP2FlagHackPass (set by the recompiler around Run): every status write is kept, so the sticky bits
+// are exact, and only what is exact to drop is dropped -- MAC writes no reader can see (MAC is a plain overwrite) and
+// the per-op normalize/denormalize of the status word inside a chain (the word is normalized before every reader).
+bool g_cop2FlagPassExact = false;
+
 using namespace R5900;
 
 // This should be moved to analysis...
@@ -145,7 +150,7 @@ void COP2FlagHackPass::Run(u32 start, u32 end, EEINST* inst_cache)
 			// If we're still behind the next CFC2 after the sticky bits got cleared, we need to update flags.
 			// Also do this if we're a vsqrt/vrsqrt/vdiv, these update status unconditionally.
 			const u32 sub_opcode = (cpuRegs.code & 3) | ((cpuRegs.code >> 4) & 0x7c);
-			if (apc < m_cfc2_pc || (_Rs_ >= 020 && _Funct_ >= 074 && sub_opcode >= 070 && sub_opcode <= 072))
+			if (g_cop2FlagPassExact || apc < m_cfc2_pc || (_Rs_ >= 020 && _Funct_ >= 074 && sub_opcode >= 070 && sub_opcode <= 072))
 				inst->info |= EEINST_COP2_STATUS_FLAG;
 
 			m_last_status_write = inst;

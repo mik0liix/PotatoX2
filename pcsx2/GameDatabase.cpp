@@ -24,6 +24,9 @@
 #include "common/YAML.h"
 
 #include <sstream>
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 #include "fmt/format.h"
 #include "fmt/ranges.h"
 #include <fstream>
@@ -687,6 +690,15 @@ void GameDatabaseSchema::GameEntry::applyGameFixes(
 	{
 		if (!wanted(overrides.Has(it.first), Pcsx2Config::SpeedhackOptions::GetSpeedHackName(it.first), it.second))
 			continue;
+#if defined(__ANDROID__)
+		// Bench ceiling (debug.armsx2.flaghack=1): ignore the database's mvuFlag:0, keep the user's flag hack.
+		if (it.first == SpeedHack::MVUFlag)
+		{
+			char v[PROP_VALUE_MAX] = {};
+			if (__system_property_get("debug.armsx2.flaghack", v) > 0 && v[0] == '1')
+				continue;
+		}
+#endif
 
 		// Legacy note - speedhacks are setup in the GameDB as integer values, but
 		// are effectively booleans like the gamefixes

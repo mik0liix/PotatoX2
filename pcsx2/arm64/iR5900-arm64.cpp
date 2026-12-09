@@ -5389,8 +5389,13 @@ StartRecomp:
 				EEINST* const seg_inst = s_pInstCache + 1 + (seg_start - startpc) / 4;
 				R5900::COP2MicroFinishPass().Run(seg_start, seg_end, seg_inst);
 
-				if (EmuConfig.Speedhacks.vuFlagHack)
+				if (cop2FlagPassOn())
+				{
+					extern bool g_cop2FlagPassExact;
+					g_cop2FlagPassExact = !EmuConfig.Speedhacks.vuFlagHack;
 					R5900::COP2FlagHackPass().Run(seg_start, seg_end, seg_inst);
+					g_cop2FlagPassExact = false;
+				}
 
 				seg_start = seg_end;
 			}

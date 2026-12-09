@@ -647,6 +647,8 @@ extern const void* g_fpuGuardMaskStub;
 #endif
 
 void cop2DynGenModelStubs();
+// True when COP2FlagHackPass runs on EE blocks (flag hack, or its exact mode): iCOP2-arm64.cpp.
+bool cop2FlagPassOn();
 void fpuDynGenModelStubs();
 
 extern u32 pc;             // recompiler pc
