@@ -18,6 +18,8 @@
 #include "common/Console.h"
 #include "common/HostSys.h"
 
+#include "ee2/Ee2.h"
+
 #include <algorithm>
 
 namespace
@@ -25,7 +27,7 @@ namespace
 	// CPU-thread owned. Plain scalars: every writer and every reader that
 	// matters is the CPU thread. Anything cross-thread (the overlay) gets a
 	// published snapshot instead of reaching in here.
-	s8  s_effective = 0;
+	s8& s_effective = g_ee2Ctx.cycle_rate; // where EE2's generated code reads it
 	u32 s_transitions = 0;
 
 	EECycleRate::ResetGenerations s_generations = {};

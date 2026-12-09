@@ -23,7 +23,8 @@ using namespace R5900;		// for OPCODE and OpcodeImpl
 extern int vu0branch, vu1branch;
 
 static int branch2 = 0;
-static u32 cpuBlockCycles = 0;		// 3 bit fixed point version of cycle count
+Ee2Ctx g_ee2Ctx; // zero-initialized; see ee2/Ee2.h
+static u32& cpuBlockCycles = g_ee2Ctx.block_cycles;		// 3 bit fixed point version of cycle count
 
 // The issue model's state for the path being executed. Every instruction is
 // charged what it adds to the path (R5900::Issue::Step) as it runs; where the
@@ -57,7 +58,7 @@ void intIssueLikelyNotTaken()
 // empty and the path's charges worked out when the block was built. While it
 // runs an instruction it arms the charge for breaking the path there, which an
 // exception (cpuException -> here) adds instead of the empty state's.
-Ee2BreakState g_ee2Break = {};
+Ee2BreakState& g_ee2Break = g_ee2Ctx.brk;
 
 void intIssuePathBreak()
 {
@@ -73,7 +74,7 @@ void intIssuePathBreak()
 static std::string disOut;
 static bool intExitExecution = false;
 static fastjmp_buf intJmpBuf;
-static u32 intLastBranchTo;
+static u32& intLastBranchTo = g_ee2Ctx.last_branch_to;
 
 void intEventTest();
 static bool s_gateEventTests = false; // ee2::GateEventTests(), latched at reset

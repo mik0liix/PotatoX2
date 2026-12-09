@@ -114,7 +114,12 @@ namespace ee2
 		constexpr u32 kCacheBits = 16;
 		CacheEntry s_cache[1u << kCacheBits];
 		__fi CacheEntry& CacheSlot(u32 pc) { return s_cache[(pc >> 2) & ((1u << kCacheBits) - 1)]; }
-		void ClearCache() { std::memset(s_cache, 0, sizeof(s_cache)); }
+		void UnlinkAll();
+		void ClearCache()
+		{
+			std::memset(s_cache, 0, sizeof(s_cache));
+			UnlinkAll(); // what the cache stood for (the cycle scale) is checked again at dispatch
+		}
 		u32 s_cache_eighths = 0; // the cycle scale the cache's entries were checked against
 		bool s_fpr_relocated = false; // the FPR slot format the code was compiled for
 		u32 s_compiled_cfg = ~0u;      // the settings the code was compiled under
@@ -135,7 +140,7 @@ namespace ee2
 		u32 s_pending_count = 0;
 		bool s_pending_overflow = false;
 		std::atomic_flag s_pending_lock = ATOMIC_FLAG_INIT;
-		std::atomic<bool> s_pending_any{false};
+		std::atomic<bool>& s_pending_any = g_ee2Ctx.pending;
 
 		void LockPending()
 		{
@@ -150,11 +155,14 @@ namespace ee2
 			return 8 * (2 - ((cpuRegs.CP0.n.Config >> 18) & 0x1));
 		}
 
+		void Unlink(u32 target);
+
 		void Drop(u32 start)
 		{
 			auto it = s_blocks.find(start);
 			if (it == s_blocks.end())
 				return;
+			Unlink(start);
 			CacheEntry& ce = CacheSlot(start);
 			if (ce.block == it->second.get())
 				ce = {};
@@ -174,6 +182,7 @@ namespace ee2
 
 		bool Emit(Block& b);
 		void DropAllCode();
+		void LinkIncoming(const Block& b);
 
 		void PlanBranch(Block& b, u32 bpc, u32 code, const Issue::State& after, u32 E)
 		{
@@ -328,6 +337,7 @@ namespace ee2
 			}
 			Block* raw = b.get();
 			s_blocks[start] = std::move(b);
+			LinkIncoming(*raw);
 			s_by_vpage[start >> 12].push_back(start);
 			s_by_ppage[raw->phys >> 12].push_back(start);
 			return raw;
@@ -415,6 +425,8 @@ namespace ee2
 		//////////////////////////////////////////////////////////////////////
 
 		u8* s_code_ptr = nullptr;
+		u8* s_block_start = nullptr; // of the block being emitted
+		bool s_slot_handler = false;  // its taken slot may run a handler
 		u8* s_code_end = nullptr;
 		constexpr size_t kCodeSlack = 256 * 1024; // a block never needs more
 
@@ -441,6 +453,39 @@ namespace ee2
 		constexpr s64 kOffNextEvent = static_cast<s64>(offsetof(cpuRegisters, nextEventCycle));
 
 		a64::MemOperand Gpr(u32 r) { return a64::MemOperand(RSTATE, GprOff(r)); }
+
+		// Ee2Ctx, at RCTX (x20).
+		constexpr s64 kCtxLastBranch = static_cast<s64>(offsetof(Ee2Ctx, last_branch_to));
+		constexpr s64 kCtxBreak = static_cast<s64>(offsetof(Ee2Ctx, brk));
+		constexpr s64 kCtxRate = static_cast<s64>(offsetof(Ee2Ctx, cycle_rate));
+		constexpr s64 kCtxPending = static_cast<s64>(offsetof(Ee2Ctx, pending));
+		constexpr s64 kCtxCache = static_cast<s64>(offsetof(Ee2Ctx, cache));
+		constexpr s64 kCtxFpu = static_cast<s64>(offsetof(Ee2Ctx, fpu));
+		constexpr s64 kCtxFn = static_cast<s64>(offsetof(Ee2Ctx, fn));
+		a64::MemOperand Ctx(s64 off) { return a64::MemOperand(a64::x20, off); }
+
+		// A C function through the context's table: two instructions.
+		std::unordered_map<const void*, u32> s_fn_slots;
+		void EmitCall(const void* fn)
+		{
+			auto it = s_fn_slots.find(fn);
+			u32 slot;
+			if (it != s_fn_slots.end())
+				slot = it->second;
+			else if (s_fn_slots.size() < Ee2Ctx::kFnSlots)
+			{
+				slot = static_cast<u32>(s_fn_slots.size());
+				g_ee2Ctx.fn[slot] = fn;
+				s_fn_slots.emplace(fn, slot);
+			}
+			else
+			{
+				armEmitCall(fn);
+				return;
+			}
+			armAsm->Ldr(a64::x16, Ctx(kCtxFn + 8 * static_cast<s64>(slot)));
+			armAsm->Blr(a64::x16);
+		}
 
 		//////////////////////////////////////////////////////////////////////
 		// Guest register cache
@@ -855,7 +900,7 @@ namespace ee2
 		void CallC(const void* fn)
 		{
 			armAsm->Str(RCYC, a64::MemOperand(RCYCLES));
-			armEmitCall(fn);
+			EmitCall(fn);
 			armAsm->Ldr(RCYC, a64::MemOperand(RCYCLES));
 		}
 
@@ -887,19 +932,17 @@ namespace ee2
 
 		void Arm(u32 charge)
 		{
-			armMoveAddressToReg(a64::x2, &g_ee2Break);
 			armAsm->Mov(a64::w0, 1);
 			armAsm->Mov(a64::w1, charge);
-			armAsm->Stp(a64::w0, a64::w1, a64::MemOperand(a64::x2));
+			armAsm->Stp(a64::w0, a64::w1, Ctx(kCtxBreak));
 		}
 
 		// After an armed call: to `consumed` if an exception broke the path, else disarm.
 		void Disarm(a64::Label* consumed)
 		{
-			armMoveAddressToReg(a64::x2, &g_ee2Break);
-			armAsm->Ldr(a64::w0, a64::MemOperand(a64::x2));
+			armAsm->Ldr(a64::w0, Ctx(kCtxBreak));
 			armAsm->Cbz(a64::w0, consumed);
-			armAsm->Str(a64::wzr, a64::MemOperand(a64::x2));
+			armAsm->Str(a64::wzr, Ctx(kCtxBreak));
 		}
 
 		// The dispatch sequence (see EmitStubs), here or at the stub. Each block
@@ -908,11 +951,10 @@ namespace ee2
 		void EmitDispatch()
 		{
 			a64::Label out;
-			armMoveAddressToReg(a64::x1, &s_pending_any);
-			armAsm->Ldrb(a64::w0, a64::MemOperand(a64::x1));
+			armAsm->Ldrb(a64::w0, Ctx(kCtxPending));
 			armAsm->Cbnz(a64::w0, &out);
 			armAsm->Ldr(a64::w0, a64::MemOperand(RSTATE, kOffPC));
-			armMoveAddressToReg(a64::x2, s_cache);
+			armAsm->Ldr(a64::x2, Ctx(kCtxCache));
 			armAsm->Ubfx(a64::x1, a64::x0, 2, kCacheBits);
 			armAsm->Add(a64::x1, a64::x2, a64::Operand(a64::x1, a64::LSL, 5));
 			armAsm->Ldr(a64::w2, a64::MemOperand(a64::x1));
@@ -939,9 +981,8 @@ namespace ee2
 
 		void SetPendingFlag()
 		{
-			armMoveAddressToReg(a64::x2, &s_pending_any);
 			armAsm->Mov(a64::w0, 1);
-			armAsm->Strb(a64::w0, a64::MemOperand(a64::x2));
+			armAsm->Strb(a64::w0, Ctx(kCtxPending));
 		}
 
 		// Handlers that only compute on registers: no exception, no memory, no
@@ -976,7 +1017,7 @@ namespace ee2
 				fn = fast;
 			WriteBackAll();
 			StoreCode(code);
-			armEmitCall(reinterpret_cast<const void*>(fn));
+			EmitCall(reinterpret_cast<const void*>(fn));
 			InvalidateCallerSaved();
 			InvalidateGuest((code >> 11) & 31);
 			InvalidateGuest((code >> 16) & 31);
@@ -1040,7 +1081,7 @@ namespace ee2
 		{
 			WriteBackAll();
 			armAsm->Mov(a64::w0, in.code);
-			armEmitCall(reinterpret_cast<const void*>(fn));
+			EmitCall(reinterpret_cast<const void*>(fn));
 			InvalidateCallerSaved();
 			if ((in.code >> 26) == 0x12 && !((in.code >> 25) & 1))
 				InvalidateGuest((in.code >> 16) & 31); // QMFC2 CFC2 write rt
@@ -1143,7 +1184,8 @@ namespace ee2
 			const a64::MemOperand mem(host);
 			if (fpr)
 			{
-				armMoveAddressToReg(a64::x1, &fpuRegs.fpr[rt]);
+				armAsm->Ldr(a64::x1, Ctx(kCtxFpu));
+				armAsm->Add(a64::x1, a64::x1, static_cast<s64>(reinterpret_cast<u8*>(&fpuRegs.fpr[rt]) - reinterpret_cast<u8*>(&fpuRegs)));
 				if (store)
 				{
 					armAsm->Ldr(a64::w0, a64::MemOperand(a64::x1));
@@ -1289,6 +1331,8 @@ namespace ee2
 			in.code = p.slot_code;
 			in.fn = p.slot_fn;
 			in.end_none = p.slot_break;
+			if (taken)
+				s_slot_handler = true; // a handler may run with cpuRegs.branch set: the tail clears it
 			if (!EmitMemory(in, spc, exit, taken) && !EmitTrapArith(in, spc, exit, taken))
 				EmitHandlerCall(in, spc, exit, taken);
 		}
@@ -1401,34 +1445,117 @@ namespace ee2
 			armAsm->Bind(&none);
 		}
 
+		// Block linking. A static exit jumps straight to its target's code with
+		// one patched B; until the target exists (or after it is dropped, or
+		// the cache is cleared) the B goes to the exit's own cold dispatch.
+		// pc is stored only on the way out: the blocks do not read it.
+		struct LinkSite
+		{
+			u8* site;
+			const u8* cold;
+		};
+		std::unordered_map<u32, std::vector<LinkSite>> s_links; // target pc -> sites
+		struct PendingLink
+		{
+			ptrdiff_t site;
+			a64::Label* cold;
+			u32 target;
+		};
+		std::vector<PendingLink> s_new_links; // of the block being emitted
+
+		bool Linkable(const Block& t)
+		{
+			return !t.manual && t.code && t.eighths_per_cycle == EighthsPerCycle();
+		}
+		void Patch(u8* site, const void* dest) { armEmitJmpPtr(site, dest, true); }
+		void LinkIncoming(const Block& b)
+		{
+			if (!Linkable(b))
+				return;
+			auto it = s_links.find(b.start);
+			if (it != s_links.end())
+				for (const LinkSite& l : it->second)
+					Patch(l.site, b.code);
+		}
+		void Unlink(u32 target)
+		{
+			auto it = s_links.find(target);
+			if (it != s_links.end())
+				for (const LinkSite& l : it->second)
+					Patch(l.site, l.cold);
+		}
+		void UnlinkAll()
+		{
+			for (auto& kv : s_links)
+				for (const LinkSite& l : kv.second)
+					Patch(l.site, l.cold);
+		}
+
+		// Registers in cpuRegs, RCYC live: on to the block at `target`.
+		void LinkTo(u32 target)
+		{
+			if (Off() & 4096)
+			{
+				StorePC(target);
+				JumpTo(s_dispatch);
+				return;
+			}
+			a64::Label* const cold = NewLabel();
+			armAsm->Ldrb(a64::w0, Ctx(kCtxPending));
+			armAsm->Cbnz(a64::w0, cold);
+			s_new_links.push_back({armGetCurrentCodePointer() - s_block_start, cold, target});
+			armAsm->B(cold);
+			Cold([cold, target] {
+				armAsm->Bind(cold);
+				StorePC(target);
+				JumpTo(s_dispatch);
+			});
+		}
+
+		// x2 = cpuRegs.cycle: the event test if one is due, then on to `target`.
+		void ExitTo(u32 target, bool test_event)
+		{
+			if (test_event)
+			{
+				a64::Label* const due = NewLabel();
+				armAsm->Ldr(a64::x3, a64::MemOperand(RSTATE, kOffNextEvent));
+				armAsm->Sub(a64::x3, a64::x2, a64::x3);
+				armAsm->Tbz(a64::x3, 63, due);
+				Cold([due, target] {
+					armAsm->Bind(due);
+					StorePC(target);
+					CallC(reinterpret_cast<const void*>(&intEE2EventTest));
+					JumpTo(s_dispatch);
+				});
+			}
+			LinkTo(target);
+		}
+
 		void EmitTakenTail(const Block::Plan& p, u32 bpc)
 		{
 			const u32 pc_after = bpc + 8;
 			const bool waitloop = EmuConfig.Speedhacks.WaitLoop;
-			a64::Label* const slow = NewLabel();
-			a64::Label no_event;
 			if (p.reg_jump)
 				armAsm->Mov(a64::w1, a64::w23);
 			else
 				armAsm->Mov(a64::w1, p.target);
-			StorePC(pc_after); // the idle-loop check measures from here
 
 			if (!p.reg_jump && waitloop && WaitLoopMaySkip(p.target, pc_after))
 			{
+				StorePC(pc_after); // the idle-loop check measures from here
 				armAsm->Mov(a64::w0, a64::w1);
 				CallC(reinterpret_cast<const void*>(&intEE2TakenBranch));
 				JumpTo(s_dispatch);
 				return;
 			}
-			armMoveAddressToReg(a64::x4, EECycleRate::EffectivePtr());
-			armAsm->Ldrsb(a64::w0, a64::MemOperand(a64::x4));
-			armAsm->Cbnz(a64::w0,  slow);
-			armMoveAddressToReg(a64::x4, intEE2LastBranchToPtr());
+			a64::Label* const slow = NewLabel();
+			armAsm->Ldrsb(a64::w0, Ctx(kCtxRate));
+			armAsm->Cbnz(a64::w0, slow);
 			if (waitloop)
 			{
 				// A repeat of the last target gets the wait-loop check's own
 				// conversion first; it is folded into the one below (w3 = 1).
-				armAsm->Ldr(a64::w0, a64::MemOperand(a64::x4));
+				armAsm->Ldr(a64::w0, Ctx(kCtxLastBranch));
 				armAsm->Cmp(a64::w0, a64::w1);
 				armAsm->Cset(a64::w3, a64::eq);
 				if (p.reg_jump)
@@ -1440,46 +1567,57 @@ namespace ee2
 					armAsm->Mov(a64::w0, pc_after);
 					armAsm->Sub(a64::w0, a64::w0, a64::w1);
 					armAsm->Cmp(a64::w0, 4 * 10);
-					armAsm->B(a64::lo,  slow);
+					armAsm->B(a64::lo, slow);
 					armAsm->Mov(a64::w0, 0x81fc0);
 					armAsm->Cmp(a64::w1, a64::w0);
-					armAsm->B(a64::eq,  slow);
+					armAsm->B(a64::eq, slow);
 					armAsm->Bind(&not_repeat);
 				}
 			}
-			armAsm->Str(a64::w1, a64::MemOperand(a64::x4));
-			armAsm->Str(a64::w1, a64::MemOperand(RSTATE, kOffPC));
-			armAsm->Str(a64::wzr, a64::MemOperand(RSTATE, kOffBranch));
+			armAsm->Str(a64::w1, Ctx(kCtxLastBranch));
+			if (s_slot_handler || (Off() & 8192))
+				armAsm->Str(a64::wzr, a64::MemOperand(RSTATE, kOffBranch));
 			EmitUpdateCycles(waitloop);
-			if (!p.reg_jump && p.target == s_entry_pc && s_entry)
+			if (p.reg_jump)
+			{
+				a64::Label no_event;
+				armAsm->Str(a64::w1, a64::MemOperand(RSTATE, kOffPC));
+				EmitEventDueCheck(no_event);
+				CallC(reinterpret_cast<const void*>(&intEE2EventTest));
+				armAsm->Bind(&no_event);
+				JumpTo(s_dispatch);
+			}
+			else if (p.target == s_entry_pc && s_entry)
 			{
 				// A loop onto this block's own start: straight back to it while
-				// no event is due and nothing is pending (what dispatch checks).
-				a64::Label due, to_dispatch;
-				EmitEventDueCheck(no_event);
-				armAsm->B(&due);
-				armAsm->Bind(&no_event);
+				// no event is due and nothing is pending.
+				const u32 target = p.target;
+				a64::Label* const due = NewLabel();
+				a64::Label* const out = NewLabel();
+				armAsm->Ldr(a64::x3, a64::MemOperand(RSTATE, kOffNextEvent));
+				armAsm->Sub(a64::x3, a64::x2, a64::x3);
+				armAsm->Tbz(a64::x3, 63, due);
 				if (s_spin_reg >= 0)
 					EmitSpinSkip();
-				armMoveAddressToReg(a64::x1, &s_pending_any);
-				armAsm->Ldrb(a64::w0, a64::MemOperand(a64::x1));
-				armAsm->Cbnz(a64::w0, &to_dispatch);
+				armAsm->Ldrb(a64::w0, Ctx(kCtxPending));
+				armAsm->Cbnz(a64::w0, out);
 				armAsm->B(s_entry);
-				armAsm->Bind(&due);
-				CallC(reinterpret_cast<const void*>(&intEE2EventTest));
-				armAsm->Bind(&to_dispatch);
-				JumpTo(s_dispatch);
+				Cold([due, out, target] {
+					armAsm->Bind(due);
+					StorePC(target);
+					CallC(reinterpret_cast<const void*>(&intEE2EventTest));
+					JumpTo(s_dispatch);
+					armAsm->Bind(out);
+					StorePC(target);
+					JumpTo(s_exit);
+				});
 			}
 			else
-			{
-				EmitEventDueCheck(no_event);
-				CallC(reinterpret_cast<const void*>(&intEE2EventTest));
-				armAsm->Bind(&no_event);
-				JumpTo(s_dispatch);
-			}
+				ExitTo(p.target, true);
 
-			Cold([slow] {
+			Cold([slow, pc_after] {
 				armAsm->Bind(slow);
+				StorePC(pc_after); // the idle-loop check measures from here (w1 = target)
 				armAsm->Mov(a64::w0, a64::w1);
 				CallC(reinterpret_cast<const void*>(&intEE2TakenBranch));
 				JumpTo(s_dispatch);
@@ -1502,8 +1640,8 @@ namespace ee2
 			}
 			if (p.fcc)
 			{
-				armMoveAddressToReg(a64::x1, &fpuRegs.fprc[31]);
-				armAsm->Ldr(a64::w0, a64::MemOperand(a64::x1));
+				armAsm->Ldr(a64::x1, Ctx(kCtxFpu));
+				armAsm->Ldr(a64::w0, a64::MemOperand(a64::x1, reinterpret_cast<u8*>(&fpuRegs.fprc[31]) - reinterpret_cast<u8*>(&fpuRegs)));
 				armAsm->Tst(a64::w0, 0x00800000);
 				armAsm->Cset(a64::w22, static_cast<a64::Condition>(p.cond));
 			}
@@ -1537,38 +1675,38 @@ namespace ee2
 			{
 				WriteBackAll();
 				AddCycles(p.likely_nt_end);
-				StorePC(bpc + 8);
 				if (p.test_likely_nt)
-				{
-					a64::Label no_event;
 					armAsm->Ldr(a64::x2, a64::MemOperand(RSTATE, kOffCycle));
-					EmitEventDueCheck(no_event);
-					CallC(reinterpret_cast<const void*>(&intEE2EventTest));
-					armAsm->Bind(&no_event);
-				}
-				JumpTo(s_dispatch);
+				ExitTo(bpc + 8, p.test_likely_nt);
 				return;
 			}
 			if (p.test_nt)
 			{
 				// Only when an event is due; the cache stays as it is otherwise.
-				a64::Label no_event;
+				a64::Label* const due = NewLabel();
+				a64::Label* const back = NewLabel();
 				const Alloc keep = A;
+				const u32 brk = p.branch_break;
 				armAsm->Ldr(a64::x2, a64::MemOperand(RSTATE, kOffCycle));
-				EmitEventDueCheck(no_event);
-				WriteBackOf(keep);
-				StorePC(bpc + 4);
-				Arm(p.branch_break);
-				CallC(reinterpret_cast<const void*>(&intEE2EventTest));
-				Disarm(&exit);
-				ReloadOf(keep);
-				armAsm->Bind(&no_event);
+				armAsm->Ldr(a64::x3, a64::MemOperand(RSTATE, kOffNextEvent));
+				armAsm->Sub(a64::x3, a64::x2, a64::x3);
+				armAsm->Tbz(a64::x3, 63, due);
+				Cold([=, &exit] {
+					armAsm->Bind(due);
+					WriteBackOf(keep);
+					StorePC(bpc + 4);
+					Arm(brk);
+					CallC(reinterpret_cast<const void*>(&intEE2EventTest));
+					Disarm(&exit);
+					ReloadOf(keep);
+					armAsm->B(back);
+				});
+				armAsm->Bind(back);
 			}
 			EmitSlot(p, bpc + 4, false, exit);
 			WriteBackAll();
 			AddCycles(p.nt_end);
-			StorePC(bpc + 8);
-			JumpTo(s_dispatch);
+			ExitTo(bpc + 8, false);
 		}
 
 		// The shared stubs at the head of the code region: enter (from RunLoop,
@@ -1600,7 +1738,9 @@ namespace ee2
 			armAsm->Stp(a64::x25, a64::x26, a64::MemOperand(a64::sp, 64));
 			armAsm->Stp(a64::x27, a64::x28, a64::MemOperand(a64::sp, 80));
 			armMoveAddressToReg(RSTATE, &cpuRegs);
-			armMoveAddressToReg(RCYCLES, &intBlockCyclesRef());
+			g_ee2Ctx.cache = s_cache;
+			g_ee2Ctx.fpu = &fpuRegs;
+			armMoveAddressToReg(RCYCLES, &g_ee2Ctx); // block_cycles first
 			armMoveAddressToReg(RVMAP, &vtlb_private::vtlbdata.vmap);
 			armAsm->Ldr(RVMAP, a64::MemOperand(RVMAP));
 			armAsm->Ldr(RCYC, a64::MemOperand(RCYCLES));
@@ -1624,6 +1764,9 @@ namespace ee2
 				return false;
 			armSetAsmPtr(s_code_ptr, s_code_end - s_code_ptr, nullptr);
 			u8* const start = armStartBlock();
+			s_block_start = start;
+			s_new_links.clear();
+			s_slot_handler = false;
 			AllocReset();
 			a64::Label entry;
 			armAsm->Bind(&entry);
@@ -1672,8 +1815,7 @@ namespace ee2
 			{
 				WriteBackAll();
 				AddCycles(pending + b.insts.back().end_none);
-				StorePC(pc);
-				JumpTo(s_dispatch);
+				ExitTo(pc, false);
 			}
 			else if (!b.plan.native)
 			{
@@ -1693,6 +1835,16 @@ namespace ee2
 			s_cold.clear();
 
 			s_code_ptr = armEndBlock();
+			for (const PendingLink& l : s_new_links)
+			{
+				u8* const site = start + l.site;
+				const u8* const cold = start + l.cold->GetLocation();
+				s_links[l.target].push_back({site, cold});
+				auto it = s_blocks.find(l.target);
+				if (it != s_blocks.end() && Linkable(*it->second))
+					Patch(site, it->second->code);
+			}
+			s_new_links.clear();
 			s_labels.clear();
 			armSetAsmPtr(nullptr, 0, nullptr);
 			s_entry = nullptr;
@@ -1750,6 +1902,7 @@ namespace ee2
 			for (auto& kv : s_blocks)
 				s_graveyard.push_back(std::move(kv.second));
 			s_blocks.clear();
+			s_links.clear(); // the code they patch is gone
 			ClearCache();
 			s_by_vpage.clear();
 			s_by_ppage.clear();

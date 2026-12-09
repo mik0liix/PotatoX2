@@ -5,6 +5,8 @@
 
 #include "common/Pcsx2Defs.h"
 
+#include <atomic>
+
 // EE2: a new EE (R5900) execution engine, written from scratch beside the old
 // arm64 recompiler, which it does not touch.
 //
@@ -28,7 +30,27 @@ struct Ee2BreakState
 	u32 armed;
 	u32 charge;
 };
-extern Ee2BreakState g_ee2Break;
+
+// The state generated code touches as it runs, in one place it reaches from
+// one pinned register (x20) with one load or store: the interpreter's cycle
+// remainder and wait-loop memory, the break charge, the cycle-rate selector,
+// EE2's pending-clear flag and dispatch cache, and a table of the C functions
+// it calls. Its owners keep using their own names for these (references).
+struct Ee2Ctx
+{
+	u32 block_cycles;         // the interpreter's cpuBlockCycles (offset 0)
+	u32 last_branch_to;       // the interpreter's intLastBranchTo
+	Ee2BreakState brk;        // g_ee2Break
+	s8 cycle_rate;            // EECycleRate's effective selector
+	std::atomic<bool> pending; // EE2: clears queued, leave to RunLoop
+	u8 pad[6];
+	void* cache;              // EE2's dispatch cache
+	void* fpu;                // &fpuRegs
+	static constexpr u32 kFnSlots = 1024;
+	const void* fn[kFnSlots]; // call targets
+};
+extern Ee2Ctx g_ee2Ctx;
+extern Ee2BreakState& g_ee2Break;
 
 namespace ee2
 {
