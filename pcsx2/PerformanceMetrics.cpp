@@ -31,6 +31,10 @@
 #include <unistd.h>
 #include <android/log.h>
 #include "IopThread/IopThreadVm.h"
+#include "Counters.h"
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 #include "EECycleRateSampler.h"
 // Bench telemetry: the EE thread's waits on the GS and VU1 threads, published by the CPU thread at
 // every frame end (the tally is CPU-thread owned) and read by the GS thread in Update().
@@ -710,6 +714,27 @@ void PerformanceMetrics::Update(bool gs_register_write, bool fb_blit, bool is_sk
 			g_bench_vk_images.load(std::memory_order_relaxed), g_android_affinity_mode, adpf_headroom, static_cast<unsigned long long>(s_frame_number), gpu_work, split);
 		__android_log_print(ANDROID_LOG_INFO, "ARMSX2PERF", "%s", line);
 		PerfFileAppendWindow(line);
+		{
+			// Bench (debug.armsx2.iopstat=1): the IOP thread's per-frame counters, as the OSD shows them.
+			static const bool s_iopstat = [] {
+				char v[PROP_VALUE_MAX] = {};
+				return __system_property_get("debug.armsx2.iopstat", v) > 0 && v[0] == '1';
+			}();
+			if (s_iopstat)
+			{
+				static IopThread::Stats s_prev = {};
+				static u32 s_prev_frame = 0;
+				const IopThread::Stats now = IopThread::GetStats();
+				const u32 fr = g_FrameCount;
+				const double f = fr > s_prev_frame ? static_cast<double>(fr - s_prev_frame) : 1.0;
+				__android_log_print(ANDROID_LOG_INFO, "ARMSX2IOP", "ee_event_tests/f %.0f ff_wait %.1f ff_timeout %.1f ff_interp %.1f | %s",
+					(now.ee_event_tests - s_prev.ee_event_tests) / f, (now.ee_ff_wait_loop - s_prev.ee_ff_wait_loop) / f,
+					(now.ee_ff_timeout_loop - s_prev.ee_ff_timeout_loop) / f, (now.ee_ff_interpreter - s_prev.ee_ff_interpreter) / f,
+					IopThread::OsdStatsLine().c_str());
+				s_prev = now;
+				s_prev_frame = fr;
+			}
+		}
 	}
 #endif
 
