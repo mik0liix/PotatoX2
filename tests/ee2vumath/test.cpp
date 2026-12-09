@@ -189,6 +189,15 @@ int main(int argc, char** argv)
 				const u32 en = Rand() & 15 ? 15 : Rand() & 15;
 				MockVU rv{Rand() & 0xFFFF, Rand() & 0xFFF}, vv = rv;
 				u32 rd[4] = {1, 2, 3, 4}, vd[4] = {1, 2, 3, 4};
+				if (k <= MUL)
+					for (int i = 0; i < 4; i++)
+					{
+						const EeFpuModel::Result m = k == MUL ? EeFpuModel::Mul(fs[i], ft[i]) : EeFpuModel::AddSub(fs[i], ft[i], k == SUB);
+						const Res1 s = k == MUL ? Mul1(fs[i], ft[i]) : AddSub1(fs[i], ft[i], k == SUB);
+						if (s.bits != m.bits || s.ovf != m.overflow || s.unf != m.underflow)
+							if (bad++ < 5)
+								printf("%s1 mode %d: %08x %08x ref %08x %d%d got %08x %d%d\n", kname[k], mode, fs[i], ft[i], m.bits, m.overflow, m.underflow, s.bits, s.ovf, s.unf);
+					}
 				RefOp((Kind)k, en, fs, ft, acc, rv, rd);
 				VecOp((Kind)k, en, fs, ft, acc, vv, vd);
 				if (std::memcmp(rd, vd, 16) || rv.macflag != vv.macflag || rv.statusflag != vv.statusflag)

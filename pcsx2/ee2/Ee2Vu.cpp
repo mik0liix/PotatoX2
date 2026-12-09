@@ -184,33 +184,32 @@ namespace ee2
 		}
 		// COP1 ADD.S SUB.S MUL.S: lane 0 of the same four-lane model, which
 		// gives the word and the O/U that raiseOrClearOU reports (FPU.cpp).
-		void FpuResult(const Res& r)
+		void FpuResult(const Res1& r)
 		{
 			const u32 fd = (cpuRegs.code >> 6) & 31;
-			fpuRegs.fpr[fd].SetWord(r.bits[0]);
+			fpuRegs.fpr[fd].SetWord(r.bits);
 			u32 c = fpuRegs.fprc[31] & ~(0x00008000u | 0x00004000u); // O U
-			if (r.ovf[0])
+			if (r.ovf)
 				c |= 0x00008000u | 0x00000010u; // O SO
-			else if (r.unf[0])
+			else if (r.unf)
 				c |= 0x00004000u | 0x00000008u; // U SU
 			fpuRegs.fprc[31] = c;
 		}
 
-		constexpr v4u kLane0 = {~0u, 0, 0, 0};
 
 		template <bool Sub>
 		void FpuAddSub()
 		{
 			const u32 code = cpuRegs.code;
 			const u32 fs = fpuRegs.fpr[(code >> 11) & 31].Word(), ft = fpuRegs.fpr[(code >> 16) & 31].Word();
-			FpuResult(AddSub4(Splat(fs), Splat(ft), Sub, kLane0));
+			FpuResult(AddSub1(fs, ft, Sub));
 		}
 
 		void FpuMul()
 		{
 			const u32 code = cpuRegs.code;
 			const u32 fs = fpuRegs.fpr[(code >> 11) & 31].Word(), ft = fpuRegs.fpr[(code >> 16) & 31].Word();
-			FpuResult(Mul4(Splat(fs), Splat(ft), kLane0));
+			FpuResult(Mul1(fs, ft));
 		}
 
 		// C.cond.S compares eeToDouble values: in sign-magnitude order, with

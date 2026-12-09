@@ -904,6 +904,20 @@ namespace ee2
 				armAsm->Add(RCYC, RCYC, eighths);
 		}
 
+		// Charges the main line has not folded yet at a memory access or a VU
+		// macro (set by EmitBlock around those emitters). Only their slow side
+		// can reach C that reads the count, so it folds them there and takes
+		// them back after (mod 2^32: right even when the callee consumed the
+		// count, a counter read's intUpdateCPUCycles); the main line folds them
+		// at its next flush, before any other call that reads the count.
+		u32 s_defer = 0;
+		void SlowEnter(u32 defer) { AddCycles(defer); }
+		void SlowLeave(u32 defer)
+		{
+			if (defer != 0)
+				armAsm->Sub(RCYC, RCYC, defer);
+		}
+
 		// A call into C: the cycle register goes to memory around it (the
 		// callee may charge, convert or longjmp). Guest registers are the
 		// caller's business.
@@ -1100,13 +1114,16 @@ namespace ee2
 			a64::Label* const slow = NewLabel();
 			a64::Label* const done = NewLabel();
 			const Alloc after = A;
+			const u32 defer = s_defer;
 			armAsm->Cbz(a64::w0, slow);
 			if (Off() & 1024)
 				armAsm->B(done);
 			Cold([=, &exit] {
 				armAsm->Bind(slow);
+				SlowEnter(defer);
 				EmitHandlerCallRaw(in, pc, exit);
 				ReloadOf(after);
+				SlowLeave(defer);
 				armAsm->B(done);
 			});
 			armAsm->Bind(done);
@@ -1115,11 +1132,13 @@ namespace ee2
 		// The side path of a fast path: from state `before` (what held at the
 		// branch to it), the handler, then every register of `after` (the fast
 		// path's end state) reloaded so both paths join with the same cache.
-		void EmitSlowPath(const Inst& in, u32 pc, const Alloc& before, const Alloc& after, a64::Label& exit, bool taken_slot)
+		void EmitSlowPath(const Inst& in, u32 pc, const Alloc& before, const Alloc& after, a64::Label& exit, bool taken_slot, u32 defer = 0)
 		{
+			SlowEnter(defer);
 			WriteBackOf(before);
 			EmitHandlerCallRaw(in, pc, exit, taken_slot);
 			ReloadOf(after);
+			SlowLeave(defer);
 		}
 
 		// One load or store's register side (EmitMemory): w2 = the address,
@@ -1281,6 +1300,7 @@ namespace ee2
 			if (!store && size == 16 && !fpr)
 				InvalidateGuest(rt); // clean or stale: cpuRegs has all 128 bits now
 			const Alloc after = A;
+			const u32 defer = s_defer;
 			if (Off() & 1024)
 				armAsm->B(done);
 			Cold([=, &exit] {
@@ -1291,7 +1311,7 @@ namespace ee2
 					armAsm->B(done);
 				}
 				armAsm->Bind(slow);
-				EmitSlowPath(in, pc, before, after, exit, taken_slot);
+				EmitSlowPath(in, pc, before, after, exit, taken_slot, defer);
 				armAsm->B(done);
 			});
 			armAsm->Bind(done);
@@ -1860,17 +1880,36 @@ namespace ee2
 					pc += 4;
 					continue;
 				}
+				const bool defer = !(Off() & 0x800000);
 				if (const VuMacroFn vfn = (Off() & 128) ? nullptr : LookupVuMacro(in.code))
+				{
+					if (!defer)
+					{
+						AddCycles(pending);
+						pending = 0;
+					}
+					s_defer = pending;
+					EmitVuMacro(in, pc, exit, vfn);
+					s_defer = 0;
+					pc += 4;
+					continue;
+				}
+				if (!defer)
 				{
 					AddCycles(pending);
 					pending = 0;
-					EmitVuMacro(in, pc, exit, vfn);
+				}
+				s_defer = pending;
+				const bool mem = EmitMemory(in, pc, exit);
+				s_defer = 0;
+				if (mem)
+				{
 					pc += 4;
 					continue;
 				}
 				AddCycles(pending);
 				pending = 0;
-				if (!EmitMemory(in, pc, exit) && !EmitTrapArith(in, pc, exit))
+				if (!EmitTrapArith(in, pc, exit))
 					EmitHandlerCall(in, pc, exit);
 				pc += 4;
 			}

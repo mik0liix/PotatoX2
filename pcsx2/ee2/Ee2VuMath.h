@@ -30,6 +30,7 @@
 // declared (EeFpuModel.h in the emulator).
 
 #include <cstdint>
+#include <cstring>
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -251,6 +252,83 @@ namespace Ee2VuMath
 	}
 
 	// vuProductSticky: the product stage's ZSUO in VU_STAT_UPDATE's order.
+	// The same fast lanes for one value (COP1 ADD.S SUB.S MUL.S), in plain
+	// scalar code: what Mul4/AddSub4 give on lane 0.
+	struct Res1
+	{
+		uint32_t bits;
+		bool ovf, unf;
+	};
+	static inline uint32_t Exp1(uint32_t x) { return (x >> 23) & 0xFF; }
+	static inline uint32_t Clean1(uint32_t x) { return Exp1(x) == 0 ? (x & 0x80000000u) : x; }
+	static inline bool Normal1(uint32_t r) { return Exp1(r) - 1u < 253u && (r & 0x7FFFFFFFu) != 0x00800000u; }
+	static inline uint32_t FAdd1(uint32_t a, uint32_t b)
+	{
+		float x, y;
+		std::memcpy(&x, &a, 4);
+		std::memcpy(&y, &b, 4);
+		const float z = x + y;
+		uint32_t r;
+		std::memcpy(&r, &z, 4);
+		return r;
+	}
+	static inline uint32_t FMul1(uint32_t a, uint32_t b)
+	{
+		float x, y;
+		std::memcpy(&x, &a, 4);
+		std::memcpy(&y, &b, 4);
+		const float z = x * y;
+		uint32_t r;
+		std::memcpy(&r, &z, 4);
+		return r;
+	}
+	static inline Res1 FromModel1(const EeFpuModel::Result& s) { return {s.bits, s.overflow, s.underflow}; }
+
+	static inline Res1 Mul1(uint32_t fs, uint32_t ft)
+	{
+		const uint32_t ea = Exp1(fs), eb = Exp1(ft);
+		if (__builtin_expect(ea == 255 || eb == 255, 0))
+			return FromModel1(EeFpuModel::Mul(fs, ft));
+		const uint32_t r = FMul1(Clean1(fs), Clean1(ft));
+		if (Normal1(r))
+		{
+			if (ft & 0xFFFFu) // else never short (see Mul4)
+			{
+				const uint64_t prod = static_cast<uint64_t>((fs & 0x7FFFFFu) | 0x800000u) * ((ft & 0x7FFFFFu) | 0x800000u);
+				const uint32_t mask = 0x7F8000u | (static_cast<uint32_t>(prod >> 47) << 23);
+				if (__builtin_expect((static_cast<uint32_t>(prod) & mask) == 0, 0))
+					return FromModel1(EeFpuModel::Mul(fs, ft)); // the array may come up short
+			}
+			return {r, false, false};
+		}
+		if (ea == 0 || eb == 0)
+			return {r, false, false};
+		return FromModel1(EeFpuModel::Mul(fs, ft));
+	}
+
+	static inline Res1 AddSub1(uint32_t a, uint32_t b, bool issub)
+	{
+		const int32_t diff = static_cast<int32_t>(Exp1(a)) - static_cast<int32_t>(Exp1(b));
+		uint32_t ma = a, mb = b;
+		if (diff >= 25)
+			mb &= 0x80000000u;
+		else if (diff > 1)
+			mb &= ~0u << (diff - 1);
+		if (-diff >= 25)
+			ma &= 0x80000000u;
+		else if (-diff > 1)
+			ma &= ~0u << (-diff - 1);
+		ma = Clean1(ma);
+		mb = Clean1(mb);
+		if (issub)
+			mb ^= 0x80000000u;
+		const uint32_t r = FAdd1(ma, mb);
+		const bool exact_zero = (ma ^ mb) == 0x80000000u || ((ma | mb) & 0x7FFFFFFFu) == 0;
+		if (Exp1(ma) != 255 && Exp1(mb) != 255 && (Normal1(r) || exact_zero))
+			return {r, false, false};
+		return FromModel1(EeFpuModel::AddSub(a, b, issub));
+	}
+
 	static inline v4u ProductSticky(const Res& p)
 	{
 		const v4u sign = (p.bits >> 30) & 2u;
