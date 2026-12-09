@@ -618,6 +618,11 @@ protected:
 	// Set for good once a line-class draw is handed to the back stage (MTGS thread only). Until then the back's
 	// last-executed primclass cannot be GS_LINE_CLASS (see GSFrontState::IsCoverageAlphaSupported).
 	static inline bool s_line_draw_pushed = false;
+	// Whether the back's last-executed primclass may be GS_LINE_CLASS now (MTGS thread only). Set when a line-class
+	// draw is handed to the back; cleared when the front, right after a drain, sees the back's class is not LINE.
+	// Only a line-class draw can make the class LINE (DrawRecordTail's m_vt.Update with the draw's own PRIM, or a
+	// burst memo of a draw whose PRIM word matched in full; the HW renderer only rewrites it to GS_SPRITE_CLASS).
+	static inline bool s_line_class_possible = false;
 	static inline u64 s_line_draw_frame = 0; // bench: frame of the first line draw
 	void CalcAlphaMinMax(const int tex_min, const int tex_max);
 	void CorrectATEAlphaMinMax(const u32 atst, const int aref);

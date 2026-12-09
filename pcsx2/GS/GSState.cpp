@@ -402,7 +402,7 @@ bool GSFrontState::IsCoverageAlphaSupported()
 	// (DrawRecordTail's m_vt.Update) or from a burst memo of one (also a line draw first); the HW renderer
 	// only ever rewrites it to GS_SPRITE_CLASS. So until a line draw has been handed to the back, it is false.
 	// GoW2 draws no lines: ~245 drains a second, ~4 ms a frame of the MTGS thread waiting on an RG405M.
-	if (!s_line_draw_pushed && GSStageStats::CovFast() && GSIsHardwareRenderer() && !g_gs_device->Features().aa1)
+	if (!s_line_class_possible && GSStageStats::CovFast() && GSIsHardwareRenderer() && !g_gs_device->Features().aa1)
 	{
 		GSStageStats::cov_fast++;
 		return false;
@@ -412,6 +412,7 @@ bool GSFrontState::IsCoverageAlphaSupported()
 	if (s_n != m_cov_epoch || alpha != m_cov_alpha)
 	{
 		DrainBackQueue();
+		s_line_class_possible = m_back->m_vt.m_primclass == GS_LINE_CLASS; // drained: this is the back's class
 		m_cov_epoch = s_n;
 		m_cov_alpha = alpha;
 		GSStageStats::cov_n++;
@@ -449,6 +450,7 @@ void GSFrontState::MirrorPostVsyncState()
 	// what a single object would have.
 	m_scanmask_used = m_back->m_scanmask_used;
 	s_n = m_back->s_n;
+	s_line_class_possible = m_back->m_vt.m_primclass == GS_LINE_CLASS; // drained here as well
 }
 
 std::string GSState::GetDrawDumpPath(const char* format, ...)
@@ -4311,6 +4313,8 @@ void GSState::FlushPrim()
 		m_vertex->maxcount = fresh_maxcount;
 		m_index->buff = fresh_ibuff;
 
+		if (GSUtil::GetPrimClass(PRIM->PRIM) == GS_LINE_CLASS)
+			s_line_class_possible = true;
 		if (GSUtil::GetPrimClass(PRIM->PRIM) == GS_LINE_CLASS && !s_line_draw_pushed)
 		{
 			s_line_draw_pushed = true;
