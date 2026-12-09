@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
 // SPDX-License-Identifier: GPL-3.0+
 
+#include "ee2/Ee2.h"
 #include "Common.h"
 #include "R5900OpcodeTables.h"
 #include "R5900IssueModel.h"
@@ -52,8 +53,22 @@ void intIssueLikelyNotTaken()
 	intIssueEndPath(R5900::Issue::Exit::LikelyNotTaken);
 }
 
+// EE2 (ee2/Ee2.cpp) runs straight-line code with this file's issue state left
+// empty and the path's charges worked out when the block was built. While it
+// runs an instruction it arms the charge for breaking the path there, which an
+// exception (cpuException -> here) adds instead of the empty state's.
+bool g_ee2BreakArmed = false;
+u32 g_ee2BreakCharge = 0;
+
 void intIssuePathBreak()
 {
+	if (g_ee2BreakArmed)
+	{
+		g_ee2BreakArmed = false;
+		cpuBlockCycles += g_ee2BreakCharge;
+		R5900::Issue::Reset(s_issue);
+		return;
+	}
 	intIssueEndPath(R5900::Issue::Exit::None);
 }
 static std::string disOut;
@@ -313,6 +328,22 @@ static void execI()
 	if (ee_divtrace::g_enabled.load(std::memory_order_relaxed))
 		ee_divtrace::RecordSample(cpuRegs.pc);
 #endif
+}
+
+// EE2's view of the engine state it shares with the interpreter.
+u32& intBlockCyclesRef()
+{
+	return cpuBlockCycles;
+}
+
+R5900::Issue::State& intIssueStateRef()
+{
+	return s_issue;
+}
+
+void intExecOneForEE2()
+{
+	execI();
 }
 
 static bool execCachedI(u32 pc, u32 code, const OPCODE& opcode)
@@ -685,6 +716,8 @@ static void intReset()
 	cpuRegs.branch = 0;
 	branch2 = 0;
 	NoJITImprovements::ResetEEBlockCache();
+	if (ee2::Enabled())
+		ee2::Reset();
 }
 
 // The event test instance for the IOP thread mode in effect. The interpreter reaches it through this
@@ -790,6 +823,8 @@ static void intExecute()
 		}
 		else
 		{
+			if (ee2::Enabled())
+				ee2::RunLoop();
 			while (true)
 			{
 				if (!NoJITImprovements::ExecuteEEBlock(cpuRegs.pc, execCachedI))
@@ -814,11 +849,15 @@ static void intStep()
 
 static void intClear(u32 Addr, u32 Size)
 {
+	if (ee2::Enabled())
+		ee2::Clear(Addr, Size);
 	NoJITImprovements::InvalidateEEBlockCache(Addr, Size);
 }
 
 static void intShutdown() {
 	NoJITImprovements::ResetEEBlockCache();
+	if (ee2::Enabled())
+		ee2::Reset();
 }
 
 R5900cpu intCpu =

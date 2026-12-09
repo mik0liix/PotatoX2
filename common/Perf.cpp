@@ -99,6 +99,28 @@ namespace Perf
 			__system_property_get("debug.armsx2.jitcode", value);
 			return std::string(",") + value + ",";
 		}();
+		// Bench: every block whose symbol starts with debug.armsx2.jitcodeall appended to files/jit-all.bin as
+		// records {u64 addr, u32 size, u32 name_len, name, code}.
+		static const std::string s_all_prefix = [] {
+			char value[PROP_VALUE_MAX] = {};
+			__system_property_get("debug.armsx2.jitcodeall", value);
+			return std::string(value);
+		}();
+		if (!s_all_prefix.empty() && std::strncmp(symbol, s_all_prefix.c_str(), s_all_prefix.size()) == 0)
+		{
+			static std::FILE* s_all = std::fopen("/sdcard/Android/data/com.armsx2/files/jit-all.bin", "wb");
+			if (s_all)
+			{
+				const u64 addr = static_cast<u64>(reinterpret_cast<uintptr_t>(ptr));
+				const u32 sz = static_cast<u32>(size), nl = static_cast<u32>(std::strlen(symbol));
+				std::fwrite(&addr, 8, 1, s_all);
+				std::fwrite(&sz, 4, 1, s_all);
+				std::fwrite(&nl, 4, 1, s_all);
+				std::fwrite(symbol, 1, nl, s_all);
+				std::fwrite(ptr, 1, size, s_all);
+				std::fflush(s_all);
+			}
+		}
 		if (s_dump.size() > 2 && s_dump.find(std::string(",") + symbol + ",") != std::string::npos)
 		{
 			char path[256];

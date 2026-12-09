@@ -100,6 +100,7 @@ set(pcsx2Sources
 	LayeredSettingsInterface.cpp
 	INISettingsInterface.cpp
 	Interpreter.cpp
+	ee2/Ee2.cpp
 	IopBios.cpp
 	IopCounters.cpp
 	IopDma.cpp

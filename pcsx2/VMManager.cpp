@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
 // SPDX-License-Identifier: GPL-3.0+
 
+#include "ee2/Ee2.h"
 #include "GS/GSLittleStage.h"
 #include "Achievements.h"
 #include "Arcade/AcGameFile.h"
@@ -3775,7 +3776,8 @@ void VMManager::UpdateCPUImplementations()
 		return;
 	}
 
-	Cpu = CHECK_EEREC ? &recCpu : &intCpu;
+	// EE2 runs inside the interpreter's provider (ee2/Ee2.h).
+	Cpu = (CHECK_EEREC && !ee2::Enabled() && !ee2::BenchForceInterpreter()) ? &recCpu : &intCpu;
 	psxCpu = CHECK_IOPREC ? &psxRec : &psxInt;
 
 	CpuVU0 = EmuConfig.Cpu.Recompiler.EnableVU0 ? static_cast<BaseVUmicroCPU*>(&CpuMicroVU0) : static_cast<BaseVUmicroCPU*>(&CpuIntVU0);
