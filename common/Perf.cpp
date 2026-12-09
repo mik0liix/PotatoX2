@@ -92,6 +92,24 @@ namespace Perf
 
 		std::fprintf(s_map_file, "%" PRIx64 " %zx %s\n", static_cast<u64>(reinterpret_cast<uintptr_t>(ptr)), size, symbol);
 		std::fflush(s_map_file);
+#ifdef __ANDROID__
+		// Bench: the code bytes of the blocks named in debug.armsx2.jitcode (comma list of symbols), to files/jit-<sym>.bin.
+		static const std::string s_dump = [] {
+			char value[PROP_VALUE_MAX] = {};
+			__system_property_get("debug.armsx2.jitcode", value);
+			return std::string(",") + value + ",";
+		}();
+		if (s_dump.size() > 2 && s_dump.find(std::string(",") + symbol + ",") != std::string::npos)
+		{
+			char path[256];
+			snprintf(path, std::size(path), "/sdcard/Android/data/com.armsx2/files/jit-%s.bin", symbol);
+			if (std::FILE* fp = std::fopen(path, "wb"))
+			{
+				std::fwrite(ptr, 1, size, fp);
+				std::fclose(fp);
+			}
+		}
+#endif
 	}
 #elif defined(__linux__) && defined(ProfileWithPerfJitDump)
 	enum : u32
