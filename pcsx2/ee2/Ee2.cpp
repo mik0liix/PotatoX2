@@ -14,6 +14,8 @@
 #include "EECycleRate.h"
 
 #include <atomic>
+#include <deque>
+#include <functional>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -857,6 +859,20 @@ namespace ee2
 			armAsm->Ldr(RCYC, a64::MemOperand(RCYCLES));
 		}
 
+		// Cold code: side paths (handler fallbacks) go after the block's main
+		// line, so the hot path stays dense in the instruction cache. Their
+		// labels must outlive the emitter's frame.
+		std::deque<a64::Label> s_labels;
+		std::vector<std::function<void()>> s_cold;
+		a64::Label* NewLabel() { return &s_labels.emplace_back(); }
+		void Cold(std::function<void()> f)
+		{
+			if (Off() & 1024)
+				f(); // bisect: in line (the caller has branched round it)
+			else
+				s_cold.push_back(std::move(f));
+		}
+
 		void StorePC(u32 pc)
 		{
 			armAsm->Mov(a64::w0, pc);
@@ -1028,11 +1044,21 @@ namespace ee2
 			InvalidateCallerSaved();
 			if ((in.code >> 26) == 0x12 && !((in.code >> 25) & 1))
 				InvalidateGuest((in.code >> 16) & 31); // QMFC2 CFC2 write rt
-			a64::Label done;
-			armAsm->Cbnz(a64::w0, &done);
-			EmitHandlerCallRaw(in, pc, exit);
-			InvalidateAll();
-			armAsm->Bind(&done);
+			// Declined: the handler, with nothing dirty (all written back above)
+			// and every cached register reloaded, so both paths join as one.
+			a64::Label* const slow = NewLabel();
+			a64::Label* const done = NewLabel();
+			const Alloc after = A;
+			armAsm->Cbz(a64::w0, slow);
+			if (Off() & 1024)
+				armAsm->B(done);
+			Cold([=, &exit] {
+				armAsm->Bind(slow);
+				EmitHandlerCallRaw(in, pc, exit);
+				ReloadOf(after);
+				armAsm->B(done);
+			});
+			armAsm->Bind(done);
 		}
 
 		// The side path of a fast path: from state `before` (what held at the
@@ -1101,18 +1127,19 @@ namespace ee2
 				armAsm->Mov(addr, base.W());
 			const Alloc before = A;
 
-			a64::Label slow, done;
+			a64::Label* const slow = NewLabel();
+			a64::Label* const done = NewLabel();
 			if (size == 16)
 				armAsm->And(addr, addr, ~15u);
 			else if (size > 1)
 			{
 				armAsm->Tst(addr, size - 1);
-				armAsm->B(a64::ne, &slow);
+				armAsm->B(a64::ne, slow);
 			}
 			armAsm->Lsr(a64::w4, addr, 12);
 			armAsm->Ldr(host, a64::MemOperand(RVMAP, a64::x4, a64::LSL, 3));
 			armAsm->Add(host, host, a64::Operand(addr, a64::UXTW));
-			armAsm->Tbnz(host, 63, &slow);
+			armAsm->Tbnz(host, 63, slow);
 			const a64::MemOperand mem(host);
 			if (fpr)
 			{
@@ -1157,10 +1184,14 @@ namespace ee2
 				}
 			}
 			const Alloc after = A;
-			armAsm->B(&done);
-			armAsm->Bind(&slow);
-			EmitSlowPath(in, pc, before, after, exit, taken_slot);
-			armAsm->Bind(&done);
+			if (Off() & 1024)
+				armAsm->B(done);
+			Cold([=, &exit] {
+				armAsm->Bind(slow);
+				EmitSlowPath(in, pc, before, after, exit, taken_slot);
+				armAsm->B(done);
+			});
+			armAsm->Bind(done);
 			return true;
 		}
 
@@ -1196,7 +1227,8 @@ namespace ee2
 			const a64::Register s = Read(rs, a64::x0);
 			const a64::Register t = use_imm ? a64::x1 : Read(rt, a64::x1);
 			const Alloc before = A;
-			a64::Label slow, done;
+			a64::Label* const slow = NewLabel();
+			a64::Label* const done = NewLabel();
 			if (use_imm)
 				armAsm->Mov(a64::x1, imm);
 			if (wide)
@@ -1219,7 +1251,7 @@ namespace ee2
 				else
 					armAsm->Adds(a64::w0, s.W(), t.W());
 			}
-			armAsm->B(a64::vs, &slow);
+			armAsm->B(a64::vs, slow);
 			if (dst != 0)
 			{
 				const a64::Register d = Write(dst);
@@ -1229,10 +1261,14 @@ namespace ee2
 					armAsm->Sxtw(d, a64::w0);
 			}
 			const Alloc after = A;
-			armAsm->B(&done);
-			armAsm->Bind(&slow);
-			EmitSlowPath(in, pc, before, after, exit, taken_slot);
-			armAsm->Bind(&done);
+			if (Off() & 1024)
+				armAsm->B(done);
+			Cold([=, &exit] {
+				armAsm->Bind(slow);
+				EmitSlowPath(in, pc, before, after, exit, taken_slot);
+				armAsm->B(done);
+			});
+			armAsm->Bind(done);
 			return true;
 		}
 
@@ -1307,12 +1343,70 @@ namespace ee2
 		// The block being emitted: its start, for a loop back onto it.
 		a64::Label* s_entry = nullptr;
 		u32 s_entry_pc = 0;
+		// A countdown loop onto itself (ADDIU r, r, -1, NOPs, BNE r, zero with
+		// a NOP slot): its register, else -1, and the cycles one turn adds.
+		int s_spin_reg = -1;
+		u32 s_spin_cycles = 0;
+
+		void FindSpin(const Block& b)
+		{
+			s_spin_reg = -1;
+			const Block::Plan& p = b.plan;
+			if (Off() & 2048 || !s_entry || b.end != End::Branch || !p.native || p.reg_jump || p.likely || p.fcc ||
+				p.link != 0 || p.target != b.start || p.slot_code != 0 || p.cond != static_cast<u8>(a64::ne) ||
+				(p.cmp_rt && p.rt != 0))
+				return;
+			int reg = -1;
+			u32 e = b.branch_eighths + p.slot_eighths + p.taken_end;
+			for (const Inst& in : b.insts)
+			{
+				e += in.eighths;
+				if (in.code == 0)
+					continue;
+				const u32 rs = (in.code >> 21) & 31, rt = (in.code >> 16) & 31;
+				if (reg >= 0 || (in.code >> 26) != 0x09 || (in.code & 0xFFFF) != 0xFFFF || rs != rt || rt == 0)
+					return;
+				reg = static_cast<int>(rt);
+			}
+			if (reg < 0 || static_cast<u32>(reg) != p.rs || e < 8 || (e & 7) != 0)
+				return;
+			// Each turn: c (< 8) + e eighths convert to e / 8 cycles, c unchanged;
+			// the wait-loop repeat adds its 1.
+			s_spin_reg = reg;
+			s_spin_cycles = e / 8 + (EmuConfig.Speedhacks.WaitLoop ? 1u : 0u);
+		}
+
+		// After a turn of the spin loop that found no event due (x2 = cycle):
+		// the turns before the next due check or the last turn, done at once,
+		// so the next turn runs exactly as the k-th one would have.
+		void EmitSpinSkip()
+		{
+			const u32 r = static_cast<u32>(s_spin_reg);
+			a64::Label none;
+			armAsm->Ldr(a64::x3, a64::MemOperand(RSTATE, kOffNextEvent));
+			armAsm->Sub(a64::x3, a64::x3, a64::x2);
+			armAsm->Sub(a64::x3, a64::x3, 1);          // > 0 - 1: turn j is safe while j * D < next - cycle
+			armAsm->Mov(a64::x4, s_spin_cycles);
+			armAsm->Udiv(a64::x3, a64::x3, a64::x4);   // turns before one could be due
+			armAsm->Ldr(a64::w5, Gpr(r));
+			armAsm->Sub(a64::w6, a64::w5, 1);          // turns before the last (r != 0 here)
+			armAsm->Cmp(a64::x3, a64::x6);
+			armAsm->Csel(a64::x3, a64::x3, a64::x6, a64::lo);
+			armAsm->Cbz(a64::x3, &none);
+			armAsm->Sub(a64::w5, a64::w5, a64::w3);
+			armAsm->Sxtw(a64::x5, a64::w5);
+			armAsm->Str(a64::x5, Gpr(r));
+			armAsm->Madd(a64::x2, a64::x3, a64::x4, a64::x2);
+			armAsm->Str(a64::x2, a64::MemOperand(RSTATE, kOffCycle));
+			armAsm->Bind(&none);
+		}
 
 		void EmitTakenTail(const Block::Plan& p, u32 bpc)
 		{
 			const u32 pc_after = bpc + 8;
 			const bool waitloop = EmuConfig.Speedhacks.WaitLoop;
-			a64::Label slow, done_update, no_event;
+			a64::Label* const slow = NewLabel();
+			a64::Label no_event;
 			if (p.reg_jump)
 				armAsm->Mov(a64::w1, a64::w23);
 			else
@@ -1328,7 +1422,7 @@ namespace ee2
 			}
 			armMoveAddressToReg(a64::x4, EECycleRate::EffectivePtr());
 			armAsm->Ldrsb(a64::w0, a64::MemOperand(a64::x4));
-			armAsm->Cbnz(a64::w0, &slow);
+			armAsm->Cbnz(a64::w0,  slow);
 			armMoveAddressToReg(a64::x4, intEE2LastBranchToPtr());
 			if (waitloop)
 			{
@@ -1346,10 +1440,10 @@ namespace ee2
 					armAsm->Mov(a64::w0, pc_after);
 					armAsm->Sub(a64::w0, a64::w0, a64::w1);
 					armAsm->Cmp(a64::w0, 4 * 10);
-					armAsm->B(a64::lo, &slow);
+					armAsm->B(a64::lo,  slow);
 					armAsm->Mov(a64::w0, 0x81fc0);
 					armAsm->Cmp(a64::w1, a64::w0);
-					armAsm->B(a64::eq, &slow);
+					armAsm->B(a64::eq,  slow);
 					armAsm->Bind(&not_repeat);
 				}
 			}
@@ -1365,6 +1459,8 @@ namespace ee2
 				EmitEventDueCheck(no_event);
 				armAsm->B(&due);
 				armAsm->Bind(&no_event);
+				if (s_spin_reg >= 0)
+					EmitSpinSkip();
 				armMoveAddressToReg(a64::x1, &s_pending_any);
 				armAsm->Ldrb(a64::w0, a64::MemOperand(a64::x1));
 				armAsm->Cbnz(a64::w0, &to_dispatch);
@@ -1382,10 +1478,12 @@ namespace ee2
 				JumpTo(s_dispatch);
 			}
 
-			armAsm->Bind(&slow);
-			armAsm->Mov(a64::w0, a64::w1);
-			CallC(reinterpret_cast<const void*>(&intEE2TakenBranch));
-			JumpTo(s_dispatch);
+			Cold([slow] {
+				armAsm->Bind(slow);
+				armAsm->Mov(a64::w0, a64::w1);
+				CallC(reinterpret_cast<const void*>(&intEE2TakenBranch));
+				JumpTo(s_dispatch);
+			});
 		}
 
 		// The path's branch and delay slot with the interpreter's semantics
@@ -1529,8 +1627,9 @@ namespace ee2
 			AllocReset();
 			a64::Label entry;
 			armAsm->Bind(&entry);
-			s_entry = (Off() & 512) ? nullptr : &entry;
+			s_entry = (Off() & 512) || b.manual ? nullptr : &entry; // manual: words checked at every entry
 			s_entry_pc = b.start;
+			FindSpin(b);
 
 			a64::Label exit;
 			u32 pending = 0;
@@ -1589,8 +1688,12 @@ namespace ee2
 			}
 			armAsm->Bind(&exit);
 			JumpTo(s_exit);
+			for (const auto& f : s_cold)
+				f();
+			s_cold.clear();
 
 			s_code_ptr = armEndBlock();
+			s_labels.clear();
 			armSetAsmPtr(nullptr, 0, nullptr);
 			s_entry = nullptr;
 			b.code = start;
