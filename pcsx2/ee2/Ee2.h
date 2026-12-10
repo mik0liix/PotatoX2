@@ -46,8 +46,18 @@ struct Ee2Ctx
 	u8 pad[6];
 	void* cache;              // EE2's dispatch cache
 	void* fpu;                // &fpuRegs
+	void* vu0;                // &VU0
+	void* vmapp;              // &vtlbdata.vmap
+	u32 jump_to;              // a register jump's target across its delay slot
+	alignas(16) s32 vshift[4]; // {3, 2, 1, 0}: a lane's flag nibble to its MAC position
+	alignas(16) u32 venmask[16][4]; // an FMAC's dest field (x = bit 3) as lane masks
 	static constexpr u32 kFnSlots = 1024;
 	const void* fn[kFnSlots]; // call targets
+	// The in-line VU0 FMAC's rare lanes (VuFmacFix): in fs, ft (broadcast),
+	// ACC; out the result words, each lane's flag nibble and product sticky.
+	alignas(16) u32 vtmp[6][4];
+	alignas(16) u32 vsave[16][4]; // v16-v31 across that call
+	u64 xsave[4];                 // x5-x8 across that call
 };
 extern Ee2Ctx g_ee2Ctx;
 extern Ee2BreakState& g_ee2Break;
@@ -99,4 +109,15 @@ namespace ee2
 	typedef void EE2_KEEPREGS FpuFastFnT();
 	using FpuFastFn = FpuFastFnT*;
 	FpuFastFn LookupFpuFast(u32 code);
+
+	// A VU0 macro FMAC (COP2 ADD/SUB/MUL/MADD/MSUB in any form) decoded:
+	// kind 0 ADD 1 SUB 2 MUL 3 MADD 4 MSUB; src 0-3 a broadcast lane of ft,
+	// 4 the whole ft, 5 I, 6 Q; to_acc for the ACC-destination forms.
+	bool DecodeFmac(u32 code, int& kind, int& src, bool& to_acc);
+	// The in-line FMAC's rare lanes, exactly: g_ee2Ctx.vtmp in and out.
+	void EE2_KEEPREGS VuFmacFix(u32 code);
+	// VU0 run up to the EE's cycle (vu0Sync's catch-up), for a busy LQC2/SQC2.
+	void VuCatchUp();
+	// A handler run behind a register-keeping call (the JIT keeps its state).
+	void EE2_KEEPREGS KeepRun(void (*fn)());
 } // namespace ee2

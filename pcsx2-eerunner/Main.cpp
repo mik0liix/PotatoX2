@@ -5591,6 +5591,12 @@ static int RunLiveRun()
 #endif
 	s_liverun_first_frame = g_FrameCount;
 
+	// Code regions, for naming symbol-less host code in a profile.
+	std::fprintf(stderr, "REGIONS EErec=%p-%p IOPrec=%p-%p VU0rec=%p-%p VU1rec=%p-%p VIFrec=%p-%p EE2rec=%p-%p\n",
+		SysMemory::GetEERec(), SysMemory::GetEERecEnd(), SysMemory::GetIOPRec(), SysMemory::GetIOPRecEnd(),
+		SysMemory::GetVU0Rec(), SysMemory::GetVU0RecEnd(), SysMemory::GetVU1Rec(), SysMemory::GetVU1RecEnd(),
+		SysMemory::GetVIFUnpackRec(), SysMemory::GetVIFUnpackRecEnd(), SysMemory::GetEE2Rec(), SysMemory::GetEE2RecEnd());
+
 	Console.WriteLn(fmt::format(
 		"LIVERUN: EE={}, VU0={}, VU1={}, MTVU={}, real GS — running up to {} frames (10s no-progress watchdog)...",
 		EmuConfig.Cpu.Recompiler.EnableEE ? "jit" : "interp",
@@ -5613,7 +5619,12 @@ static int RunLiveRun()
 				stalled = 0;
 				continue;
 			}
-			if (++stalled < 20) // 20 * 500ms = ~10s of no frame progress
+			// 20 * 500ms = ~10s of no frame progress; EERUNNER_WEDGE_SECS for slow hosts (an emulated CPU).
+			static const int s_stall_ticks = [] {
+				const char* e = std::getenv("EERUNNER_WEDGE_SECS");
+				return (e && std::atoi(e) > 0) ? std::atoi(e) * 2 : 20;
+			}();
+			if (++stalled < s_stall_ticks)
 				continue;
 
 			// Wedged: the EE has not finished a frame in ~10s. Sample the live EE PC

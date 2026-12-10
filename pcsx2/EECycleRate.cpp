@@ -87,6 +87,7 @@ bool EECycleRate::ApplyEffective(s8 selector, const char* reason)
 
 	const s8 old = s_effective;
 	s_effective = selector;
+	g_ee2Ctx.pending.store(true, std::memory_order_release); // EE2 leaves for its run loop, which recompiles for the new rate
 	s_transitions++;
 
 	// The EE recompiler bakes the selector into charge immediates that can be

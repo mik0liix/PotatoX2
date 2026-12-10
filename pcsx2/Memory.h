@@ -86,12 +86,12 @@ namespace HostMemoryMap
 	static constexpr u32 SWrecOffset = VIFUnpackRecOffset + VIFUnpackRecSize;
 	static constexpr u32 SWrecSize = 0x04000000;
 
-	// EE2 code cache area (32mb, ee2/Ee2.cpp)
+	// EE2 code cache area (64mb, ee2/Ee2.cpp)
 	static constexpr u32 EE2recOffset = SWrecOffset + SWrecSize;
-	static constexpr u32 EE2recSize = 0x02000000;
+	static constexpr u32 EE2recSize = 0x04000000;
 
 	// Overall size.
-	static constexpr u32 CodeSize = EE2recOffset + EE2recSize; // 337 mb
+	static constexpr u32 CodeSize = EE2recOffset + EE2recSize; // 369 mb
 } // namespace HostMemoryMap
 
 

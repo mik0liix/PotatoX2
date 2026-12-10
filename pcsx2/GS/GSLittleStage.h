@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <atomic>
+
 #include "common/Pcsx2Types.h"
 
 #include <bit>
@@ -28,8 +30,14 @@
 // core (the RG405M says 2002000 on all eight) while capacity is 1024 big, 544 little.
 namespace GSLittleStage
 {
+	/// The core the GS back stage last woke on (-1 unknown): other little-core work keeps off it.
+	inline std::atomic<int> g_back_cpu{-1};
+
 	/// The little cores to run the GS back stage on, or 0 when there are four or more faster cores, fewer than
 	/// four little ones, all cores alike, or the layout cannot be read. debug.armsx2.gsstage=0 turns it off (Android), =1 forces it.
+	/// The slowest cluster whatever its size (set by Mask(); 0 when all cores are alike or unknown).
+	inline u64 s_little_any = 0;
+
 	inline u64 Mask()
 	{
 #if defined(__ANDROID__)
@@ -67,6 +75,7 @@ namespace GSLittleStage
 				else
 					faster |= u64{1} << i;
 			}
+			s_little_any = little;
 			const bool fits = std::popcount(faster) <= 3 && std::popcount(little) >= 4;
 			return (fits || (have_prop && v[0] == '1')) ? little : u64{0};
 		}();
@@ -74,5 +83,12 @@ namespace GSLittleStage
 #else
 		return 0;
 #endif
+	}
+	/// The little cores EE2's block builders may use: the slowest cluster when it has three or
+	/// more cores, whatever the faster ones (unlike Mask(), GS back's rule); 0 otherwise.
+	inline u64 BuilderMask()
+	{
+		Mask();
+		return std::popcount(s_little_any) >= 3 ? s_little_any : u64{0};
 	}
 } // namespace GSLittleStage

@@ -66,6 +66,9 @@ namespace Perf
 #ifdef __ANDROID__
 		static const bool s_enabled = [] {
 			char value[PROP_VALUE_MAX] = {};
+			// DEBUG_ARMSX2_PERFMAP=1 for the headless runner under qemu, where there are no properties.
+			if (const char* e = std::getenv("DEBUG_ARMSX2_PERFMAP"))
+				return e[0] == '1';
 			return __system_property_get("debug.armsx2.perfmap", value) > 0 && value[0] == '1';
 		}();
 		if (!s_enabled)

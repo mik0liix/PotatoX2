@@ -1084,6 +1084,9 @@ void GSState::BackThreadLoop()
 
 		if (m_back_thread_exit.load(std::memory_order_acquire))
 			break;
+#if defined(__linux__)
+		GSLittleStage::g_back_cpu.store(sched_getcpu(), std::memory_order_relaxed);
+#endif
 
 		while (GSBackQueue::RecordSlot* slot = m_chan->ring.Peek())
 		{

@@ -14,6 +14,7 @@
 
 #include "DebugTools/Breakpoints.h"
 
+#include <atomic>
 #include "common/FastJmp.h"
 
 #include <float.h>
@@ -73,6 +74,10 @@ void intIssuePathBreak()
 }
 static std::string disOut;
 static bool intExitExecution = false;
+// An exit asked from another thread (the Android pause/stop JNI calls Cpu->ExitExecution from
+// the UI thread): only this flag, taken at the next event test on the CPU thread. Jumping to
+// intJmpBuf there would run that thread on the CPU thread's stack (EE2 runs under this cpu).
+static std::atomic<bool> intExitRequested{false};
 static fastjmp_buf intJmpBuf;
 static u32& intLastBranchTo = g_ee2Ctx.last_branch_to;
 
@@ -766,7 +771,7 @@ void intEventTest()
 	// Perform counters, ints, and IOP updates:
 	g_intEventTestShared();
 
-	if (intExitExecution)
+	if (intExitExecution || intExitRequested.exchange(false, std::memory_order_acquire))
 	{
 		intExitExecution = false;
 		if (CHECK_EEREC)
@@ -777,6 +782,11 @@ void intEventTest()
 
 static void intSafeExitExecution()
 {
+	if (!VMManager::Internal::IsOnCPUThread())
+	{
+		intExitRequested.store(true, std::memory_order_release);
+		return;
+	}
 	// If we're currently processing events, we can't safely jump out of the interpreter here, because we'll
 	// leave things in an inconsistent state. So instead, we flag it for exiting once cpuEventTest() returns.
 	if (eeEventTestIsActive)
@@ -859,7 +869,9 @@ static void intExecute()
 		}
 		else
 		{
-			if (ee2::Enabled())
+			// EE2 runs where the EE recompiler is on (always, in the app); with it off,
+			// as in the headless runner's interpreter passes, this stays the interpreter.
+			if (ee2::Enabled() && EmuConfig.Cpu.Recompiler.EnableEE)
 				ee2::RunLoop();
 			while (true)
 			{
@@ -886,7 +898,13 @@ static void intStep()
 static void intClear(u32 Addr, u32 Size)
 {
 	if (ee2::Enabled())
+	{
+		// The interpreter's block cache is not run under EE2, and it checks a
+		// block's words against memory before each run anyway: no probing here
+		// (a page's clear probed a thousand slots).
 		ee2::Clear(Addr, Size);
+		return;
+	}
 	NoJITImprovements::InvalidateEEBlockCache(Addr, Size);
 }
 

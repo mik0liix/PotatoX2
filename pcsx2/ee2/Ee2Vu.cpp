@@ -13,6 +13,7 @@
 // _vu0FinishMicro), which moves the EE's cycle count. That case is left to
 // it: the function returns false and the JIT calls the interpreter's handler.
 
+#include "../VUmicro.h"
 #include "ee2/Ee2.h"
 
 #include "Common.h"
@@ -33,7 +34,7 @@ namespace ee2
 		using namespace Ee2VuMath;
 
 		enum Kind { kAdd, kSub, kMul, kMAdd, kMSub };
-		enum Src { kX, kY, kZ, kW, kVec, kI, kQ };
+		enum Src { kX, kY, kZ, kW, kVec, kI, kQ, kOp }; // kOp: OPMULA/OPMSUB's rotated operands
 
 		template <Kind K, Src S, bool ToAcc>
 		EE2_KEEPREGS bool VuMacro(u32 code)
@@ -275,5 +276,104 @@ namespace ee2
 			return funct < 0x30 ? s_fd.fn[funct] : nullptr;
 		const u32 idx = (code & 3) | ((code >> 4) & 0x7C);
 		return idx < 0x30 ? s_acc.fn[idx] : nullptr;
+	}
+
+	bool DecodeFmac(u32 code, int& kind, int& src, bool& to_acc)
+	{
+		if ((code >> 26) != 0x12 || !((code >> 25) & 1))
+			return false;
+		const u32 funct = code & 63;
+		u32 idx;
+		if (funct < 0x30)
+			idx = funct, to_acc = false;
+		else if (funct >= 0x3C)
+			idx = (code & 3) | ((code >> 4) & 0x7C), to_acc = true;
+		else
+			return false;
+		// The rows of Table above.
+		if (idx < 0x10)
+		{
+			static constexpr int k[4] = {kAdd, kSub, kMAdd, kMSub};
+			kind = k[idx >> 2];
+			src = static_cast<int>(idx & 3);
+			return true;
+		}
+		if (idx >= 0x18 && idx <= 0x1B)
+		{
+			kind = kMul;
+			src = static_cast<int>(idx & 3);
+			return true;
+		}
+		switch (idx)
+		{
+			case 0x1C: kind = kMul; src = kQ; return true;
+			case 0x1E: kind = kMul; src = kI; return true;
+			case 0x20: kind = kAdd; src = kQ; return true;
+			case 0x21: kind = kMAdd; src = kQ; return true;
+			case 0x22: kind = kAdd; src = kI; return true;
+			case 0x23: kind = kMAdd; src = kI; return true;
+			case 0x24: kind = kSub; src = kQ; return true;
+			case 0x25: kind = kMSub; src = kQ; return true;
+			case 0x26: kind = kSub; src = kI; return true;
+			case 0x27: kind = kMSub; src = kI; return true;
+			case 0x28: kind = kAdd; src = kVec; return true;
+			case 0x29: kind = kMAdd; src = kVec; return true;
+			case 0x2A: kind = kMul; src = kVec; return true;
+			case 0x2C: kind = kSub; src = kVec; return true;
+			case 0x2D: kind = kMSub; src = kVec; return true;
+			case 0x2E: kind = to_acc ? kMul : kMSub; src = kOp; return true; // OPMULA, OPMSUB
+			default: return false;
+		}
+	}
+
+	// The whole operation again through the model's four-lane form, for the
+	// in-line code whose quick test found a lane it cannot vouch for. Gives
+	// what that code gives on its common path: the words to store (overflow
+	// saturated), each lane's flags as nibbles at bits 0 (Z) 4 (S) 8 (U) 12 (O),
+	// and the product sticky in the same layout (MADD/MSUB, else 0).
+	void EE2_KEEPREGS KeepRun(void (*fn)())
+	{
+		fn();
+	}
+
+	void VuCatchUp()
+	{
+		if (!(VU0.VI[REG_VPU_STAT].UL & 1))
+			return;
+		const s64 behind = static_cast<s64>(cpuRegs.cycle - VU0.cycle);
+		if (behind >= 0)
+			CpuVU0->Execute(static_cast<s32>(behind));
+	}
+
+	void EE2_KEEPREGS VuFmacFix(u32 code)
+	{
+		int kind = 0, src = 0;
+		bool to_acc = false;
+		DecodeFmac(code, kind, src, to_acc);
+		auto& t = g_ee2Ctx.vtmp;
+		v4u a, b, acc;
+		std::memcpy(&a, t[0], 16);
+		std::memcpy(&b, t[1], 16);
+		std::memcpy(&acc, t[2], 16);
+		const v4u en = (v4u)((Splat((code >> 21) & 15) & v4u{8, 4, 2, 1}) != 0u);
+		v4u sticky = Splat(0);
+		Res r;
+		if (kind == kAdd || kind == kSub)
+			r = AddSub4(a, b, kind == kSub, en);
+		else if (kind == kMul)
+			r = Mul4(a, b, en);
+		else
+			r = MulAcc4(acc, a, b, kind == kMSub, en, sticky);
+		const v4u s = r.bits & 0x80000000u;
+		const v4u o = r.ovf;
+		const v4u u = r.unf & ~o;
+		const v4u z = ~o & (r.unf | (v4u)((r.bits & 0x7FFFFFFFu) == 0u));
+		const v4u nib = (z & 1u) | (s >> 27) | (u & 0x100u) | (o & 0x1000u);
+		const v4u out = (r.bits & ~o) | ((s | 0x7FFFFFFFu) & o);
+		// ProductSticky's ZSUO bits 0-3 to the nibble layout.
+		const v4u st = (sticky & 1u) | ((sticky & 2u) << 3) | ((sticky & 4u) << 6) | ((sticky & 8u) << 9);
+		std::memcpy(t[3], &out, 16);
+		std::memcpy(t[4], &nib, 16);
+		std::memcpy(t[5], &st, 16);
 	}
 } // namespace ee2

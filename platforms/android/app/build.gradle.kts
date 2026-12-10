@@ -24,7 +24,7 @@ val armsx2PgoProfile = providers.gradleProperty("armsx2.pgoProfile")
 // BuildParameters.cmake only applies its own -march=armv8-a default when CMAKE_CXX_FLAGS does
 // not already carry one — that escape hatch (added after a casal SIGILL on a real Cortex-A53) is
 // exactly the seam this needs, and add_compile_options would land after these flags and win.
-val armsx2MinSdk = providers.gradleProperty("armsx2.minSdk").orElse("26")
+val armsx2MinSdk = providers.gradleProperty("armsx2.minSdk").orElse("29")
 // Pinned, not left to AGP's default: the two targets must differ ONLY where we say they do, and
 // an NDK that drifts under one of them makes an A/B meaningless. 29 is what the release targets
 // and pgo/armsx2.profdata use.
