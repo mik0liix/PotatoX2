@@ -9,6 +9,7 @@
 
 #include "common/FPControl.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <iterator>
@@ -658,6 +659,21 @@ static u32 eeDivideSignificandPortable(u32 sma, u32 smb)
 	return (quotient << 1) + eeSrtDigitValue(digit);
 }
 
+/*	The recurrences' answers, remembered: a game divides and roots the same few
+	values over and over (a projection's w, a normal's length), and a digit
+	recurrence costs some 25 steps where a hit costs a load and a compare. The
+	answer depends on the operands alone, so a hit is the recurrence's own.
+	One word an entry, the operands in its top bits: shared by every thread that
+	runs the model (EE, VU1), torn writes cannot happen and a stale or foreign
+	entry simply fails the compare. */
+struct EeSrtMemo
+{
+	static constexpr u32 kBits = 12;
+	std::atomic<u64> e[1u << kBits];
+	static __fi u32 Slot(u64 key) { return static_cast<u32>((key * 0x9E3779B97F4A7C15ull) >> (64 - kBits)); }
+};
+static EeSrtMemo s_div_memo, s_sqrt_memo;
+
 template <bool kArm64>
 static EEFPU_MODEL_CALL u32 eeDivideSignificandImpl(u32 sma, u32 smb)
 {
@@ -675,11 +691,30 @@ static EEFPU_MODEL_CALL u32 eeDivideSignificandImpl(u32 sma, u32 smb)
 		// it -- do not compare the two below that bit.
 		return lt ? T : (T << 1);
 	}
+	// sma and smb are 24-bit significands: 48 bits of key, 16 for the answer's
+	// distance above the truncation's.
+	// Only the form the emulator runs remembers: the two forms may differ in
+	// the digit the caller drops, and the tests hold them to each other.
+	constexpr bool kMemo = kArm64 == (EE_DIVUNIT_ARM64 != 0);
+	const u32 base = lt ? T : (T << 1);
+	const u64 key = ((u64)sma << 24) | smb;
+	std::atomic<u64>& slot = s_div_memo.e[EeSrtMemo::Slot(key)];
+	if constexpr (kMemo)
+	{
+		const u64 seen = slot.load(std::memory_order_relaxed);
+		if ((seen >> 16) == key && (seen & 1))
+			return base + (u32)((seen & 0xFFFF) >> 1);
+	}
+	u32 q;
 #if EE_DIVUNIT_ARM64
 	if constexpr (kArm64)
-		return eeDivideSignificandArm64(sma, smb, T2, T);
+		q = eeDivideSignificandArm64(sma, smb, T2, T);
+	else
 #endif
-	return eeDivideSignificandPortable(sma, smb);
+		q = eeDivideSignificandPortable(sma, smb);
+	if (kMemo && sma < (1u << 24) && smb < (1u << 24) && q >= base && q - base < 0x8000u)
+		slot.store((key << 16) | ((u64)(q - base) << 1) | 1, std::memory_order_relaxed);
+	return q;
 }
 
 static __fi u32 eeDivideSignificand(u32 sma, u32 smb)
@@ -748,6 +783,7 @@ static u32 eeISqrt48(u64 x)
 	return (u32)r;
 }
 
+static u32 eeSqrtSignificandDigits(u32 m);
 static u32 eeSqrtSignificand(u32 m)
 {
 	{
@@ -758,7 +794,18 @@ static u32 eeSqrtSignificand(u32 m)
 		if ((2ull * root + 1ull - (x - (u64)root * root)) > (1u << 23))
 			return root;
 	}
+	// m is below 2^26 (a significand placed one or two up).
+	std::atomic<u64>& slot = s_sqrt_memo.e[EeSrtMemo::Slot(m)];
+	const u64 seen = slot.load(std::memory_order_relaxed);
+	if ((seen >> 32) == m && (seen & 1))
+		return (u32)(seen >> 1) & 0xFFFFFFu;
+	const u32 r = eeSqrtSignificandDigits(m);
+	slot.store(((u64)m << 32) | ((u64)r << 1) | 1, std::memory_order_relaxed);
+	return r;
+}
 
+static u32 eeSqrtSignificandDigits(u32 m)
+{
 	EeSrtRemainder rem = {m, 0};
 	u32 root = 0;
 	EeSrtDigitMask digit = {~0u, 0}; // +1

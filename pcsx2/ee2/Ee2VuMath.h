@@ -57,7 +57,25 @@ namespace Ee2VuMath
 
 	static inline v4u Splat(uint32_t x) { return v4u{x, x, x, x}; }
 
-	static inline bool Any(v4u m) { return (m[0] | m[1] | m[2] | m[3]) != 0; }
+	// The rare lanes (the scalar model, the Booth array) go out of line, and
+	// under a convention that leaves the caller's registers alone, so the
+	// common path's frame is not built for them: without it every caller
+	// saves x9-x15 (the JIT keeps guest registers there across its VU calls)
+	// and the vector registers the array needs, on every call.
+#if defined(__clang__)
+#define EE2VM_COLD __attribute__((noinline, cold, preserve_most))
+#else
+#define EE2VM_COLD __attribute__((noinline, cold))
+#endif
+
+	static inline bool Any(v4u m)
+	{
+#if defined(__aarch64__)
+		return vmaxvq_u32((uint32x4_t)m) != 0;
+#else
+		return (m[0] | m[1] | m[2] | m[3]) != 0;
+#endif
+	}
 
 	static inline v2u Lo(v4u x) { return __builtin_shufflevector(x, x, 0, 1); }
 	static inline v2u Hi(v4u x) { return __builtin_shufflevector(x, x, 2, 3); }
@@ -103,6 +121,14 @@ namespace Ee2VuMath
 		r.unf[i] = s.underflow ? ~0u : 0u;
 	}
 
+	EE2VM_COLD static Res AddSubOdd(Res r, v4u a, v4u b, bool issub, v4u odd)
+	{
+		for (int i = 0; i < 4; i++)
+			if (odd[i])
+				FromModel(r, i, EeFpuModel::AddSub(a[i], b[i], issub));
+		return r;
+	}
+
 	// EeFpuModel::AddSub on four lanes. `want` limits the scalar fallbacks to
 	// the lanes the caller keeps.
 	static inline Res AddSub4(v4u a, v4u b, bool issub, v4u want)
@@ -128,11 +154,7 @@ namespace Ee2VuMath
 		const v4u plain = in_range & (Normal(r.bits) | exact_zero);
 		const v4u odd = want & ~plain;
 		if (__builtin_expect(Any(odd), 0))
-		{
-			for (int i = 0; i < 4; i++)
-				if (odd[i])
-					FromModel(r, i, EeFpuModel::AddSub(a[i], b[i], issub));
-		}
+			r = AddSubOdd(r, a, b, issub, odd);
 		return r;
 	}
 
@@ -209,6 +231,22 @@ namespace Ee2VuMath
 		return (v4u)((lo & mask) == 0u);
 	}
 
+	// Mul4's rare lanes: `tight` may come up short in the array (they are
+	// ordinary normals), `odd` are the model's.
+	EE2VM_COLD static Res MulSlow(Res r, v4u fs, v4u ft, v4u tight, v4u odd)
+	{
+		if (Any(tight))
+		{
+			const v4u a = (fs & 0x7FFFFFu) | 0x800000u;
+			const v4u b = (ft & 0x7FFFFFu) | 0x800000u;
+			r.bits += tight & (v4u)(MulArrayShort(a, b) != 0u); // -1 where short
+		}
+		for (int i = 0; i < 4; i++)
+			if (odd[i])
+				FromModel(r, i, EeFpuModel::Mul(fs[i], ft[i]));
+		return r;
+	}
+
 	// EeFpuModel::Mul on four lanes.
 	static inline Res Mul4(v4u fs, v4u ft, v4u want)
 	{
@@ -232,22 +270,10 @@ namespace Ee2VuMath
 		// fs significand (tests/ee2vumath/tz.cpp; 15 zeros is not enough, and
 		// zeros in fs do not help).
 		const v4u cand = normal & want & (v4u)((ft & 0xFFFFu) != 0u);
-		if (Any(cand))
-		{
-			const v4u a = (fs & 0x7FFFFFu) | 0x800000u;
-			const v4u b = (ft & 0x7FFFFFu) | 0x800000u;
-			const v4u tight = cand & LowTailSmall(a, b);
-			if (Any(tight))
-				r.bits += tight & (v4u)(MulArrayShort(a, b) != 0u); // -1 where short
-		}
-
+		const v4u tight = cand & LowTailSmall((fs & 0x7FFFFFu) | 0x800000u, (ft & 0x7FFFFFu) | 0x800000u);
 		const v4u odd = want & ~plain;
-		if (__builtin_expect(Any(odd), 0))
-		{
-			for (int i = 0; i < 4; i++)
-				if (odd[i])
-					FromModel(r, i, EeFpuModel::Mul(fs[i], ft[i]));
-		}
+		if (__builtin_expect(Any(tight | odd), 0))
+			r = MulSlow(r, fs, ft, tight, odd);
 		return r;
 	}
 
@@ -283,12 +309,14 @@ namespace Ee2VuMath
 		return r;
 	}
 	static inline Res1 FromModel1(const EeFpuModel::Result& s) { return {s.bits, s.overflow, s.underflow}; }
+	EE2VM_COLD static Res1 MulModel1(uint32_t fs, uint32_t ft) { return FromModel1(EeFpuModel::Mul(fs, ft)); }
+	EE2VM_COLD static Res1 AddSubModel1(uint32_t a, uint32_t b, bool issub) { return FromModel1(EeFpuModel::AddSub(a, b, issub)); }
 
 	static inline Res1 Mul1(uint32_t fs, uint32_t ft)
 	{
 		const uint32_t ea = Exp1(fs), eb = Exp1(ft);
 		if (__builtin_expect(ea == 255 || eb == 255, 0))
-			return FromModel1(EeFpuModel::Mul(fs, ft));
+			return MulModel1(fs, ft);
 		const uint32_t r = FMul1(Clean1(fs), Clean1(ft));
 		if (Normal1(r))
 		{
@@ -297,13 +325,13 @@ namespace Ee2VuMath
 				const uint64_t prod = static_cast<uint64_t>((fs & 0x7FFFFFu) | 0x800000u) * ((ft & 0x7FFFFFu) | 0x800000u);
 				const uint32_t mask = 0x7F8000u | (static_cast<uint32_t>(prod >> 47) << 23);
 				if (__builtin_expect((static_cast<uint32_t>(prod) & mask) == 0, 0))
-					return FromModel1(EeFpuModel::Mul(fs, ft)); // the array may come up short
+					return MulModel1(fs, ft); // the array may come up short
 			}
 			return {r, false, false};
 		}
 		if (ea == 0 || eb == 0)
 			return {r, false, false};
-		return FromModel1(EeFpuModel::Mul(fs, ft));
+		return MulModel1(fs, ft);
 	}
 
 	static inline Res1 AddSub1(uint32_t a, uint32_t b, bool issub)
@@ -326,7 +354,7 @@ namespace Ee2VuMath
 		const bool exact_zero = (ma ^ mb) == 0x80000000u || ((ma | mb) & 0x7FFFFFFFu) == 0;
 		if (Exp1(ma) != 255 && Exp1(mb) != 255 && (Normal1(r) || exact_zero))
 			return {r, false, false};
-		return FromModel1(EeFpuModel::AddSub(a, b, issub));
+		return AddSubModel1(a, b, issub);
 	}
 
 	static inline v4u ProductSticky(const Res& p)
