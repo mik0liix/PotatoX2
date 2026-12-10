@@ -1454,8 +1454,18 @@ namespace ee2
 		}
 		int FirstFree() { return PinOn() ? kPinned : 0; }
 
+		// Memory accesses off one base register in a row: x3 = the fastmem
+		// window + the base (zero-extended) after the first, the rest are one
+		// instruction each, [x3, #imm]. Valid while nothing else was emitted
+		// since s_hrun_end (every path that joins there restores x3).
+		thread_local int s_hrun_rs = -1;
+		thread_local const u8* s_hrun_end = nullptr;
+		// Guest instructions emitted (a write may emit nothing: a lazy constant),
+		// and the one that started the run's last access.
+		thread_local u32 s_inst_seq = 0, s_hrun_seq = 0;
 		void AllocReset()
 		{
+			s_hrun_rs = -1;
 			std::memset(A.host_of, -1, sizeof(A.host_of));
 			std::memset(A.guest_of, -1, sizeof(A.guest_of));
 			std::memset(A.dirty, 0, sizeof(A.dirty));
@@ -2303,17 +2313,22 @@ namespace ee2
 			// The VU0 cache first: its flush stores cpuRegs.code.
 			VuFlush();
 			VuForget();
+			// A pure handler (registers only) cannot start VU0: the busy check
+			// made before still holds after the call.
+			const bool vbusy = s_vbusy_ok;
 			if (const FpuFastFn fast = (Off() & 256) ? nullptr : LookupFpuFast(code))
 			{
 				// FPRs and FCR31 only: guest registers stay where they are.
 				StoreCode(code);
 				PrepareKeepCall();
 				EmitCall(reinterpret_cast<const void*>(fast));
+				s_vbusy_ok = vbusy;
 				return;
 			}
 			WriteBackAll();
 			StoreCode(code);
 			EmitCall(reinterpret_cast<const void*>(fn));
+			s_vbusy_ok = vbusy;
 			InvalidateCallerSaved();
 			InvalidateGuest((code >> 11) & 31);
 			InvalidateGuest((code >> 16) & 31);
@@ -3261,7 +3276,7 @@ namespace ee2
 				ColdEntry(slow);
 				EmitSlowPath(in, pc, before, after, exit, false, defer);
 				armAsm->B(done);
-			});
+			}, !store); // a load cannot start VU0 (a store may: VIF0, FBRST)
 			armAsm->Bind(done);
 			return true;
 		}
@@ -3600,7 +3615,7 @@ namespace ee2
 						EmitCall(reinterpret_cast<const void*>(slow_fn));
 						VuRestoreAfterCall();
 						armAsm->B(done);
-					});
+					}, true); // the FPU model: VU0 untouched
 					return true;
 				}
 				case 0x03: // DIV.S
@@ -3682,7 +3697,7 @@ namespace ee2
 							armAsm->Orr(w4, w4, w2);
 							EStr(w4, a64::MemOperand(x1, Fcr31Off()));
 							armAsm->B(done);
-						});
+						}, true); // VU0 untouched
 					}
 					armAsm->Bind(done);
 					const Alloc s = A;
@@ -3693,7 +3708,7 @@ namespace ee2
 						EmitCall(reinterpret_cast<const void*>(handler));
 						ReloadOf(s);
 						armAsm->B(done);
-					});
+					}, true); // the FPU handler: VU0 untouched
 					return true;
 				}
 				case 0x28: // MAX.S
@@ -3762,7 +3777,7 @@ namespace ee2
 						EmitCall(reinterpret_cast<const void*>(handler));
 						ReloadOf(s);
 						armAsm->B(done);
-					});
+					}, true); // the FPU handler: VU0 untouched
 					return true;
 				}
 				default:
@@ -3886,7 +3901,14 @@ namespace ee2
 
 			const a64::Register addr = a64::w2;
 			const s32 imm = static_cast<s16>(code & 0xFFFF);
-			const a64::Register base = ReadW(rs, a64::x2);
+			// x3-relative (see s_hrun_rs): a plain GPR access whose offset
+			// encodes as a scaled unsigned immediate.
+			const bool rel = UseFastmem() && !fpr && !merge && size <= 8 && rs != 0 && !(Off() & (0x8000 | 1024 | 0x80000)) &&
+				imm >= 0 && (imm % static_cast<s32>(size)) == 0 && imm / static_cast<s32>(size) < 4096;
+			const u32 seq = s_inst_seq;
+			const bool in_run = rel && s_hrun_rs == static_cast<int>(rs) && armGetCurrentCodePointer() == s_hrun_end && seq == s_hrun_seq + 1;
+			s_hrun_rs = -1;
+			const a64::Register base = in_run ? a64::x2 : ReadW(rs, a64::x2);
 			a64::Register val = a64::x0;
 			if (store && size <= 8 && !fpr)
 				val = size <= 4 ? ReadW(rt, a64::x0) : Read(rt, a64::x0);
@@ -3897,7 +3919,12 @@ namespace ee2
 			}
 			if (merge)
 				Read(rt, a64::x0); // the old value stays in its host register
-			if (imm != 0)
+			if (rel)
+			{
+				if (!in_run)
+					armAsm->Add(a64::x3, RFASTMEM, a64::Operand(base.W(), a64::UXTW));
+			}
+			else if (imm != 0)
 				armAsm->Add(addr, base.W(), static_cast<s64>(imm));
 			else
 				armAsm->Mov(addr, base.W());
@@ -3945,7 +3972,7 @@ namespace ee2
 				// Through the fastmem window: one instruction. A page that is not
 				// plain memory there faults once, and the site is patched to the
 				// page-table path below for good.
-				const ptrdiff_t site = EmitAccess(acc, a64::MemOperand(RFASTMEM, addr, a64::UXTW));
+				const ptrdiff_t site = EmitAccess(acc, rel ? a64::MemOperand(a64::x3, imm) : a64::MemOperand(RFASTMEM, addr, a64::UXTW));
 				s_new_faults.push_back({site, vm});
 			}
 			else
@@ -3980,17 +4007,43 @@ namespace ee2
 			if (Off() & 1024)
 				armAsm->B(done);
 			ColdLazy(fast ? std::vector<a64::Label*>{vm, slow} : std::vector<a64::Label*>{slow}, [=, &exit] {
+				// x3-relative: the guest address from x3 for the page-table
+				// path, and x3 back for the accesses after (from the base's
+				// value in cpuRegs after the handler), unless rt was the base.
+				const bool keep_x3 = rel && (store || rt != rs);
 				if (fast)
 				{
 					ColdEntry(vm);
+					if (rel)
+					{
+						armAsm->Sub(addr, a64::w3, RFASTMEM.W());
+						if (imm != 0)
+							armAsm->Add(addr, addr, static_cast<s64>(imm));
+					}
 					EmitVmapAccess(acc, slow);
+					if (keep_x3)
+					{
+						armAsm->Sub(a64::w4, addr, static_cast<s64>(imm));
+						armAsm->Add(a64::x3, RFASTMEM, a64::Operand(a64::w4, a64::UXTW));
+					}
 					armAsm->B(merge ? joined : done);
 				}
 				ColdEntry(slow);
 				EmitSlowPath(in, pc, before, after, exit, taken_slot, defer);
+				if (keep_x3)
+				{
+					ELdr(a64::w4, a64::MemOperand(RSTATE, GprOff(rs)));
+					armAsm->Add(a64::x3, RFASTMEM, a64::Operand(a64::w4, a64::UXTW));
+				}
 				armAsm->B(done);
-			});
+			}, !store); // as above
 			armAsm->Bind(done);
+			if (rel && (store || rt != rs))
+			{
+				s_hrun_rs = static_cast<int>(rs);
+				s_hrun_end = armGetCurrentCodePointer();
+				s_hrun_seq = seq;
+			}
 			return true;
 		}
 
@@ -4066,7 +4119,7 @@ namespace ee2
 				ColdEntry(slow);
 				EmitSlowPath(in, pc, before, after, exit, taken_slot);
 				armAsm->B(done);
-			});
+			}, true); // the overflow exception: VU0 untouched
 			armAsm->Bind(done);
 			return true;
 		}
@@ -4078,6 +4131,7 @@ namespace ee2
 		// when the slot ran in line, none when it went where the count is read.
 		u32 EmitSlot(const Block::Plan& p, u32 spc, bool taken, a64::Label& exit, u32 carry = 0)
 		{
+			s_inst_seq++;
 			if (!(Off() & 0x8000) && EmitNative(p.slot_code))
 				return carry + p.slot_eighths;
 			AddCycles(carry + p.slot_eighths);
@@ -4294,9 +4348,10 @@ namespace ee2
 			const u32 pc_after = bpc + 8;
 			const bool waitloop = EmuConfig.Speedhacks.WaitLoop;
 			RestorePinned();
-			// A static target keeps no last-branch record (the old recompiler's
-			// timing: no wait-loop repeat cycle); the C tail still keeps it.
-			const bool keep_last = p.reg_jump || (Off() & 0x8000) || (waitloop && WaitLoopMaySkip(p.target, pc_after));
+			// No last-branch record, as the old recompiler (no wait-loop repeat
+			// cycle) for static targets and register jumps alike; the exact
+			// mode (0x8000) and the C tail still keep it.
+			const bool keep_last = (Off() & 0x8000) || (!p.reg_jump && waitloop && WaitLoopMaySkip(p.target, pc_after));
 			if (p.reg_jump)
 				ELdr(a64::w1, Ctx(kCtxJump));
 			else if (keep_last)
@@ -4385,7 +4440,7 @@ namespace ee2
 			else
 				ExitTo(p.target, true);
 
-			const bool set_w1 = !keep_last;
+			const bool set_w1 = !keep_last && !p.reg_jump; // a register jump's target is in w1 already
 			const u32 target = p.target;
 			Cold([slow, pc_after, set_w1, target] {
 				armAsm->Bind(slow);
@@ -4778,6 +4833,7 @@ namespace ee2
 			for (size_t ii = 0; ii < b.insts.size(); ii++)
 			{
 				const Inst& in = b.insts[ii];
+				s_inst_seq++;
 				pending += in.eighths;
 				if (EmitNative(in.code))
 				{
