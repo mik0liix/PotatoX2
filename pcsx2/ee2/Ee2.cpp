@@ -551,6 +551,28 @@ namespace ee2
 		};
 		Alloc A;
 
+		// Pinned guest registers: the four most used (v0 sp v1 a0) keep pool
+		// slots [0, 4) (x21 x26-x28, callee-saved) across blocks. At every block
+		// boundary inside the code (links, dispatch, loops) those host registers
+		// hold the guest values and cpuRegs agrees with them, so a block starts
+		// with them loaded; the enter stub loads them, and a path that went
+		// through C reloads them before it goes on to another block. Within a
+		// block they are ordinary cache entries, except that a dropped one comes
+		// back to its own slot.
+		constexpr int kPinned = 4;
+		constexpr u8 kPinnedGuest[kPinned] = {2, 29, 3, 4};
+		bool PinOn() { return !(Off() & 0x1000000); }
+		int PinSlot(u32 r)
+		{
+			if (!PinOn())
+				return -1;
+			for (int i = 0; i < kPinned; i++)
+				if (kPinnedGuest[i] == r)
+					return i;
+			return -1;
+		}
+		int FirstFree() { return PinOn() ? kPinned : 0; }
+
 		void AllocReset()
 		{
 			std::memset(A.host_of, -1, sizeof(A.host_of));
@@ -558,6 +580,39 @@ namespace ee2
 			std::memset(A.dirty, 0, sizeof(A.dirty));
 			std::memset(A.last, 0, sizeof(A.last));
 			A.clock = 1;
+			if (PinOn())
+				for (int i = 0; i < kPinned; i++)
+				{
+					A.host_of[kPinnedGuest[i]] = static_cast<s8>(i);
+					A.guest_of[i] = static_cast<s8>(kPinnedGuest[i]);
+				}
+		}
+
+		// Before going on to another block: the pinned ones the block dropped,
+		// back from cpuRegs (which has them: every way out writes back first).
+		void RestorePinned()
+		{
+			if (!PinOn())
+				return;
+			for (int i = 0; i < kPinned; i++)
+			{
+				const u32 g = kPinnedGuest[i];
+				if (A.host_of[g] < 0)
+				{
+					armAsm->Ldr(kPoolRegs[i], Gpr(g));
+					A.host_of[g] = static_cast<s8>(i);
+					A.guest_of[i] = static_cast<s8>(g);
+					A.dirty[i] = false;
+				}
+			}
+		}
+		// After a call into C on a way out to another block: all of them.
+		void LoadPinnedAll()
+		{
+			if (!PinOn())
+				return;
+			for (int i = 0; i < kPinned; i++)
+				armAsm->Ldr(kPoolRegs[i], Gpr(kPinnedGuest[i]));
 		}
 
 		void StoreBack(int h)
@@ -576,7 +631,7 @@ namespace ee2
 		int Pick()
 		{
 			int best = -1;
-			for (int h = 0; h < kPool; h++)
+			for (int h = FirstFree(); h < kPool; h++)
 			{
 				if (A.guest_of[h] < 0)
 					return h;
@@ -600,7 +655,9 @@ namespace ee2
 			int h = A.host_of[r];
 			if (h < 0)
 			{
-				h = Pick();
+				h = PinSlot(r);
+				if (h < 0)
+					h = Pick();
 				armAsm->Ldr(kPoolRegs[h], Gpr(r));
 				A.host_of[r] = static_cast<s8>(h);
 				A.guest_of[h] = static_cast<s8>(r);
@@ -616,7 +673,9 @@ namespace ee2
 			int h = A.host_of[r];
 			if (h < 0)
 			{
-				h = Pick();
+				h = PinSlot(r);
+				if (h < 0)
+					h = Pick();
 				A.host_of[r] = static_cast<s8>(h);
 				A.guest_of[h] = static_cast<s8>(r);
 			}
@@ -1610,6 +1669,8 @@ namespace ee2
 			armAsm->Sub(a64::w5, a64::w5, a64::w3);
 			armAsm->Sxtw(a64::x5, a64::w5);
 			armAsm->Str(a64::x5, Gpr(r));
+			if (PinSlot(r) >= 0)
+				armAsm->Mov(kPoolRegs[PinSlot(r)], a64::x5);
 			armAsm->Madd(a64::x2, a64::x3, a64::x4, a64::x2);
 			armAsm->Str(a64::x2, a64::MemOperand(RSTATE, kOffCycle));
 			armAsm->Bind(&none);
@@ -1664,6 +1725,7 @@ namespace ee2
 		// Registers in cpuRegs, RCYC live: on to the block at `target`.
 		void LinkTo(u32 target)
 		{
+			RestorePinned();
 			if (Off() & 4096)
 			{
 				StorePC(target);
@@ -1695,6 +1757,7 @@ namespace ee2
 					armAsm->Bind(due);
 					StorePC(target);
 					CallC(reinterpret_cast<const void*>(&intEE2EventTest));
+					LoadPinnedAll();
 					JumpTo(s_dispatch);
 				});
 			}
@@ -1705,6 +1768,7 @@ namespace ee2
 		{
 			const u32 pc_after = bpc + 8;
 			const bool waitloop = EmuConfig.Speedhacks.WaitLoop;
+			RestorePinned();
 			if (p.reg_jump)
 				armAsm->Mov(a64::w1, a64::w23);
 			else
@@ -1715,6 +1779,7 @@ namespace ee2
 				StorePC(pc_after); // the idle-loop check measures from here
 				armAsm->Mov(a64::w0, a64::w1);
 				CallC(reinterpret_cast<const void*>(&intEE2TakenBranch));
+				LoadPinnedAll();
 				JumpTo(s_dispatch);
 				return;
 			}
@@ -1754,6 +1819,7 @@ namespace ee2
 				armAsm->Str(a64::w1, a64::MemOperand(RSTATE, kOffPC));
 				EmitEventDueCheck(no_event);
 				CallC(reinterpret_cast<const void*>(&intEE2EventTest));
+				LoadPinnedAll();
 				armAsm->Bind(&no_event);
 				JumpTo(s_dispatch);
 			}
@@ -1776,6 +1842,7 @@ namespace ee2
 					armAsm->Bind(due);
 					StorePC(target);
 					CallC(reinterpret_cast<const void*>(&intEE2EventTest));
+					LoadPinnedAll();
 					JumpTo(s_dispatch);
 					armAsm->Bind(out);
 					StorePC(target);
@@ -1790,6 +1857,7 @@ namespace ee2
 				StorePC(pc_after); // the idle-loop check measures from here (w1 = target)
 				armAsm->Mov(a64::w0, a64::w1);
 				CallC(reinterpret_cast<const void*>(&intEE2TakenBranch));
+				LoadPinnedAll();
 				JumpTo(s_dispatch);
 			});
 		}
@@ -1916,6 +1984,7 @@ namespace ee2
 			armMoveAddressToReg(RFASTMEM, &vtlb_private::vtlbdata.fastmem_base);
 			armAsm->Ldr(RFASTMEM, a64::MemOperand(RFASTMEM));
 			armAsm->Ldr(RCYC, a64::MemOperand(RCYCLES));
+			LoadPinnedAll();
 			armAsm->Br(a64::x0);
 
 			s_dispatch = armGetCurrentCodePointer();
