@@ -5033,7 +5033,87 @@ namespace ee2
 		// Copies the block emitted at src (main line [0, main_end), cold part
 		// after) to main_dst and cold_dst, every PC-relative field made right for
 		// the new places. False if one no longer reaches.
+		bool RelocateSlow(const u8* src, u32 total, u32 main_end, u8* main_dst, u8* cold_dst);
+		// One pass: both parts copied whole, then only the PC-relative words
+		// rewritten. A literal load's pool lies after it (vixl's), so its
+		// words are known as data before they are reached; a load whose pool
+		// does not (none so far) takes the two-pass copy.
 		bool Relocate(const u8* src, u32 total, u32 main_end, u8* main_dst, u8* cold_dst)
+		{
+			const u32 n = total / 4;
+			thread_local std::vector<u64> data;
+			data.assign((n + 63) / 64 + 1, 0);
+			auto set = [](u32 i) { data[i >> 6] |= u64{1} << (i & 63); };
+			for (u32 off : s_data_words)
+				for (u32 k = 0; k < 2; k++)
+					if (off / 4 + k < n)
+						set(off / 4 + k);
+			const u32 hot = std::min(main_end, total);
+			u8* const wmain = armGetWritableCodePtr(main_dst);
+			u8* const wcold = total > main_end ? armGetWritableCodePtr(cold_dst) : nullptr;
+			std::memcpy(wmain, src, hot);
+			if (wcold)
+				std::memcpy(wcold, src + main_end, total - main_end);
+			const u32* in = reinterpret_cast<const u32*>(src);
+			auto map = [&](s64 off) -> u8* { return off < main_end ? main_dst + off : cold_dst + (off - main_end); };
+			auto wr = [&](u32 i) -> u32* { return reinterpret_cast<u32*>(i * 4 < main_end ? wmain + i * 4 : wcold + (i * 4 - main_end)); };
+			for (u32 i = 0; i < n; i++)
+			{
+				if (data[i >> 6] & (u64{1} << (i & 63)))
+					continue;
+				u32 w = in[i];
+				// The PC-relative forms: bits 28-26 101 (B, BL, B.cond, CBZ,
+				// TBZ), a literal load, ADR/ADRP; anything else is copied.
+				if (((w >> 26) & 7) != 5 && (w & 0x3B000000u) != 0x18000000u && (w & 0x1F000000u) != 0x10000000u)
+					continue;
+				PcRel f;
+				if ((w & 0x9F000000u) == 0x90000000u) // ADRP
+				{
+					const s64 imm = static_cast<s64>(static_cast<s32>((((w >> 5) & 0x7FFFF) << 2 | ((w >> 29) & 3)) << 11) >> 11);
+					const s64 page = static_cast<s64>((reinterpret_cast<uptr>(src) + i * 4) & ~uptr{0xFFF}) + imm * 4096;
+					const s64 nimm = (page - static_cast<s64>(reinterpret_cast<uptr>(map(i * 4)) & ~uptr{0xFFF})) / 4096;
+					if (nimm < -(s64{1} << 20) || nimm >= (s64{1} << 20))
+						return false;
+					w = (w & 0x9F00001Fu) | ((static_cast<u32>(nimm) & 3) << 29) | (((static_cast<u32>(nimm) >> 2) & 0x7FFFF) << 5);
+				}
+				else if ((w & 0x9F000000u) == 0x10000000u) // ADR
+				{
+					const s64 imm = static_cast<s64>(static_cast<s32>((((w >> 5) & 0x7FFFF) << 2 | ((w >> 29) & 3)) << 11) >> 11);
+					const s64 t = static_cast<s64>(i) * 4 + imm;
+					const s64 dest = (t >= 0 && t < total) ? static_cast<s64>(reinterpret_cast<uptr>(map(t))) : static_cast<s64>(reinterpret_cast<uptr>(src)) + t;
+					const s64 nimm = dest - static_cast<s64>(reinterpret_cast<uptr>(map(i * 4)));
+					if (nimm < -(s64{1} << 20) || nimm >= (s64{1} << 20))
+						return false;
+					w = (w & 0x9F00001Fu) | ((static_cast<u32>(nimm) & 3) << 29) | (((static_cast<u32>(nimm) >> 2) & 0x7FFFF) << 5);
+				}
+				else if (DecodePcRel(w, f))
+				{
+					const s64 disp = (static_cast<s64>(static_cast<s32>(((w & f.mask) >> f.lsb) << (32 - f.bits))) >> (32 - f.bits)) * f.scale;
+					const s64 t = static_cast<s64>(i) * 4 + disp;
+					if ((w & 0x3B000000u) == 0x18000000u) // a literal load: its pool words are data
+					{
+						if (t <= static_cast<s64>(i) * 4)
+							return RelocateSlow(src, total, main_end, main_dst, cold_dst);
+						for (s64 k = 0; k < LiteralBytes(w); k += 4)
+							if (t + k < total)
+								set(static_cast<u32>((t + k) / 4));
+					}
+					const s64 dest = (t >= 0 && t < total) ? static_cast<s64>(reinterpret_cast<uptr>(map(t))) : static_cast<s64>(reinterpret_cast<uptr>(src)) + t;
+					const s64 nd = (dest - static_cast<s64>(reinterpret_cast<uptr>(map(i * 4)))) / 4;
+					if (nd < -(s64{1} << (f.bits - 1)) || nd >= (s64{1} << (f.bits - 1)))
+						return false;
+					w = (w & ~f.mask) | ((static_cast<u32>(nd) << f.lsb) & f.mask);
+				}
+				else
+					continue;
+				*wr(i) = w;
+			}
+			HostSys::FlushInstructionCache(main_dst, main_end);
+			if (total > main_end)
+				HostSys::FlushInstructionCache(cold_dst, total - main_end);
+			return true;
+		}
+		bool RelocateSlow(const u8* src, u32 total, u32 main_end, u8* main_dst, u8* cold_dst)
 		{
 			const u32 n = total / 4;
 			std::vector<bool> data(n, false);
