@@ -2341,9 +2341,13 @@ namespace ee2
 		// In a taken branch's delay slot (`taken_slot`) the handler runs with
 		// cpuRegs.branch set, and after an exception doBranch still converts the
 		// cycles and tests events.
+		// Set while a VU0 op of a taken branch's delay slot is emitted in line:
+		// its side paths' handler calls are taken-slot calls.
+		thread_local bool s_slot_taken = false;
 		void EmitHandlerCallRaw(const Inst& in, u32 pc, a64::Label& exit, bool taken_slot = false)
 		{
 			CatScope cat_scope(kCatHandler);
+			taken_slot = taken_slot || s_slot_taken;
 			StorePC(pc + 4);
 			StoreCode(in.code);
 			if (taken_slot)
@@ -3293,7 +3297,7 @@ namespace ee2
 			const u32 fs = (code >> 11) & 31, ft = (code >> 16) & 31, fd = (code >> 6) & 31;
 			const u32 en = (code >> 21) & 15;
 			const u32 funct = code & 63;
-			enum { kMove, kMr32, kAbs, kFtoi, kItof, kMax, kMin } op;
+			enum { kMove, kMr32, kAbs, kFtoi, kItof, kMax, kMin, kNop, kRsqrt } op;
 			static constexpr int kShifts[4] = {0, 4, 12, 15};
 			int shift = 0, src = 4; // src: 0-3 a lane of ft, 4 ft, 5 I
 			u32 dest;
@@ -3306,6 +3310,8 @@ namespace ee2
 				else if (idx == 0x1D) op = kAbs;
 				else if (idx >= 0x14 && idx <= 0x17) op = kFtoi, shift = kShifts[idx - 0x14];
 				else if (idx >= 0x10 && idx <= 0x13) op = kItof, shift = kShifts[idx - 0x10];
+				else if (idx == 0x2F || idx == 0x3B) op = kNop; // VNOP VWAITQ: nothing beyond the VU0 wait
+				else if (idx == 0x3A && ArithMode() != kSiteExact) op = kRsqrt;
 				else return false;
 			}
 			else
@@ -3319,13 +3325,55 @@ namespace ee2
 				else if (funct == 0x2F) op = kMin;
 				else return false;
 			}
+			if (op == kRsqrt && A.vflags)
+			{
+				// Pending FMAC flags first: RSQRT writes STATUS's I and D.
+				LoadVuBase();
+				VuMaterialize();
+				A.vflags = false;
+			}
 			const Alloc before = A;
 			const u32 defer = s_defer;
 			a64::Label* const slow = NewLabel();
 			a64::Label* const done = NewLabel();
 			LoadVuBase();
 			VuBusyCheck(slow);
-			if (dest != 0 && en != 0)
+			if (op == kRsqrt)
+			{
+				// Q = Fs.fsf / sqrt(Ft.ftf), the host's fsqrt and fdiv (the old
+				// recompiler's), for a positive ordinary Ft, an ordinary Fs
+				// and an ordinary result: no I, no D (both cleared, nothing
+				// sticky). The rest is the handler's (the model).
+				const u32 fsf = (code >> 21) & 3, ftf = (code >> 23) & 3;
+				armAsm->Mov(a64::w0, VRead(fs).V4S(), fsf);
+				armAsm->Mov(a64::w2, VRead(ft).V4S(), ftf);
+				armAsm->Tbnz(a64::w2, 31, slow);
+				for (const a64::Register& w : {a64::w2, a64::w0})
+				{
+					armAsm->Ubfx(a64::w4, w, 23, 8);
+					armAsm->Cbz(a64::w4, slow);
+					armAsm->Cmp(a64::w4, 255);
+					armAsm->B(a64::eq, slow);
+				}
+				armAsm->Fmov(a64::s0, a64::w2);
+				armAsm->Fmov(a64::s1, a64::w0);
+				armAsm->Fsqrt(a64::s0, a64::s0);
+				armAsm->Fdiv(a64::s4, a64::s1, a64::s0);
+				armAsm->Fmov(a64::w3, a64::s4);
+				armAsm->Ubfx(a64::w4, a64::w3, 23, 8);
+				armAsm->Cbz(a64::w4, slow);
+				armAsm->Cmp(a64::w4, 255);
+				armAsm->B(a64::eq, slow);
+				EStr(a64::w3, a64::MemOperand(RVU, VuOff(&VU0.q)));
+				EStr(a64::w3, a64::MemOperand(RVU, VuOff(&VU0.VI[REG_Q]))); // SYNCFDIV
+				ELdr(a64::w0, a64::MemOperand(RVU, VuOff(&VU0.statusflag)));
+				armAsm->And(a64::w0, a64::w0, ~0x30u);
+				EStr(a64::w0, a64::MemOperand(RVU, VuOff(&VU0.statusflag)));
+				ELdr(a64::w0, a64::MemOperand(RVU, VuOff(&VU0.VI[REG_STATUS_FLAG])));
+				armAsm->And(a64::w0, a64::w0, ~0x30u);
+				EStr(a64::w0, a64::MemOperand(RVU, VuOff(&VU0.VI[REG_STATUS_FLAG])));
+			}
+			else if (op != kNop && dest != 0 && en != 0)
 			{
 				VConst();
 				const a64::VRegister a = VRead(fs);
@@ -4148,6 +4196,27 @@ namespace ee2
 			in.end_none = p.slot_break;
 			if (taken)
 				s_slot_handler = true; // a handler may run with cpuRegs.branch set: the tail clears it
+			// VU0 macro ops and LQC2/SQC2 in line, as in the body (no flag
+			// liveness here: the flags are kept).
+			if (VuInline() && !(Off() & 128))
+			{
+				const u32 op = in.code >> 26;
+				bool done = false;
+				s_slot_taken = taken;
+				if (op == 0x12 || op == 0x36 || op == 0x3E)
+					done = EmitFmacInline(in, spc, exit) || EmitXqc2Inline(in, spc, exit) || EmitQmc2Inline(in, spc, exit) || EmitVuSimple(in, spc, exit);
+				if (!done)
+				{
+					if (const VuMacroFn vfn = LookupVuMacro(in.code))
+					{
+						EmitVuMacro(in, spc, exit, vfn);
+						done = true;
+					}
+				}
+				s_slot_taken = false;
+				if (done)
+					return 0;
+			}
 			if (!EmitMemory(in, spc, exit, taken) && !EmitTrapArith(in, spc, exit, taken))
 				EmitHandlerCall(in, spc, exit, taken);
 			return 0;
