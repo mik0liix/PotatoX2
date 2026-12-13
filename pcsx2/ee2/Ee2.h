@@ -49,6 +49,19 @@ struct Ee2Ctx
 	void* vu0;                // &VU0
 	void* vmapp;              // &vtlbdata.vmap
 	u32 jump_to;              // a register jump's target across its delay slot
+	// The return stack (returns as the host's own bl/ret, its return predictor
+	// guessing them): a call pushes its return pc and the code that goes on
+	// there; a return to that pc takes it with RET. A ring: overflow only loses
+	// old entries. rs_top: the top entry's byte offset in rs.
+	u32 rs_top;
+	struct Ret
+	{
+		u32 pc; // 1: none
+		u32 pad;
+		const void* host;
+	};
+	void* rs_ptr;              // the top entry, kept in x29 while the code runs
+	alignas(256) Ret rs[16];   // 256-aligned: x29 wraps by its low byte
 	alignas(16) s32 vshift[4]; // {3, 2, 1, 0}: a lane's flag nibble to its MAC position
 	alignas(16) u32 venmask[16][4]; // an FMAC's dest field (x = bit 3) as lane masks
 	static constexpr u32 kFnSlots = 1024;
@@ -74,6 +87,9 @@ namespace ee2
 
 	// Bench reference: the plain interpreter in the same configuration (debug.armsx2.eeint=1).
 	bool BenchForceInterpreter();
+
+	// The branch sides' learning, looked at every so often (the EE thread's event test).
+	void LearnTick();
 
 	// Drops every compiled block (intReset, intShutdown, settings changes).
 	void Reset();

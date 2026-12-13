@@ -1,6 +1,9 @@
 ﻿// SPDX-FileCopyrightText: 2026 ARMSX2 Contributors
 // SPDX-License-Identifier: GPL-3.0+
 
+#include <map>
+#include <tuple>
+#include <arm_neon.h>
 #include "ee2/Ee2.h"
 
 #include "Common.h"
@@ -14,6 +17,9 @@
 #include "common/Perf.h"
 #include "EECycleRate.h"
 #include "GS/GSLittleStage.h"
+#include "VMManager.h"
+#include "common/FileSystem.h"
+#include "common/Path.h"
 #if defined(__ANDROID__)
 #include <sched.h>
 #endif
@@ -73,6 +79,9 @@ namespace ee2
 	{
 		using namespace R5900;
 		u32 Off();
+		u32 Off2();
+		u8 HotOf(u32 bpc);
+		bool WaitLoopMaySkip(u32 tar, u32 pc_after_slot);
 
 		struct Inst
 		{
@@ -114,6 +123,7 @@ namespace ee2
 				bool test_likely_nt = true; // likely not taken: event test (not BC1xL)
 				bool fcc = false;     // BC1x: on the FPU condition bit
 				bool slot_ends = false; // likely, the slot ends the path (BREAK & co.): the taken side is RunBranch's
+				u8 hot = 0;           // learned: 0 unknown, 1 not taken nearly always, 2 taken nearly always
 				u32 rs = 0, rt = 0;
 				u32 link = 0;         // register written with the return address, 0 if none
 				u32 target = 0;       // static target
@@ -127,6 +137,10 @@ namespace ee2
 			// branch's fall-through (bpc + 8), compiled on in the same code so the
 			// register and VU0 caches carry over. Each segment is its own issue path.
 			std::unique_ptr<Block> cont;
+			bool cont_tk = false; // the next segment is the taken side's target (a trace), not bpc + 8
+			u32 cont_ret = 0;     // JR ra whose next segment is the return of a call the trace went into: that pc
+			u32 px_sig = 0;       // its page's extra registers (0: none); a link inside the page needs the same
+			u32 thunk = 0;        // bytes before the body: the entry's loads of those registers
 			const void* code = nullptr; // the compiled block: void()
 			u32 prefix = 0;             // bytes of main line and side-path entries (the same lazy or full)
 			// Built but not installed yet (the builder's output, Install's input):
@@ -134,11 +148,19 @@ namespace ee2
 			// code's size and the code epoch it was built in.
 			struct PLink
 			{
-				u32 site, cold, target;
+				u32 site, cold, target, sig;
 			};
 			std::vector<PLink> plinks;
 			std::vector<std::pair<u32, u32>> pfaults;
+			// Learning: a conditional branch's counters (taken, not taken) in s_bcnt.
+			struct BLearn
+			{
+				u32 bpc, tk, nt;
+			};
+			std::vector<BLearn> blearn;
+			bool learn_build = false; // built with the counters (a trap's rebuild must be too)
 			std::vector<u32> check;
+			std::vector<std::pair<u32, u32>> check_at; // the segments' words in `check`: (pc, count)
 			u32 code_size = 0;          // the main line's bytes (code_size is also where the cold part starts in offsets)
 			const void* cold = nullptr; // the cold part: side paths, trap entries, taken exits' slow sides
 			u32 cold_size = 0;
@@ -211,11 +233,19 @@ namespace ee2
 
 		void Unlink(u32 target);
 
+		bool RetOn();
+		// No return may go into code that is going away.
+		void ClearRet()
+		{
+			for (auto& e : g_ee2Ctx.rs)
+				e.pc = 1;
+		}
 		void Drop(u32 start)
 		{
 			auto it = s_blocks.find(start);
 			if (it == s_blocks.end())
 				return;
+			ClearRet();
 			Unlink(start);
 			CacheEntry& ce = CacheSlot(start);
 			if (ce.block == it->second.get())
@@ -335,6 +365,7 @@ namespace ee2
 			p.branch_break = Issue::EndCost(after, Issue::Exit::None) * E;
 			p.likely_nt_end = Issue::EndCost(after, Issue::Exit::LikelyNotTaken) * E;
 			p.native = true;
+			p.hot = HotOf(bpc);
 			b.plan = p;
 		}
 
@@ -375,7 +406,108 @@ namespace ee2
 		}
 
 		bool SuperOn() { return !(Off() & 0x10000000); }
-		constexpr int kMaxSegments = 8;
+		// Learned branch sides (the arbiter's counts): the rare side out of line,
+		// and a superblock does not go on past a branch nearly always taken.
+		bool HotOn() { return !(Off() & 0x80000); }
+		std::mutex s_hot_mu;
+		std::unordered_map<u32, u8> s_hot;     // branch pc -> Plan::hot
+		std::unordered_set<u32> s_learned;    // block starts whose branches were learned
+		// A trap's rebuild: the verdicts and the learning its block was built with.
+		thread_local const std::unordered_map<u32, u8>* s_hot_override = nullptr;
+		thread_local int s_learn_override = -1;
+		u8 HotOf(u32 bpc)
+		{
+			if (!HotOn())
+				return 0;
+			if (s_hot_override)
+			{
+				auto it = s_hot_override->find(bpc);
+				return it == s_hot_override->end() ? 0 : it->second;
+			}
+			std::lock_guard<std::mutex> lk(s_hot_mu);
+			auto it = s_hot.find(bpc);
+			return it == s_hot.end() ? 0 : it->second;
+		}
+		// The verdicts kept on disk per game (the cache folder, like the shader
+		// cache): a game's next run builds its blocks in their learned layout at
+		// once, no counters. Read before the game's first block, written a few
+		// seconds after new verdicts (on another thread).
+		u32 s_hot_crc = 0;         // the game whose verdicts are loaded
+		std::string s_hot_path;
+		u32 s_hot_unsaved = 0;     // verdicts since the last write
+		u64 s_hot_saved_at = 0;    // cntvct of the last write
+		std::string HotPathFor(const std::string& serial, u32 crc)
+		{
+			const std::string dir = Path::Combine(EmuFolders::Cache, "ee2");
+			FileSystem::EnsureDirectoryExists(dir.c_str(), false);
+			return Path::Combine(dir, fmt::format("{}_{:08X}.txt", serial.empty() ? std::string("unknown") : serial, crc));
+		}
+		// On the EE thread: the game changed (or is known now): its file in.
+		void LoadHotForGame()
+		{
+			const u32 crc = VMManager::GetDiscCRC();
+			if (crc == 0 || crc == s_hot_crc)
+				return; // not known yet: again at the next look
+			s_hot_crc = crc;
+			s_hot_path = HotPathFor(VMManager::GetDiscSerial(), crc);
+			std::FILE* f = FileSystem::OpenCFile(s_hot_path.c_str(), "r");
+			if (!f)
+				return;
+			std::lock_guard<std::mutex> lk(s_hot_mu);
+			char kind;
+			unsigned a, h;
+			while (std::fscanf(f, " %c %x %u", &kind, &a, &h) == 3)
+			{
+				if (kind == 'h')
+					s_hot[a] = static_cast<u8>(h);
+				else if (kind == 'l')
+					s_learned.insert(a);
+			}
+			std::fclose(f);
+			Console.WriteLn(fmt::format("EE2: {} branch verdicts, {} learned blocks from {}", s_hot.size(), s_learned.size(), s_hot_path));
+		}
+		void SaveHotSoon(u64 now, u64 freq)
+		{
+			if (!s_hot_unsaved || s_hot_path.empty() || now - s_hot_saved_at < freq * 5)
+				return;
+			s_hot_unsaved = 0;
+			s_hot_saved_at = now;
+			// Here only a copy of the tables; the text and the disk on the other thread.
+			std::vector<std::pair<u32, u8>> hot;
+			std::vector<u32> learned;
+			{
+				std::lock_guard<std::mutex> lk(s_hot_mu);
+				hot.assign(s_hot.begin(), s_hot.end());
+				learned.assign(s_learned.begin(), s_learned.end());
+			}
+			std::thread([path = s_hot_path, hot = std::move(hot), learned = std::move(learned)] {
+				std::string text;
+				text.reserve((hot.size() + learned.size()) * 16);
+				char line[32];
+				for (const auto& kv : hot)
+					text.append(line, std::snprintf(line, sizeof(line), "h %08x %u\n", kv.first, kv.second));
+				for (u32 st : learned)
+					text.append(line, std::snprintf(line, sizeof(line), "l %08x 0\n", st));
+				const std::string tmp = path + ".tmp";
+				if (FileSystem::WriteStringToFile(tmp.c_str(), text))
+					FileSystem::RenamePath(tmp.c_str(), path.c_str());
+			}).detach();
+		}
+		bool Learned(u32 start)
+		{
+			std::lock_guard<std::mutex> lk(s_hot_mu);
+			return s_learned.count(start) != 0;
+		}
+		constexpr u32 kBCnt = 1u << 18;
+		u32 s_bcnt[kBCnt];
+		std::atomic<u32> s_bcnt_next{0};
+		u32 NewCounter()
+		{
+			const u32 i = s_bcnt_next.fetch_add(1, std::memory_order_relaxed) & (kBCnt - 1);
+			s_bcnt[i] = 0;
+			return i;
+		}
+		constexpr int kMaxSegments = 16;
 		constexpr size_t kMaxSuperInsts = 256;
 
 		std::unordered_set<u32> s_need_full; // blocks a lazy side path of was taken in
@@ -394,18 +526,98 @@ namespace ee2
 		// on the same page (a clear of the page drops the whole block), while
 		// the segments fit the budget. The pc of the segment the budget left
 		// out, else 0.
+		// A trace: the superblock goes on at the taken side's target where it
+		// is the learned hot side (or an unconditional jump), on the same page,
+		// not back into the trace (a loop keeps its exit and event test).
+		bool TraceOn() { return !(Off2() & 1); }
+		bool TraceJumps() { return !(Off2() & 2); }
+		bool TraceTargetOk(const Block& head, u32 t);
+		bool TraceFollows(const Block& head, const Block* cur)
+		{
+			const Block::Plan& p = cur->plan;
+			if (!TraceOn() || !HotOn() || p.reg_jump || p.likely || p.slot_ends)
+				return false;
+			if (p.cond == 0xFF ? !TraceJumps() : p.hot != 2)
+				return false;
+			if (p.link == 31 && RetOn())
+				return false; // a call: BL into the callee's own block (its return by RET), no copy
+			if ((Off() & 0xC000) || g_ee2Ctx.cycle_rate != 0)
+				return false;
+			const u32 bpc = cur->start + static_cast<u32>(cur->insts.size()) * 4;
+			if (EmuConfig.Speedhacks.WaitLoop && WaitLoopMaySkip(p.target, bpc + 8))
+				return false;
+			return TraceTargetOk(head, p.target);
+		}
+		bool TracePagesOn() { return !(Off2() & 4); }
+		bool TraceRetOn() { return !(Off2() & 8); }
+		// A segment may start at `t`: not the head, not back into the trace (a
+		// loop keeps its exit and event test), on a page the trace may cover.
+		bool TraceTargetOk(const Block& head, u32 t)
+		{
+			if (t == head.start || (t & 3))
+				return false;
+			if ((t >> 12) != (head.start >> 12))
+			{
+				if (!TracePagesOn() || ((t >> 12) == 0x81) || ((t >> 12) == 0x80001))
+					return false;
+				if (mmap_GetRamPageInfo(t & 0x1FFFFFFF) == ProtMode_Manual)
+					return false;
+			}
+			for (const Block* s = &head; s; s = s->cont.get())
+				if (t >= s->start && t < s->start + static_cast<u32>(s->insts.size() + 2) * 4)
+					return false;
+			return true;
+		}
+		// A trap's rebuild: the old block's segments, followed as they were (page
+		// modes and such may have changed since; the layout must not).
+		struct WalkStep
+		{
+			u32 start;
+			bool tk;
+			u32 ret;
+		};
+		thread_local const std::vector<WalkStep>* s_walk_override = nullptr;
 		u32 WalkSegments(Block& head, u32 budget)
 		{
+			if (s_walk_override)
+			{
+				Block* cur = &head;
+				for (const WalkStep& w : *s_walk_override)
+				{
+					auto c = std::make_unique<Block>();
+					c->start = w.start;
+					c->phys = w.start & 0x1FFFFFFF;
+					c->eighths_per_cycle = head.eighths_per_cycle;
+					ScanPath(*c, w.start);
+					cur->cont = std::move(c);
+					cur->cont_tk = w.tk;
+					cur->cont_ret = w.ret;
+					cur = cur->cont.get();
+				}
+				return 0;
+			}
 			Block* cur = &head;
 			size_t total = cur->insts.size();
+			u32 calls[kMaxSegments];
+			int ncalls = 0; // the calls the trace went into: their return pcs
 			for (int seg = 1; SuperOn() && seg < kMaxSegments; seg++)
 			{
 				const Block::Plan& p = cur->plan;
-				if (cur->end != End::Branch || !p.native || p.cond == 0xFF || p.likely)
+				if (cur->end != End::Branch || !p.native || p.likely)
 					break;
-				const u32 next = cur->start + static_cast<u32>(cur->insts.size() + 2) * 4;
-				if ((next >> 12) != (head.start >> 12) || (next & 0xFFF) == 0)
+				const u32 bpc = cur->start + static_cast<u32>(cur->insts.size()) * 4;
+				u32 ret = 0;
+				if (p.reg_jump && p.rs == 31 && p.link == 0 && ncalls > 0 && TraceRetOn() && TraceOn() && HotOn() &&
+					!p.slot_ends && !(Off() & 0xC000) && g_ee2Ctx.cycle_rate == 0 && TraceTargetOk(head, calls[ncalls - 1]))
+					ret = calls[--ncalls];
+				const bool tk = !ret && TraceFollows(head, cur);
+				if (!tk && !ret && (p.cond == 0xFF || p.hot == 2))
 					break;
+				const u32 next = ret ? ret : tk ? p.target : bpc + 8;
+				if (!tk && !ret && ((next >> 12) != (head.start >> 12) || (next & 0xFFF) == 0))
+					break;
+				if (tk && p.link == 31 && p.cond == 0xFF)
+					calls[ncalls++] = bpc + 8;
 				auto c = std::make_unique<Block>();
 				c->start = next;
 				c->phys = next & 0x1FFFFFFF;
@@ -417,6 +629,8 @@ namespace ee2
 				if (total > budget)
 					return budget < kMaxSuperInsts && total <= kMaxSuperInsts ? next : 0;
 				cur->cont = std::move(c);
+				cur->cont_tk = tk;
+				cur->cont_ret = ret;
 				cur = cur->cont.get();
 			}
 			return 0;
@@ -474,6 +688,7 @@ namespace ee2
 			if (!b->manual)
 				for (const Block* c = b.get(); c; c = c->cont.get())
 				{
+					b->check_at.push_back({c->start, static_cast<u32>(c->insts.size() + (c->end == End::Branch ? 1 : 0) + (c->plan.native ? 1 : 0))});
 					for (const Inst& in : c->insts)
 						b->check.push_back(in.code);
 					if (c->end == End::Branch)
@@ -602,16 +817,21 @@ namespace ee2
 
 		// The builders on the garland: wherever there are three little cores or
 		// more (debug.armsx2.ee2bg=0 keeps building on the EE thread, =1 forces it).
-		bool BgOn()
+		// 1: the EE thread asks for each new block and waits for it. 2: it never
+		// waits: a new block is built here, on the fast core, at once, and the
+		// little cores build ahead what comes after it (installed here between
+		// blocks); the links then need no pending test, as with no builders.
+		int BgMode()
 		{
-			static const bool v = [] {
+			static const int v = [] {
 				char b[PROP_VALUE_MAX] = {};
-				if (Ee2Prop("debug.armsx2.ee2bg", b) > 0 && (b[0] == '0' || b[0] == '1'))
-					return b[0] == '1';
-				return GSLittleStage::BuilderMask() != 0;
+				if (Ee2Prop("debug.armsx2.ee2bg", b) > 0 && b[0] >= '0' && b[0] <= '2')
+					return b[0] - '0';
+				return GSLittleStage::BuilderMask() != 0 ? 1 : 0;
 			}();
 			return v;
 		}
+		bool BgOn() { return BgMode() != 0; }
 
 		// Waits for the slot's state, the core asleep in WFE until the line changes.
 		void BgWaitFor(u32 want)
@@ -753,6 +973,8 @@ namespace ee2
 			if (!out.empty())
 			{
 				last_of_first->cont.reset(); // the head is its first portion
+				last_of_first->cont_tk = false;
+				last_of_first->cont_ret = 0;
 				head->cut = true;
 			}
 			return head;
@@ -917,7 +1139,7 @@ namespace ee2
 				}
 				// Builder 0 is on duty: asks only, so it is free whenever the EE
 				// thread asks (it asks one block at a time).
-				if (index != 0 && BuildAhead(index))
+				if ((index != 0 || BgMode() == 2) && BuildAhead(index)) // mode 2: no asks, every builder ahead
 					continue;
 				// Idle: a short WFE wait on the slot's line (an ask or new work
 				// writes it), then asleep in the OS until woken.
@@ -1012,6 +1234,18 @@ namespace ee2
 				if (Block* got = Install(std::move(r)))
 					return got; // built ahead, not installed yet
 			}
+			if (BgMode() == 2)
+			{
+				{
+					std::lock_guard<std::mutex> lk(s_q_mu);
+					QueueEpoch();
+					s_seen.insert(pc);
+				}
+				Block* r = Build(pc);
+				if (r)
+					QueueNext(*r, 0);
+				return r;
+			}
 			// The arbiter, here on the fast core: the scan, the cycle model and
 			// the plan, the portions out to the free builders at once; the code
 			// itself is the garland's. A block a builder is already on is waited for.
@@ -1067,6 +1301,8 @@ namespace ee2
 
 		Block* LookupSlow(u32 pc)
 		{
+			if (s_hot_crc == 0 && HotOn())
+				LoadHotForGame(); // before the game's blocks are built
 			auto it = s_blocks.find(pc);
 			if (it != s_blocks.end())
 			{
@@ -1146,6 +1382,7 @@ namespace ee2
 		thread_local u8* s_chunk_end = nullptr;
 		thread_local u8* s_block_start = nullptr; // of the block being emitted
 		thread_local bool s_slot_handler = false;  // its taken slot may run a handler
+		thread_local bool s_block_raises = false;  // the block sets the pending flag itself (SetPendingFlag)
 		// Fastmem sites: the access instruction and its page-table path, so a
 		// fault there can patch the site to that path (HandleFault).
 		struct PendingFault
@@ -1153,7 +1390,9 @@ namespace ee2
 			ptrdiff_t site;
 			a64::Label* vm;
 		};
-		thread_local std::vector<PendingFault> s_new_faults;
+		// One heap object per thread behind a plain pointer: no TLS wrapper call (__tls_init) on each use.
+		std::vector<PendingFault>& s_new_faults_tls() { thread_local std::vector<PendingFault>* p = nullptr; if (!p) [[unlikely]] p = new std::vector<PendingFault>(); return *p; }
+#define s_new_faults (s_new_faults_tls())
 		std::unordered_map<uptr, uptr> s_fault_sites; // site -> page-table path
 		constexpr size_t kScratch = 256 * 1024;        // a block never needs more
 		constexpr size_t kCodeChunk = 2 * 1024 * 1024; // a builder's share of the region at a time
@@ -1173,15 +1412,19 @@ namespace ee2
 		// around calls into C, at the exit stub, and back from them after.
 		const a64::Register RCYC = a64::x25;
 
+		// The stubs: one copy at the region's start (RunLoop enters through
+		// it) and one at the start of every chunk, which that chunk's blocks
+		// use: their branches to them stay short (same 2 MB chunk).
 		constexpr size_t kStubBytes = 4096;
 		const u8* s_enter = nullptr;
-		const u8* s_exit = nullptr;
-		const u8* s_dispatch = nullptr;
+		thread_local const u8* s_exit = nullptr;
+		thread_local const u8* s_exit_pinned = nullptr;
+		thread_local const u8* s_dispatch = nullptr;
 		// Shared tails of the blocks' side exits (w0 = the pc to store).
-		const u8* s_pc_dispatch = nullptr; // on through the dispatch
-		const u8* s_pc_event = nullptr;    // the event test, then the dispatch
-		const u8* s_pc_exit = nullptr;     // back to RunLoop
-		const u8* s_taken_c = nullptr;     // the C taken-branch tail (w1 = target)
+		thread_local const u8* s_pc_dispatch = nullptr; // on through the dispatch
+		thread_local const u8* s_pc_event = nullptr;    // the event test, then the dispatch
+		thread_local const u8* s_pc_exit = nullptr;     // back to RunLoop
+		thread_local const u8* s_taken_c = nullptr;     // the C taken-branch tail (w1 = target)
 
 		constexpr s64 GprOff(u32 r) { return static_cast<s64>(offsetof(cpuRegisters, GPR) + r * sizeof(GPR_reg)); }
 		constexpr s64 kOffHI = static_cast<s64>(offsetof(cpuRegisters, HI));
@@ -1203,6 +1446,10 @@ namespace ee2
 		constexpr s64 kCtxFn = static_cast<s64>(offsetof(Ee2Ctx, fn));
 		constexpr s64 kCtxVmapP = static_cast<s64>(offsetof(Ee2Ctx, vmapp));
 		constexpr s64 kCtxJump = static_cast<s64>(offsetof(Ee2Ctx, jump_to));
+		constexpr s64 kCtxRsTop = static_cast<s64>(offsetof(Ee2Ctx, rs_top));
+		constexpr s64 kCtxRs = static_cast<s64>(offsetof(Ee2Ctx, rs));
+		static_assert((kCtxRs & 255) == 0);
+		constexpr s64 kCtxRsPtr = static_cast<s64>(offsetof(Ee2Ctx, rs_ptr));
 		constexpr s64 kCtxVShift = static_cast<s64>(offsetof(Ee2Ctx, vshift));
 		constexpr s64 kCtxVEnMask = static_cast<s64>(offsetof(Ee2Ctx, venmask));
 		constexpr s64 kCtxVtmp = static_cast<s64>(offsetof(Ee2Ctx, vtmp));
@@ -1235,6 +1482,151 @@ namespace ee2
 			armAsm->dci(op | (static_cast<u32>(off >> scale) << 10) | (b.GetCode() << 5) | rt.GetCode());
 			return true;
 		}
+		// The commonest data-processing forms encoded straight (no macro
+		// assembler: no pool check per instruction); anything else goes to vixl.
+		bool RawOn() { return !(Off() & 0x40000) && !(Off2() & 1024); }
+		bool RawRegOk(const a64::Register& r) { return !r.IsSP() && !r.IsZero(); }
+		// A register's number in an instruction word: vixl keeps sp under an
+		// internal code (not 31), so a raw word must not take GetCode() of sp.
+		u32 RawNum(const a64::Register& r) { return r.IsSP() ? 31u : r.GetCode(); }
+		// ADD/SUB/ADDS/SUBS (op 0..3); rd may be zr only for the S forms.
+		bool RawAddSub(u32 op, const a64::Register& rd, const a64::Register& rn, const a64::Operand& o)
+		{
+			if (!RawOn() || rd.GetSizeInBits() != rn.GetSizeInBits())
+				return false;
+			const u32 sf = rd.Is64Bits() ? 1u << 31 : 0;
+			const bool s = (op & 1) != 0;
+			const u32 d = RawNum(rd), n = RawNum(rn);
+			if (o.IsImmediate())
+			{
+				s64 v = o.GetImmediate();
+				u32 o2 = op;
+				if (v < 0)
+				{
+					v = -v;
+					o2 ^= 2; // add <-> sub
+				}
+				if (rn.IsZero() || (rd.IsZero() && !s) || (rd.IsSP() && s))
+					return false;
+				u32 sh = 0;
+				if (v > 4095)
+				{
+					if ((v & 0xFFF) != 0 || v > (s64{4095} << 12))
+						return false;
+					v >>= 12;
+					sh = 1u << 22;
+				}
+				armAsm->dci(0x11000000u | sf | (o2 >> 1) << 30 | (o2 & 1) << 29 | sh | static_cast<u32>(v) << 10 | n << 5 | d);
+				return true;
+			}
+			const u32 opb = (op >> 1) << 30 | (op & 1) << 29;
+			if (o.IsPlainRegister() || o.IsShiftedRegister())
+			{
+				const a64::Register& m = o.GetRegister();
+				if (rn.IsSP() || rd.IsSP() || m.IsSP() || m.GetSizeInBits() != rd.GetSizeInBits() || (rd.IsZero() && !s))
+					return false;
+				const a64::Shift sh = o.IsPlainRegister() ? a64::LSL : o.GetShift();
+				const u32 amt = o.IsPlainRegister() ? 0 : o.GetShiftAmount();
+				if (sh != a64::LSL && sh != a64::LSR && sh != a64::ASR)
+					return false;
+				const u32 shv = sh == a64::LSL ? 0 : sh == a64::LSR ? 1 : 2;
+				armAsm->dci(0x0B000000u | sf | opb | shv << 22 | m.GetCode() << 16 | amt << 10 | n << 5 | d);
+				return true;
+			}
+			if (o.IsExtendedRegister())
+			{
+				const a64::Register& m = o.GetRegister();
+				const a64::Extend e = o.GetExtend();
+				const u32 amt = o.GetShiftAmount();
+				if (rn.IsZero() || (rd.IsZero() && !s) || (rd.IsSP() && s) || amt > 4 || m.IsSP())
+					return false;
+				u32 opt;
+				switch (e)
+				{
+					case a64::UXTB: opt = 0; break;
+					case a64::UXTH: opt = 1; break;
+					case a64::UXTW: opt = 2; break;
+					case a64::UXTX: opt = 3; break;
+					case a64::SXTB: opt = 4; break;
+					case a64::SXTH: opt = 5; break;
+					case a64::SXTW: opt = 6; break;
+					case a64::SXTX: opt = 7; break;
+					default: return false;
+				}
+				armAsm->dci(0x0B200000u | sf | opb | m.GetCode() << 16 | opt << 13 | amt << 10 | n << 5 | d);
+				return true;
+			}
+			return false;
+		}
+		void EAdd(const a64::Register& rd, const a64::Register& rn, const a64::Operand& o) { if (!RawAddSub(0, rd, rn, o)) armAsm->Add(rd, rn, o); }
+		void ESub(const a64::Register& rd, const a64::Register& rn, const a64::Operand& o) { if (!RawAddSub(2, rd, rn, o)) armAsm->Sub(rd, rn, o); }
+		void ECmp(const a64::Register& rn, const a64::Operand& o)
+		{
+			const a64::Register z = rn.Is64Bits() ? a64::Register(a64::xzr) : a64::Register(a64::wzr);
+			if (!RawAddSub(3, z, rn, o))
+				armAsm->Cmp(rn, o);
+		}
+		// AND/ORR/EOR (0/1/2) with a register operand (shifted or plain).
+		bool RawLogic(u32 op, const a64::Register& rd, const a64::Register& rn, const a64::Operand& o)
+		{
+			if (!RawOn() || !(o.IsPlainRegister() || o.IsShiftedRegister()))
+				return false;
+			const a64::Register& m = o.GetRegister();
+			if (rd.IsSP() || rn.IsSP() || m.IsSP() || rd.GetSizeInBits() != rn.GetSizeInBits() || m.GetSizeInBits() != rd.GetSizeInBits())
+				return false;
+			const a64::Shift sh = o.IsPlainRegister() ? a64::LSL : o.GetShift();
+			const u32 amt = o.IsPlainRegister() ? 0 : o.GetShiftAmount();
+			const u32 shv = sh == a64::LSL ? 0 : sh == a64::LSR ? 1 : sh == a64::ASR ? 2 : 3;
+			const u32 sf = rd.Is64Bits() ? 1u << 31 : 0;
+			static constexpr u32 base[3] = {0x0A000000u, 0x2A000000u, 0x4A000000u};
+			armAsm->dci(base[op] | sf | shv << 22 | m.GetCode() << 16 | amt << 10 | rn.GetCode() << 5 | rd.GetCode());
+			return true;
+		}
+		void EAnd(const a64::Register& rd, const a64::Register& rn, const a64::Operand& o) { if (!RawLogic(0, rd, rn, o)) armAsm->And(rd, rn, o); }
+		void EOrr(const a64::Register& rd, const a64::Register& rn, const a64::Operand& o) { if (!RawLogic(1, rd, rn, o)) armAsm->Orr(rd, rn, o); }
+		// The vector forms go to vixl as they were.
+		void EAdd(const a64::VRegister& d, const a64::VRegister& a, const a64::VRegister& b) { armAsm->Add(d, a, b); }
+		void ESub(const a64::VRegister& d, const a64::VRegister& a, const a64::VRegister& b) { armAsm->Sub(d, a, b); }
+		void EAnd(const a64::VRegister& d, const a64::VRegister& a, const a64::VRegister& b) { armAsm->And(d, a, b); }
+		void EOrr(const a64::VRegister& d, const a64::VRegister& a, const a64::VRegister& b) { armAsm->Orr(d, a, b); }
+		void EOrr(const a64::VRegister& d, int imm, int shift = 0) { armAsm->Orr(d, imm, shift); }
+		void EAnd(const a64::Register& rd, const a64::Register& rn, const a64::Operand& o, bool) = delete;
+		// MOV between general registers (ORR with zr, or ADD #0 for sp).
+		void EMovR(const a64::Register& rd, const a64::Register& rn)
+		{
+			if (RawOn() && rd.GetSizeInBits() == rn.GetSizeInBits() && !rd.IsZero())
+			{
+				const u32 sf = rd.Is64Bits() ? 1u << 31 : 0;
+				if (rd.IsSP() || rn.IsSP())
+				{
+					if (!rn.IsZero())
+					{
+						armAsm->dci(0x11000000u | sf | RawNum(rn) << 5 | RawNum(rd));
+						return;
+					}
+				}
+				else
+				{
+					if (rd.GetCode() == rn.GetCode() && rd.Is64Bits())
+						return; // mov x, x
+					armAsm->dci(0x2A0003E0u | sf | rn.GetCode() << 16 | rd.GetCode());
+					return;
+				}
+			}
+			armAsm->Mov(rd, rn);
+		}
+		// Branches to the block's own labels as plain assembler branches: no
+		// veneer-pool bookkeeping per branch and per bind (a block's code is
+		// under the shortest range, 32 KB, else it is emitted again the vixl way).
+		thread_local bool s_raw_br = false;
+		bool RawBrOn() { return !(Off2() & 2048); }
+		void EB(a64::Label* l) { if (s_raw_br) armAsm->b(l); else armAsm->B(l); }
+		void EB(a64::Condition c, a64::Label* l) { if (s_raw_br) armAsm->b(l, c); else armAsm->B(c, l); }
+		void ETbz(const a64::Register& r, unsigned bit, a64::Label* l) { if (s_raw_br) armAsm->tbz(r, bit, l); else armAsm->Tbz(r, bit, l); }
+		void ETbnz(const a64::Register& r, unsigned bit, a64::Label* l) { if (s_raw_br) armAsm->tbnz(r, bit, l); else armAsm->Tbnz(r, bit, l); }
+		void ECbz(const a64::Register& r, a64::Label* l) { if (s_raw_br) armAsm->cbz(r, l); else armAsm->Cbz(r, l); }
+		void ECbnz(const a64::Register& r, a64::Label* l) { if (s_raw_br) armAsm->cbnz(r, l); else armAsm->Cbnz(r, l); }
+		void EBind(a64::Label* l) { if (s_raw_br) armAsm->bind(l); else armAsm->Bind(l); }
 		// A 32-bit constant into a W register: MOVZ or MOVN alone, else MOVZ and
 		// MOVK (guest pcs and instruction words rarely fit anything shorter).
 		void EMovW(const a64::Register& rd, u32 v)
@@ -1276,6 +1668,12 @@ namespace ee2
 		// VU0 known not running a micro program on the main line since the
 		// last check: only a call (or a side path that calls) can start one.
 		thread_local bool s_vbusy_ok = false;
+		// The VU fast path checks inputs that are not known clean (A.vfin), not
+		// every result: a result of clean lanes (chop rounding) has no exponent
+		// 255. Off2 32768: the old way, every result checked.
+		bool VFinOn() { return !(Off2() & 32768); }
+		void VFinForget(int why = 3);
+		thread_local bool s_in_slot = false; // emitting a delay slot (no exit after it)
 		// What RCYC is known to be at least on the main line (0 after a
 		// conversion or a call that may have consumed it).
 		thread_local u32 s_rcyc_min = 0;
@@ -1292,6 +1690,7 @@ namespace ee2
 		void EmitCall(const void* fn)
 		{
 			s_vbusy_ok = false;
+			VFinForget(0);
 			AlignForget();
 			std::unique_lock<std::mutex> slk(s_slots_mu);
 			auto it = s_fn_slots.find(fn);
@@ -1325,6 +1724,14 @@ namespace ee2
 		//////////////////////////////////////////////////////////////////////
 
 		// TEMP bisect: debug.armsx2.ee2off bits disable 1 regcache, 2 memfast, 4 trap, 8 pure, 16 chain, 32 bc1, 64 fpr mem
+		u32 Off2()
+		{
+			static const u32 v = [] {
+				char b[PROP_VALUE_MAX] = {};
+				return Ee2Prop("debug.armsx2.ee2off2", b) > 0 ? static_cast<u32>(strtoul(b, nullptr, 0)) : 0u;
+			}();
+			return v;
+		}
 		u32 Off()
 		{
 			static const u32 v = [] {
@@ -1343,9 +1750,11 @@ namespace ee2
 		{
 			kCatOther, kCatInt, kCatMem, kCatPure, kCatCop1, kCatHandler, kCatVuMacro, kCatVuSetup,
 			kCatFmac, kCatFmacFast, kCatFlags, kCatTrial, kCatVuMove, kCatVuFlush, kCatWriteBack,
-			kCatBranch, kCatTail, kCatLink,
+			kCatBranch, kCatTail, kCatLink, kCatReload, kCatVReload,
 		};
-		thread_local std::vector<std::pair<u32, u8>> s_marks;
+		// One heap object per thread behind a plain pointer: no TLS wrapper call (__tls_init) on each use.
+		std::vector<std::pair<u32, u8>>& s_marks_tls() { thread_local std::vector<std::pair<u32, u8>>* p = nullptr; if (!p) [[unlikely]] p = new std::vector<std::pair<u32, u8>>(); return *p; }
+#define s_marks (s_marks_tls())
 		thread_local u8 s_cat = kCatOther;
 		thread_local bool s_cold_now = false;
 		void Mark(u8 c);
@@ -1359,7 +1768,11 @@ namespace ee2
 		template <typename B>
 		void DumpBlock(const B& b, const u8* host, u32 size, u32 from = 0)
 		{
-			static FILE* f = std::fopen("/sdcard/Android/data/com.armsx2/files/ee2code.bin", "wb");
+			static FILE* f = [] {
+				const char* tag = std::getenv("DEBUG_ARMSX2_DUMPTAG"); // TEMP: a run's own dump
+				const std::string path = std::string("/sdcard/Android/data/com.armsx2/files/ee2code") + (tag ? std::string("-") + tag : std::string()) + ".bin";
+				return std::fopen(path.c_str(), "wb");
+			}();
 			if (!f)
 				return;
 			const u32 head[4] = {0x4B423245u, b.start, static_cast<u32>(b.insts.size()), size};
@@ -1421,10 +1834,12 @@ namespace ee2
 			s8 vguest_of[kVPool];
 			bool vdirty[kVPool];
 			u32 vlast[kVPool];
+			u8 vfin[kVPool]; // lanes (x=8 y=4 z=2 w=1) known not of exponent 255 (checked, or made from checked ones)
 			bool vconst;  // v28-v31 hold the constants
 			bool vflags;  // FMAC flags pending in v26/v27
 			u32 vcode_vu; // the last in-line FMAC (VU0.code), 0 none since the last flush
 			u32 vcode_cpu; // the last in-line COP2 instruction (cpuRegs.code)
+			u8 gfin[40];     // the same for a VF evicted to memory (by VPick), taken back when it is loaded again
 		};
 		thread_local Alloc A;
 		void VuFlush();
@@ -1443,6 +1858,104 @@ namespace ee2
 		constexpr int kPinned = 4;
 		constexpr u8 kPinnedGuest[kPinned] = {2, 29, 3, 4};
 		bool PinOn() { return !(Off() & 0x1000000); }
+
+		// A page's extra registers: the guest registers its code uses most
+		// (past the pinned four), in pool slots [kPinned, kPinned + n) on every
+		// block of the page. A link inside the page keeps them in their
+		// registers; a way out of the page stores them; a block's entry (from
+		// anywhere else) loads them. Counted once from the page's words.
+		constexpr int kMaxX = 4;
+		struct PageX
+		{
+			u8 n = 0;
+			u8 g[kMaxX] = {};
+			u32 sig = 0;
+			u8 written = 0; // bit i: the page's code may write g[i] (else cpuRegs always has it)
+		};
+		std::mutex s_px_mu;
+		std::unordered_map<u32, PageX> s_pagex; // physical page -> its set
+		bool PxOn() { return !(Off2() & 32); }
+		int PxCount()
+		{
+			static const int v = [] {
+				char b[PROP_VALUE_MAX] = {};
+				const int n = Ee2Prop("debug.armsx2.ee2px", b) > 0 ? static_cast<int>(strtol(b, nullptr, 0)) : 0; // v1 lost on qemu (+0.2M): off unless asked
+				return std::clamp(n, 0, kMaxX);
+			}();
+			return v;
+		}
+		PageX PageExtras(u32 pc)
+		{
+			const u32 key = (pc & 0x1FFFFFFF) >> 12;
+			std::lock_guard<std::mutex> lk(s_px_mu);
+			auto it = s_pagex.find(key);
+			if (it != s_pagex.end())
+				return it->second;
+			u32 uses[32] = {};
+			u32 wr = 0; // registers the page's code may write
+			const u32 base = (pc & 0x1FFFFFFF) & ~0xFFFu;
+			const u32* const words = reinterpret_cast<const u32*>(PSM(base));
+			if (words)
+				for (u32 i = 0; i < 1024; i++)
+				{
+					const u32 w = words[i];
+					const u32 op = w >> 26, rs = (w >> 21) & 31, rt = (w >> 16) & 31, rd = (w >> 11) & 31;
+					if (op == 0 || op == 0x1C) // SPECIAL, MMI
+						uses[rs]++, uses[rt]++, uses[rd]++, wr |= 1u << rd;
+					else if (op == 0x10 || op == 0x11 || op == 0x12) // COPn moves
+						uses[rt]++, wr |= rs < 4 ? 1u << rt : 0; // MFC/DMFC/CFC write rt
+					else if (op != 2 && op != 3) // not J/JAL
+					{
+						uses[rs]++, uses[rt]++;
+						// Arithmetic immediates and loads write rt (stores, branches, cache: not).
+						if ((op >= 0x08 && op <= 0x0F) || (op >= 0x18 && op <= 0x1B) || op == 0x1E || (op >= 0x20 && op <= 0x27) || op == 0x37)
+							wr |= 1u << rt;
+						if (op == 1 && (rt & 0x10)) // BxxZAL
+							wr |= 1u << 31;
+					}
+					else if (op == 3)
+						wr |= 1u << 31;
+				}
+			PageX x;
+			uses[0] = 0;
+			for (int i = 0; i < kPinned; i++)
+				uses[kPinnedGuest[i]] = 0;
+			for (int k = 0; k < PxCount(); k++)
+			{
+				int best = 0;
+				for (int r = 1; r < 32; r++)
+					if (uses[r] > uses[best])
+						best = r;
+				if (uses[best] < 8)
+					break;
+				if (wr & (1u << best))
+					x.written |= 1u << x.n;
+				x.g[x.n++] = static_cast<u8>(best);
+				uses[best] = 0;
+			}
+			if (x.n)
+				x.sig = 0x80000000u | (static_cast<u32>(x.written) << 24) | (x.n << 20) | (x.g[0] << 15) | (x.g[1] << 10) | (x.g[2] << 5) | x.g[3];
+			s_pagex.emplace(key, x);
+			return x;
+		}
+		// The set its signature names (a trap's rebuild keeps the old block's).
+		PageX PageXOf(u32 sig)
+		{
+			PageX x;
+			if (!sig)
+				return x;
+			x.n = static_cast<u8>((sig >> 20) & 7);
+			const u8 g[kMaxX] = {static_cast<u8>((sig >> 15) & 31), static_cast<u8>((sig >> 10) & 31), static_cast<u8>((sig >> 5) & 31), static_cast<u8>(sig & 31)};
+			std::memcpy(x.g, g, sizeof(g));
+			x.written = static_cast<u8>((sig >> 24) & 15);
+			x.sig = sig;
+			return x;
+		}
+		thread_local s64 s_px_override = -1;
+		thread_local PageX s_px;      // the block being emitted's page set
+		thread_local u32 s_px_page = 0;
+		// A link to `target` stays inside the page (its extras kept in registers).
+		bool Internal(u32 target) { return s_px.n && ((target & 0x1FFFFFFF) >> 12) == s_px_page; }
 		int PinSlot(u32 r)
 		{
 			if (!PinOn())
@@ -1450,9 +1963,21 @@ namespace ee2
 			for (int i = 0; i < kPinned; i++)
 				if (kPinnedGuest[i] == r)
 					return i;
+			for (int i = 0; i < s_px.n; i++)
+				if (s_px.g[i] == r)
+					return kPinned + i;
 			return -1;
 		}
-		int FirstFree() { return PinOn() ? kPinned : 0; }
+		int FirstFree() { return PinOn() ? kPinned + s_px.n : 0; }
+		u32 SlotGuest(int h) { return h < kPinned ? kPinnedGuest[h] : s_px.g[h - kPinned]; }
+		int Slots() { return PinOn() ? kPinned + s_px.n : 0; }
+		// On a way out of the page that skipped the store (a cold path of an inside link).
+		void StoreExtras(const PageX& x)
+		{
+			for (int i = 0; i < x.n; i++)
+				if ((x.written >> i) & 1)
+					EStr(kPoolRegs[kPinned + i], Gpr(x.g[i]));
+		}
 
 		// Memory accesses off one base register in a row: x3 = the fastmem
 		// window + the base (zero-extended) after the first, the rest are one
@@ -1476,6 +2001,8 @@ namespace ee2
 			std::memset(A.vguest_of, -1, sizeof(A.vguest_of));
 			std::memset(A.vdirty, 0, sizeof(A.vdirty));
 			std::memset(A.vlast, 0, sizeof(A.vlast));
+			std::memset(A.vfin, 0, sizeof(A.vfin));
+			std::memset(A.gfin, 0, sizeof(A.gfin));
 			A.vconst = false;
 			A.vflags = false;
 			A.vcode_vu = 0;
@@ -1483,31 +2010,55 @@ namespace ee2
 			s_vbusy_ok = false;
 			AlignForget();
 			s_rcyc_min = 0;
-			if (PinOn())
-				for (int i = 0; i < kPinned; i++)
-				{
-					A.host_of[kPinnedGuest[i]] = static_cast<s8>(i);
-					A.guest_of[i] = static_cast<s8>(kPinnedGuest[i]);
-				}
+			for (int i = 0; i < Slots(); i++)
+			{
+				A.host_of[SlotGuest(i)] = static_cast<s8>(i);
+				A.guest_of[i] = static_cast<s8>(SlotGuest(i));
+				// cpuRegs may be behind: blocks pass them in registers only (an extra
+				// the page never writes: cpuRegs always has it).
+				A.dirty[i] = i < kPinned || (s_px.written >> (i - kPinned)) & 1;
+			}
 		}
 
 		// Before going on to another block: the pinned ones the block dropped,
 		// back from cpuRegs (which has them: every way out writes back first).
+		void StoreBack(int h);
+		void Unmap(int h);
 		void RestorePinned()
 		{
-			if (!PinOn())
-				return;
-			for (int i = 0; i < kPinned; i++)
+			for (int i = 0; i < Slots(); i++)
 			{
-				const u32 g = kPinnedGuest[i];
-				if (A.host_of[g] < 0)
+				const u32 g = SlotGuest(i);
+				if (A.host_of[g] != i)
 				{
+					if (A.guest_of[i] >= 0)
+					{
+						if (A.dirty[i])
+							StoreBack(i);
+						Unmap(i);
+					}
+					if (A.host_of[g] >= 0)
+					{
+						const int h = A.host_of[g];
+						if (A.dirty[h])
+							StoreBack(h);
+						Unmap(h);
+					}
 					ELdr(kPoolRegs[i], Gpr(g));
 					A.host_of[g] = static_cast<s8>(i);
 					A.guest_of[i] = static_cast<s8>(g);
 					A.dirty[i] = false;
 				}
 			}
+		}
+		// Into cpuRegs on a way out to C (the stubs): blocks pass them in
+		// registers only.
+		void StorePinnedAll()
+		{
+			if (!PinOn())
+				return;
+			for (int i = 0; i < kPinned; i++)
+				EStr(kPoolRegs[i], Gpr(kPinnedGuest[i]));
 		}
 		// After a call into C on a way out to another block: all of them.
 		void LoadPinnedAll()
@@ -1573,6 +2124,7 @@ namespace ee2
 				h = PinSlot(r);
 				if (h < 0)
 					h = Pick();
+				CatScope rl(kCatReload);
 				ELdr(kPoolRegs[h], Gpr(r));
 				A.host_of[r] = static_cast<s8>(h);
 				A.guest_of[h] = static_cast<s8>(r);
@@ -1626,6 +2178,33 @@ namespace ee2
 					StoreBack(h);
 					A.dirty[h] = false;
 				}
+			VuFlush();
+			VuForget();
+		}
+
+		// Before going on to another block: as WriteBackAll, except the pinned
+		// ones, which go on in their registers (made whole); the stubs store
+		// them on the way to C.
+		void WriteBackLink(bool internal = false)
+		{
+			CatScope cat_scope(kCatWriteBack);
+			for (int h = 0; h < kPool; h++)
+			{
+				if (!A.dirty[h])
+					continue;
+				if (PinOn() && h < kPinned && A.guest_of[h] == kPinnedGuest[h])
+				{
+					Whole(h);
+					continue;
+				}
+				if (internal && h >= kPinned && h < Slots() && A.guest_of[h] == static_cast<s8>(SlotGuest(h)))
+				{
+					Whole(h); // the page's extra goes on in its register
+					continue;
+				}
+				StoreBack(h);
+				A.dirty[h] = false;
+			}
 			VuFlush();
 			VuForget();
 		}
@@ -1735,7 +2314,7 @@ namespace ee2
 				armAsm->Lsr(a64::x1, t, 32);
 				armAsm->Cls(a64::w1, a64::w1);
 				const a64::Register d = Write(rd);
-				armAsm->Orr(d, a64::x0, a64::Operand(a64::x1, a64::LSL, 32));
+				EOrr(d, a64::x0, a64::Operand(a64::x1, a64::LSL, 32));
 				return true;
 			}
 			if (k == kNone)
@@ -1771,15 +2350,15 @@ namespace ee2
 					armAsm->Ins(v0.V4S(), 2, v2.V4S(), 0);
 					break;
 				case kPceqw: armAsm->Cmeq(v0.V4S(), v1.V4S(), v2.V4S()); break;
-				case kPor: armAsm->Orr(v0.V16B(), v1.V16B(), v2.V16B()); break;
-				case kPand: armAsm->And(v0.V16B(), v1.V16B(), v2.V16B()); break;
+				case kPor: EOrr(v0.V16B(), v1.V16B(), v2.V16B()); break;
+				case kPand: EAnd(v0.V16B(), v1.V16B(), v2.V16B()); break;
 				case kPxor: armAsm->Eor(v0.V16B(), v1.V16B(), v2.V16B()); break;
 				case kPnor:
-					armAsm->Orr(v0.V16B(), v1.V16B(), v2.V16B());
+					EOrr(v0.V16B(), v1.V16B(), v2.V16B());
 					armAsm->Mvn(v0.V16B(), v0.V16B());
 					break;
-				case kPaddw: armAsm->Add(v0.V4S(), v1.V4S(), v2.V4S()); break;
-				case kPsubw: armAsm->Sub(v0.V4S(), v1.V4S(), v2.V4S()); break;
+				case kPaddw: EAdd(v0.V4S(), v1.V4S(), v2.V4S()); break;
+				case kPsubw: ESub(v0.V4S(), v1.V4S(), v2.V4S()); break;
 				default: break;
 			}
 			InvalidateGuest(rd);
@@ -1816,7 +2395,7 @@ namespace ee2
 				const a64::Register d = Write(rt);
 				ELdr(d.W(), a64::MemOperand(RSTATE, static_cast<s64>(offsetof(cpuRegisters, CP0) + rd * 4)));
 				if (rd == 12)
-					armAsm->And(d.W(), d.W(), 0xf0c79c1fu);
+					EAnd(d.W(), d.W(), 0xf0c79c1fu);
 				armAsm->Sxtw(d, d.W());
 				return true;
 			}
@@ -1871,7 +2450,7 @@ namespace ee2
 						const a64::Register s = Read(rs, x1);
 						Read(rd, a64::x2);
 						const a64::Register d = Write(rd);
-						armAsm->Cmp(t, 0);
+						ECmp(t, 0);
 						armAsm->Csel(d, s, d, fn == 0x0A ? a64::eq : a64::ne);
 						return true;
 					}
@@ -1936,9 +2515,9 @@ namespace ee2
 						const a64::Register t = ReadW(rt, x1);
 						const a64::Register d = Write(rd);
 						if (fn == 0x21)
-							armAsm->Add(d.W(), s.W(), t.W());
+							EAdd(d.W(), s.W(), t.W());
 						else
-							armAsm->Sub(d.W(), s.W(), t.W());
+							ESub(d.W(), s.W(), t.W());
 						SetLazy(rd, d);
 						return true;
 					}
@@ -1971,14 +2550,14 @@ namespace ee2
 						const a64::Register d = Write(rd);
 						switch (fn)
 						{
-							case 0x24: armAsm->And(d, s, t); break;
-							case 0x25: armAsm->Orr(d, s, t); break;
+							case 0x24: EAnd(d, s, t); break;
+							case 0x25: EOrr(d, s, t); break;
 							case 0x26: armAsm->Eor(d, s, t); break;
-							case 0x27: armAsm->Orr(d, s, t); armAsm->Mvn(d, d); break;
-							case 0x2D: armAsm->Add(d, s, t); break;
-							case 0x2F: armAsm->Sub(d, s, t); break;
-							case 0x2A: armAsm->Cmp(s, t); armAsm->Cset(d, a64::lt); break;
-							case 0x2B: armAsm->Cmp(s, t); armAsm->Cset(d, a64::lo); break;
+							case 0x27: EOrr(d, s, t); armAsm->Mvn(d, d); break;
+							case 0x2D: EAdd(d, s, t); break;
+							case 0x2F: ESub(d, s, t); break;
+							case 0x2A: ECmp(s, t); armAsm->Cset(d, a64::lt); break;
+							case 0x2B: ECmp(s, t); armAsm->Cset(d, a64::lo); break;
 						}
 						return true;
 					}
@@ -2020,7 +2599,7 @@ namespace ee2
 					}
 					const a64::Register s = ReadW(rs, x0);
 					const a64::Register d = Write(rt);
-					armAsm->Add(d.W(), s.W(), imm);
+					EAdd(d.W(), s.W(), imm);
 					SetLazy(rt, d);
 					return true;
 				}
@@ -2035,7 +2614,7 @@ namespace ee2
 					}
 					const a64::Register s = Read(rs, x0);
 					const a64::Register d = Write(rt);
-					armAsm->Add(d, s, imm);
+					EAdd(d, s, imm);
 					return true;
 				}
 				case 0x0A: // SLTI
@@ -2046,7 +2625,7 @@ namespace ee2
 					const a64::Register s = Read(rs, x0);
 					armAsm->Mov(x1, imm); // SLTIU compares against the sign-extended immediate as unsigned
 					const a64::Register d = Write(rt);
-					armAsm->Cmp(s, x1);
+					ECmp(s, x1);
 					armAsm->Cset(d, op == 0x0A ? a64::lt : a64::lo);
 					return true;
 				}
@@ -2064,9 +2643,9 @@ namespace ee2
 					const a64::Register s = Read(rs, x0);
 					const a64::Register d = Write(rt);
 					if (op == 0x0C)
-						armAsm->And(d, s, immu);
+						EAnd(d, s, immu);
 					else if (op == 0x0D)
-						armAsm->Orr(d, s, immu);
+						EOrr(d, s, immu);
 					else
 						armAsm->Eor(d, s, immu);
 					return true;
@@ -2090,7 +2669,7 @@ namespace ee2
 		void AddCycles(u32 eighths)
 		{
 			if (eighths != 0)
-				armAsm->Add(RCYC, RCYC, static_cast<u64>(eighths));
+				EAdd(RCYC, RCYC, static_cast<u64>(eighths));
 			s_rcyc_min = std::min<u32>(s_rcyc_min + eighths, 1u << 20);
 		}
 
@@ -2105,7 +2684,7 @@ namespace ee2
 		void SlowLeave(u32 defer)
 		{
 			if (defer != 0)
-				armAsm->Sub(RCYC, RCYC, static_cast<u64>(defer));
+				ESub(RCYC, RCYC, static_cast<u64>(defer));
 		}
 
 		// A call into C: the cycle register goes to memory around it (the
@@ -2114,18 +2693,18 @@ namespace ee2
 		void CycleToMemory()
 		{
 			ELdr(a64::x1, a64::MemOperand(RSTATE, kOffNextEvent));
-			armAsm->Add(a64::x1, a64::x1, a64::Operand(RCYC, a64::ASR, 3));
+			EAdd(a64::x1, a64::x1, a64::Operand(RCYC, a64::ASR, 3));
 			EStr(a64::x1, a64::MemOperand(RSTATE, kOffCycle));
-			armAsm->And(a64::w1, RCYC.W(), 7);
+			EAnd(a64::w1, RCYC.W(), 7);
 			EStr(a64::w1, a64::MemOperand(RCYCLES));
 		}
 		void CycleFromMemory()
 		{
 			ELdr(a64::x1, a64::MemOperand(RSTATE, kOffCycle));
 			ELdr(a64::x2, a64::MemOperand(RSTATE, kOffNextEvent));
-			armAsm->Sub(a64::x1, a64::x1, a64::x2);
+			ESub(a64::x1, a64::x1, a64::x2);
 			ELdr(a64::w2, a64::MemOperand(RCYCLES));
-			armAsm->Add(RCYC, a64::x2, a64::Operand(a64::x1, a64::LSL, 3));
+			EAdd(RCYC, a64::x2, a64::Operand(a64::x1, a64::LSL, 3));
 		}
 		void CallC(const void* fn)
 		{
@@ -2138,13 +2717,20 @@ namespace ee2
 		// Cold code: side paths (handler fallbacks) go after the block's main
 		// line, so the hot path stays dense in the instruction cache. Their
 		// labels must outlive the emitter's frame.
-		thread_local std::deque<a64::Label> s_labels;
-		thread_local std::vector<std::function<void()>> s_cold;
+		// One heap object per thread behind a plain pointer: no TLS wrapper call (__tls_init) on each use.
+		std::deque<a64::Label>& s_labels_tls() { thread_local std::deque<a64::Label>* p = nullptr; if (!p) [[unlikely]] p = new std::deque<a64::Label>(); return *p; }
+#define s_labels (s_labels_tls())
+		// One heap object per thread behind a plain pointer: no TLS wrapper call (__tls_init) on each use.
+		std::vector<std::function<void()>>& s_cold_tls() { thread_local std::vector<std::function<void()>>* p = nullptr; if (!p) [[unlikely]] p = new std::vector<std::function<void()>>(); return *p; }
+#define s_cold (s_cold_tls())
 		a64::Label* NewLabel() { return &s_labels.emplace_back(); }
 		void Cold(std::function<void()> f, bool vu_safe = false)
 		{
 			if (!vu_safe)
+			{
 				s_vbusy_ok = false; // the side path may have started VU0 when it comes back
+				VFinForget(1);
+			}
 			if (Off() & 1024)
 				f(); // bisect: in line (the caller has branched round it)
 			else
@@ -2170,13 +2756,20 @@ namespace ee2
 			std::function<void()> f;
 			u8 cat;
 		};
-		thread_local std::vector<LazyCold> s_lazy;
-		thread_local std::unordered_map<a64::Label*, a64::Label*> s_inner;
-		const u8* s_trap = nullptr;
+		// One heap object per thread behind a plain pointer: no TLS wrapper call (__tls_init) on each use.
+		std::vector<LazyCold>& s_lazy_tls() { thread_local std::vector<LazyCold>* p = nullptr; if (!p) [[unlikely]] p = new std::vector<LazyCold>(); return *p; }
+#define s_lazy (s_lazy_tls())
+		// One heap object per thread behind a plain pointer: no TLS wrapper call (__tls_init) on each use.
+		std::unordered_map<a64::Label*, a64::Label*>& s_inner_tls() { thread_local std::unordered_map<a64::Label*, a64::Label*>* p = nullptr; if (!p) [[unlikely]] p = new std::unordered_map<a64::Label*, a64::Label*>(); return *p; }
+#define s_inner (s_inner_tls())
+		thread_local const u8* s_trap = nullptr;
 		void ColdLazy(std::vector<a64::Label*> entries, std::function<void()> f, bool vu_safe = false)
 		{
 			if (!vu_safe)
+			{
 				s_vbusy_ok = false;
+				VFinForget(2);
+			}
 			if (Off() & 1024)
 				f();
 			else
@@ -2185,7 +2778,7 @@ namespace ee2
 		void ColdEntry(a64::Label* l)
 		{
 			auto it = s_inner.find(l);
-			armAsm->Bind(it != s_inner.end() ? it->second : l);
+			EBind(it != s_inner.end() ? it->second : l);
 		}
 
 		void StorePC(u32 pc)
@@ -2211,37 +2804,56 @@ namespace ee2
 		void Disarm(a64::Label* consumed)
 		{
 			ELdr(a64::w0, Ctx(kCtxBreak));
-			armAsm->Cbz(a64::w0, consumed);
+			ECbz(a64::w0, consumed);
 			EStr(a64::wzr, Ctx(kCtxBreak));
 		}
 
 		// The dispatch sequence (see EmitStubs), here or at the stub. Each block
 		// exit carries its own copy, so each has its own indirect branch for the
 		// host to predict instead of all of them sharing the stub's one.
+		// Learning builds: a side's counter (x16, x17 scratch).
+		thread_local bool s_learn_build = false;
+		// One heap object per thread behind a plain pointer: no TLS wrapper call (__tls_init) on each use.
+		std::vector<Block::BLearn>& s_new_bl_tls() { thread_local std::vector<Block::BLearn>* p = nullptr; if (!p) [[unlikely]] p = new std::vector<Block::BLearn>(); return *p; }
+#define s_new_bl (s_new_bl_tls())
+		void CountSide(u32 ci)
+		{
+			if (ci == ~0u)
+				return;
+			// Always four words (a trap's rebuild gets another counter: the same size).
+			const u64 a = reinterpret_cast<u64>(&s_bcnt[ci]);
+			armAsm->movz(a64::x16, a & 0xFFFF, 0);
+			armAsm->movk(a64::x16, (a >> 16) & 0xFFFF, 16);
+			armAsm->movk(a64::x16, (a >> 32) & 0xFFFF, 32);
+			armAsm->movk(a64::x16, (a >> 48) & 0xFFFF, 48);
+			armAsm->Ldr(a64::w17, a64::MemOperand(a64::x16));
+			EAdd(a64::w17, a64::w17, 1);
+			armAsm->Str(a64::w17, a64::MemOperand(a64::x16));
+		}
 		void EmitDispatch()
 		{
 			CatScope cat_scope(kCatLink);
 			a64::Label out;
 			armAsm->Ldrb(a64::w0, Ctx(kCtxPending));
-			armAsm->Cbnz(a64::w0, &out);
+			ECbnz(a64::w0, &out);
 			ELdr(a64::w0, a64::MemOperand(RSTATE, kOffPC));
 			ELdr(a64::x2, Ctx(kCtxCache));
 			armAsm->Ubfx(a64::x1, a64::x0, 2, kCacheBits);
-			armAsm->Add(a64::x1, a64::x2, a64::Operand(a64::x1, a64::LSL, 5));
+			EAdd(a64::x1, a64::x2, a64::Operand(a64::x1, a64::LSL, 5));
 			ELdr(a64::w2, a64::MemOperand(a64::x1));
-			armAsm->Cmp(a64::w2, a64::w0);
-			armAsm->B(a64::ne, &out);
+			ECmp(a64::w2, a64::w0);
+			EB(a64::ne, &out);
 			ELdr(a64::x3, a64::MemOperand(a64::x1, 8));
-			armAsm->Cbz(a64::x3, &out);
+			ECbz(a64::x3, &out);
 			armAsm->Br(a64::x3);
-			armAsm->Bind(&out);
-			armEmitJmp(s_exit);
+			EBind(&out);
+			armEmitJmp(s_exit_pinned); // reached only between blocks: the pinned ones are live
 		}
 
 		void JumpTo(const u8* stub)
 		{
 			if (stub == s_dispatch && (Off() & 16))
-				stub = s_exit;
+				stub = s_exit_pinned; // between blocks: the pinned ones are live
 			if (stub == s_dispatch)
 			{
 				EmitDispatch();
@@ -2252,6 +2864,7 @@ namespace ee2
 
 		void SetPendingFlag()
 		{
+			s_block_raises = true;
 			armAsm->Mov(a64::w0, 1);
 			armAsm->Strb(a64::w0, Ctx(kCtxPending));
 		}
@@ -2344,6 +2957,9 @@ namespace ee2
 		// Set while a VU0 op of a taken branch's delay slot is emitted in line:
 		// its side paths' handler calls are taken-slot calls.
 		thread_local bool s_slot_taken = false;
+		// cpuRegs.branch cleared right after the slot's handler (the only place
+		// that sets it) instead of in every tail of a block whose slot may call one.
+		bool BranchClearAtCall() { return !(Off2() & 256) && !(Off() & 8192); }
 		void EmitHandlerCallRaw(const Inst& in, u32 pc, a64::Label& exit, bool taken_slot = false)
 		{
 			CatScope cat_scope(kCatHandler);
@@ -2361,24 +2977,26 @@ namespace ee2
 			{
 				a64::Label exc, ok;
 				Disarm(&exc);
-				armAsm->B(&ok);
-				armAsm->Bind(&exc);
+				EB(&ok);
+				EBind(&exc);
 				CallC(reinterpret_cast<const void*>(&intEE2UpdateAndEventTest));
-				armAsm->B(&exit);
-				armAsm->Bind(&ok);
+				EB(&exit);
+				EBind(&ok);
 			}
 			else
 				Disarm(&exit);
 			a64::Label next;
 			ELdr(a64::w0, a64::MemOperand(RSTATE, kOffPC));
 			EMovW(a64::w1, pc + 4);
-			armAsm->Cmp(a64::w0, a64::w1);
-			armAsm->B(a64::eq, &next);
+			ECmp(a64::w0, a64::w1);
+			EB(a64::eq, &next);
 			const u32 keep_min = s_rcyc_min;
 			AddCycles(in.end_none); // this side only
 			s_rcyc_min = keep_min;
-			armAsm->B(&exit);
-			armAsm->Bind(&next);
+			EB(&exit);
+			EBind(&next);
+			if (taken_slot && BranchClearAtCall())
+				EStr(a64::wzr, a64::MemOperand(RSTATE, kOffBranch)); // the slot is done: as the tail would clear it
 			// COP0 writes may change the cycle scale (Config) or the interrupt
 			// state: stop chaining after this block so RunLoop looks again.
 			// A read (MFC0: the Count polls) changes neither.
@@ -2454,18 +3072,18 @@ namespace ee2
 			Disarm(exc);
 			ELdr(a64::w0, a64::MemOperand(RSTATE, kOffPC));
 			EMovW(a64::w1, pc + 4);
-			armAsm->Cmp(a64::w0, a64::w1);
-			armAsm->B(a64::ne, redirect);
+			ECmp(a64::w0, a64::w1);
+			EB(a64::ne, redirect);
 			Cold([=, &exit] {
-				armAsm->Bind(exc);
+				EBind(exc);
 				WriteBackOf(s);
-				armAsm->B(&exit);
-				armAsm->Bind(redirect);
+				EB(&exit);
+				EBind(redirect);
 				const u32 keep_min = s_rcyc_min;
 				AddCycles(end_none);
 				s_rcyc_min = keep_min;
 				WriteBackOf(s);
-				armAsm->B(&exit);
+				EB(&exit);
 			});
 			if ((in.code >> 26) == 0x10 && ((in.code >> 21) & 31) != 0)
 				SetPendingFlag(); // as above: not for a read
@@ -2511,9 +3129,9 @@ namespace ee2
 			a64::Label* const done = NewLabel();
 			const Alloc after = A;
 			const u32 defer = s_defer;
-			armAsm->Cbz(a64::w0, slow);
+			ECbz(a64::w0, slow);
 			if (Off() & 1024)
-				armAsm->B(done);
+				EB(done);
 			ColdLazy({slow}, [=, &exit] {
 				ColdEntry(slow);
 				SlowEnter(defer);
@@ -2521,9 +3139,9 @@ namespace ee2
 				EmitHandlerCallRaw(in, pc, exit);
 				ReloadOf(after);
 				SlowLeave(defer);
-				armAsm->B(done);
+				EB(done);
 			});
-			armAsm->Bind(done);
+			EBind(done);
 		}
 
 		// The side path of a fast path: from state `before` (what held at the
@@ -2609,6 +3227,8 @@ namespace ee2
 			}
 			if (A.vdirty[best])
 				EStr(VCache(best).Q(), a64::MemOperand(RVU, VfOff(static_cast<u32>(A.vguest_of[best]))));
+			if (!(Off2() & 4194304)) // Off2 4194304: an evicted one forgets
+				A.gfin[A.vguest_of[best]] = A.vfin[best];
 			VUnmap(best);
 			return best;
 		}
@@ -2619,9 +3239,14 @@ namespace ee2
 			{
 				h = VPick();
 				if (load)
+				{
+					CatScope rl(kCatVReload);
 					ELdr(VCache(h).Q(), a64::MemOperand(RVU, VfOff(g)));
+				}
 				A.vhost_of[g] = static_cast<s8>(h);
 				A.vguest_of[h] = static_cast<s8>(g);
+				A.vfin[h] = load ? A.gfin[g] : 0;
+				A.gfin[g] = 0;
 			}
 			A.vlast[h] = A.clock++;
 			return VCache(h);
@@ -2631,16 +3256,34 @@ namespace ee2
 		{
 			const a64::VRegister v = VMap(g, keep_old);
 			A.vdirty[A.vhost_of[g]] = true;
+			A.vfin[A.vhost_of[g]] = 0; // the writer says otherwise (EmitFmacInline)
 			return v;
 		}
+		void VFinForget(int why)
+		{
+			std::memset(A.vfin, 0, sizeof(A.vfin));
+			std::memset(A.gfin, 0, sizeof(A.gfin));
+		}
+		u8 VFin(u32 g) { return A.vhost_of[g] >= 0 ? A.vfin[A.vhost_of[g]] : 0; }
+		void VFinSet(u32 g, u8 lanes) { if (A.vhost_of[g] >= 0) A.vfin[A.vhost_of[g]] |= lanes; }
 
-		// The pending flags into VU0 (RVU = &VU0). Scratch x0-x3, v0-v1.
+		// The pending flags into VU0 (RVU = &VU0). Scratch x0-x3, v0-v1 (and
+		// x30: one shared copy in the stubs, called).
+		thread_local const u8* s_vu_mat = nullptr;
+		void VuMaterializeBody();
 		void VuMaterialize()
+		{
+			if (s_vu_mat)
+				armEmitCall(s_vu_mat);
+			else
+				VuMaterializeBody();
+		}
+		void VuMaterializeBody()
 		{
 			a64::Label skip;
 			armAsm->Umov(a64::w0, VLAST.V4S(), 0);
 			armAsm->Cmn(a64::w0, 1);
-			armAsm->B(a64::eq, &skip);
+			EB(a64::eq, &skip);
 			// MAC: each lane's nibble at its position (x the highest).
 			ELdr(v0.Q(), Ctx(kCtxVShift));
 			armAsm->Ushl(v0.V4S(), VLAST.V4S(), v0.V4S());
@@ -2648,39 +3291,39 @@ namespace ee2
 			armAsm->Fmov(a64::w2, a64::s0);
 			// The last op's lanes ORed (w3), and with every pending op's (w1).
 			armAsm->Ext(v1.V16B(), VLAST.V16B(), VLAST.V16B(), 8);
-			armAsm->Orr(v1.V16B(), v1.V16B(), VLAST.V16B());
+			EOrr(v1.V16B(), v1.V16B(), VLAST.V16B());
 			armAsm->Fmov(a64::x3, a64::d1);
-			armAsm->Orr(a64::x3, a64::x3, a64::Operand(a64::x3, a64::LSR, 32));
-			armAsm->Orr(v1.V16B(), VACC.V16B(), VLAST.V16B());
+			EOrr(a64::x3, a64::x3, a64::Operand(a64::x3, a64::LSR, 32));
+			EOrr(v1.V16B(), VACC.V16B(), VLAST.V16B());
 			armAsm->Ext(v0.V16B(), v1.V16B(), v1.V16B(), 8);
-			armAsm->Orr(v1.V16B(), v1.V16B(), v0.V16B());
+			EOrr(v1.V16B(), v1.V16B(), v0.V16B());
 			armAsm->Fmov(a64::x1, a64::d1);
-			armAsm->Orr(a64::x1, a64::x1, a64::Operand(a64::x1, a64::LSR, 32));
+			EOrr(a64::x1, a64::x1, a64::Operand(a64::x1, a64::LSR, 32));
 			// Bits 0 4 8 12 to 0 1 2 3: Z S U O.
 			for (const a64::Register& w : {a64::w3, a64::w1})
 			{
-				armAsm->Orr(w, w, a64::Operand(w, a64::LSR, 3));
-				armAsm->And(w, w, 0x03030303);
-				armAsm->Orr(w, w, a64::Operand(w, a64::LSR, 6));
-				armAsm->And(w, w, 0xF);
+				EOrr(w, w, a64::Operand(w, a64::LSR, 3));
+				EAnd(w, w, 0x03030303);
+				EOrr(w, w, a64::Operand(w, a64::LSR, 6));
+				EAnd(w, w, 0xF);
 			}
 			const s64 mac = VuOff(&VU0.macflag), stat = VuOff(&VU0.statusflag);
 			armAsm->Strh(a64::w2, a64::MemOperand(RVU, mac)); // macflag's low half
 			ELdr(a64::w0, a64::MemOperand(RVU, stat));
-			armAsm->And(a64::w0, a64::w0, 0xFC0);
-			armAsm->Orr(a64::w0, a64::w0, a64::w3);
-			armAsm->Orr(a64::w0, a64::w0, a64::Operand(a64::w1, a64::LSL, 6));
+			EAnd(a64::w0, a64::w0, 0xFC0);
+			EOrr(a64::w0, a64::w0, a64::w3);
+			EOrr(a64::w0, a64::w0, a64::Operand(a64::w1, a64::LSL, 6));
 			EStr(a64::w0, a64::MemOperand(RVU, stat));
 			// SYNCMSFLAGS
 			const s64 vi_stat = VuOff(&VU0.VI[REG_STATUS_FLAG]), vi_mac = VuOff(&VU0.VI[REG_MAC_FLAG]);
 			ELdr(a64::w2, a64::MemOperand(RVU, vi_stat));
-			armAsm->And(a64::w2, a64::w2, 0xFF0);
-			armAsm->And(a64::w0, a64::w0, 0xFCF);
-			armAsm->Orr(a64::w2, a64::w2, a64::w0);
+			EAnd(a64::w2, a64::w2, 0xFF0);
+			EAnd(a64::w0, a64::w0, 0xFCF);
+			EOrr(a64::w2, a64::w2, a64::w0);
 			EStr(a64::w2, a64::MemOperand(RVU, vi_stat));
 			ELdr(a64::w0, a64::MemOperand(RVU, mac));
 			EStr(a64::w0, a64::MemOperand(RVU, vi_mac));
-			armAsm->Bind(&skip);
+			EBind(&skip);
 		}
 
 		void VuStoreCodes(u32 vu, u32 cpu)
@@ -2726,6 +3369,7 @@ namespace ee2
 			std::memset(A.vhost_of, -1, sizeof(A.vhost_of));
 			std::memset(A.vguest_of, -1, sizeof(A.vguest_of));
 			std::memset(A.vdirty, 0, sizeof(A.vdirty));
+			std::memset(A.gfin, 0, sizeof(A.gfin)); // other code may run before the next load
 			A.vconst = false;
 			A.vflags = false;
 		}
@@ -2777,7 +3421,7 @@ namespace ee2
 		void VNormal(const a64::VRegister& d, const a64::VRegister& r, const a64::VRegister& t1, const a64::VRegister& t2)
 		{
 			VExp(d, r);
-			armAsm->Add(d.V4S(), d.V4S(), KONES.V4S());
+			EAdd(d.V4S(), d.V4S(), KONES.V4S());
 			armAsm->Movi(t1.V4S(), 253);
 			armAsm->Cmhi(d.V4S(), t1.V4S(), d.V4S());
 			armAsm->Bic(t1.V16B(), r.V16B(), KSIGN.V16B());
@@ -2789,7 +3433,7 @@ namespace ee2
 		void VClean(const a64::VRegister& d, const a64::VRegister& x, const a64::VRegister& e)
 		{
 			armAsm->Cmeq(d.V4S(), e.V4S(), 0);
-			armAsm->And(d.V16B(), d.V16B(), KABS.V16B());
+			EAnd(d.V16B(), d.V16B(), KABS.V16B());
 			armAsm->Bic(d.V16B(), x.V16B(), d.V16B());
 		}
 
@@ -2805,31 +3449,31 @@ namespace ee2
 			armAsm->Fmul(v2.V4S(), v6.V4S(), v7.V4S());
 			armAsm->Cmeq(v6.V4S(), v4.V4S(), KFF.V4S());
 			armAsm->Cmeq(v7.V4S(), v5.V4S(), KFF.V4S());
-			armAsm->Orr(v6.V16B(), v6.V16B(), v7.V16B()); // an exponent 255
+			EOrr(v6.V16B(), v6.V16B(), v7.V16B()); // an exponent 255
 			armAsm->Cmeq(v7.V4S(), v4.V4S(), 0);
 			armAsm->Cmeq(v22.V4S(), v5.V4S(), 0);
-			armAsm->Orr(v7.V16B(), v7.V16B(), v22.V16B()); // a zero operand
+			EOrr(v7.V16B(), v7.V16B(), v22.V16B()); // a zero operand
 			VNormal(v22, v2, v23, v24);                    // v24 = 0x800000
 			armAsm->Bic(v22.V16B(), v22.V16B(), v6.V16B()); // normal (in range)
-			armAsm->Orr(v7.V16B(), v22.V16B(), v7.V16B());
+			EOrr(v7.V16B(), v22.V16B(), v7.V16B());
 			armAsm->Bic(v7.V16B(), v7.V16B(), v6.V16B()); // plain
 			// cand: normal, ft's significand not ending in 16 zeros.
 			armAsm->Movi(v23.V2D(), 0x0000FFFF0000FFFFull);
 			armAsm->Cmtst(v23.V4S(), b.V4S(), v23.V4S());
-			armAsm->And(v22.V16B(), v22.V16B(), v23.V16B());
+			EAnd(v22.V16B(), v22.V16B(), v23.V16B());
 			// LowTailSmall over the significands.
 			armAsm->Movi(v23.V4S(), 0x7F, a64::MSL, 16); // 0x7FFFFF
-			armAsm->And(v4.V16B(), a.V16B(), v23.V16B());
-			armAsm->Orr(v4.V16B(), v4.V16B(), v24.V16B());
-			armAsm->And(v5.V16B(), b.V16B(), v23.V16B());
-			armAsm->Orr(v5.V16B(), v5.V16B(), v24.V16B());
+			EAnd(v4.V16B(), a.V16B(), v23.V16B());
+			EOrr(v4.V16B(), v4.V16B(), v24.V16B());
+			EAnd(v5.V16B(), b.V16B(), v23.V16B());
+			EOrr(v5.V16B(), v5.V16B(), v24.V16B());
 			armAsm->Mul(v6.V4S(), v4.V4S(), v5.V4S());
 			armAsm->Sqdmulh(v25.V4S(), v4.V4S(), v5.V4S());
 			armAsm->Shl(v25.V4S(), v25.V4S(), 7);
-			armAsm->And(v25.V16B(), v25.V16B(), v24.V16B());
+			EAnd(v25.V16B(), v25.V16B(), v24.V16B());
 			armAsm->Mov(a64::w0, 0x7F8000);
 			armAsm->Dup(v23.V4S(), a64::w0);
-			armAsm->Orr(v25.V16B(), v25.V16B(), v23.V16B());
+			EOrr(v25.V16B(), v25.V16B(), v23.V16B());
 			armAsm->Cmtst(v6.V4S(), v6.V4S(), v25.V4S());
 			armAsm->Bic(v22.V16B(), v22.V16B(), v6.V16B()); // tight
 			armAsm->Orn(v3.V16B(), v22.V16B(), v7.V16B());
@@ -2841,25 +3485,25 @@ namespace ee2
 		{
 			VExp(v4, a);
 			VExp(v5, b);
-			armAsm->Sub(v6.V4S(), v4.V4S(), v5.V4S()); // diff
+			ESub(v6.V4S(), v4.V4S(), v5.V4S()); // diff
 			armAsm->Movi(v22.V2D(), 0);
 			armAsm->Movi(v23.V4S(), 24);
 			// GuardMask: b loses its low (diff - 1) bits, all but the sign past 24.
-			armAsm->Add(v7.V4S(), v6.V4S(), KONES.V4S());
+			EAdd(v7.V4S(), v6.V4S(), KONES.V4S());
 			armAsm->Smax(v7.V4S(), v7.V4S(), v22.V4S());
 			armAsm->Smin(v7.V4S(), v7.V4S(), v23.V4S());
 			armAsm->Ushl(v7.V4S(), KONES.V4S(), v7.V4S());
 			armAsm->Cmgt(v24.V4S(), v6.V4S(), v23.V4S());
 			armAsm->Bit(v7.V16B(), KSIGN.V16B(), v24.V16B());
-			armAsm->And(v7.V16B(), v7.V16B(), b.V16B());
+			EAnd(v7.V16B(), v7.V16B(), b.V16B());
 			armAsm->Neg(v6.V4S(), v6.V4S());
-			armAsm->Add(v25.V4S(), v6.V4S(), KONES.V4S());
+			EAdd(v25.V4S(), v6.V4S(), KONES.V4S());
 			armAsm->Smax(v25.V4S(), v25.V4S(), v22.V4S());
 			armAsm->Smin(v25.V4S(), v25.V4S(), v23.V4S());
 			armAsm->Ushl(v25.V4S(), KONES.V4S(), v25.V4S());
 			armAsm->Cmgt(v24.V4S(), v6.V4S(), v23.V4S());
 			armAsm->Bit(v25.V16B(), KSIGN.V16B(), v24.V16B());
-			armAsm->And(v25.V16B(), v25.V16B(), a.V16B());
+			EAnd(v25.V16B(), v25.V16B(), a.V16B());
 			// Clean (the masks leave a near operand's exponent as it was and a
 			// far one's 0, so the original exponents serve).
 			VClean(v6, v25, v4);
@@ -2872,16 +3516,16 @@ namespace ee2
 			// An exact zero.
 			armAsm->Eor(v6.V16B(), v25.V16B(), v7.V16B());
 			armAsm->Cmeq(v6.V4S(), v6.V4S(), KSIGN.V4S());
-			armAsm->Orr(v24.V16B(), v25.V16B(), v7.V16B());
-			armAsm->And(v24.V16B(), v24.V16B(), KABS.V16B());
+			EOrr(v24.V16B(), v25.V16B(), v7.V16B());
+			EAnd(v24.V16B(), v24.V16B(), KABS.V16B());
 			armAsm->Cmeq(v24.V4S(), v24.V4S(), 0);
-			armAsm->Orr(v6.V16B(), v6.V16B(), v24.V16B());
+			EOrr(v6.V16B(), v6.V16B(), v24.V16B());
 			// Exponent 255 operands.
 			armAsm->Cmeq(v4.V4S(), v4.V4S(), KFF.V4S());
 			armAsm->Cmeq(v5.V4S(), v5.V4S(), KFF.V4S());
-			armAsm->Orr(v4.V16B(), v4.V16B(), v5.V16B());
+			EOrr(v4.V16B(), v4.V16B(), v5.V16B());
 			VNormal(v5, v0, v24, v25);
-			armAsm->Orr(v5.V16B(), v5.V16B(), v6.V16B());
+			EOrr(v5.V16B(), v5.V16B(), v6.V16B());
 			armAsm->Bic(v5.V16B(), v5.V16B(), v4.V16B()); // plain
 			if (more)
 				armAsm->Orn(v3.V16B(), v3.V16B(), v5.V16B());
@@ -2901,8 +3545,9 @@ namespace ee2
 			if (s_vbusy_ok && !(Off() & 0x20000000))
 				return;
 			s_vbusy_ok = true;
+			VFinForget(); // its side path runs VU0, which may write any VF
 			ELdr(a64::w0, a64::MemOperand(RVU, VuOff(&VU0.VI[REG_VPU_STAT])));
-			armAsm->Tbnz(a64::w0, 0, busy);
+			ETbnz(a64::w0, 0, busy);
 		}
 
 		// The FPU and VU0 arithmetic: the plain host operation (the FPCR is the
@@ -2924,15 +3569,16 @@ namespace ee2
 			armAsm->Cmeq(v5.V4S(), v4.V4S(), KFF.V4S()); // exponent 255
 			armAsm->Cmeq(v4.V4S(), v4.V4S(), 0);
 			armAsm->Cmtst(v6.V4S(), r.V4S(), KABS.V4S());
-			armAsm->And(v4.V16B(), v4.V16B(), v6.V16B()); // a denormal
+			EAnd(v4.V16B(), v4.V16B(), v6.V16B()); // a denormal
 			if (first)
-				armAsm->Orr(v3.V16B(), v4.V16B(), v5.V16B());
+				EOrr(v3.V16B(), v4.V16B(), v5.V16B());
 			else
 			{
-				armAsm->Orr(v3.V16B(), v3.V16B(), v4.V16B());
-				armAsm->Orr(v3.V16B(), v3.V16B(), v5.V16B());
+				EOrr(v3.V16B(), v3.V16B(), v4.V16B());
+				EOrr(v3.V16B(), v3.V16B(), v5.V16B());
 			}
 		}
+		thread_local bool s_vfast_check = true; // VFast: the exponent-255 lanes into v3
 		void VFast(int kind, const a64::VRegister& a, const a64::VRegister& b, const a64::VRegister& acc)
 		{
 			const bool mac = kind >= 3;
@@ -2954,7 +3600,8 @@ namespace ee2
 			// on the PS2. So exponent 255 in the result is the one case for the
 			// model. v6 = the result shifted left by one (for the flags).
 			armAsm->Shl(v6.V4S(), v0.V4S(), 1);
-			armAsm->Cmhs(v3.V4S(), v6.V4S(), v25.V4S()); // v25: 0xFF000000 (VuConstants, fast mode)
+			if (!(Off2() & 8192) && s_vfast_check)
+				armAsm->Cmhs(v3.V4S(), v6.V4S(), v25.V4S()); // v25: 0xFF000000 (VuConstants, fast mode)
 		}
 		// The S and Z nibble of each lane of r (v6: r shifted left by one, or
 		// any register to compute it in) into d. Scratch v5.
@@ -2973,19 +3620,19 @@ namespace ee2
 		// pending flags, constants) and x5-x8, in g_ee2Ctx. x0-x4 are lost.
 		void VuSpillForCall()
 		{
-			armAsm->Add(a64::x0, RCYCLES, kCtxVsave);
+			EAdd(a64::x0, RCYCLES, kCtxVsave);
 			for (int i = 0; i < 8; i++)
 				armAsm->Stp(a64::VRegister(16 + 2 * i).Q(), a64::VRegister(17 + 2 * i).Q(), a64::MemOperand(a64::x0, 32 * i));
-			armAsm->Add(a64::x1, RCYCLES, kCtxXsave);
+			EAdd(a64::x1, RCYCLES, kCtxXsave);
 			armAsm->Stp(a64::x5, a64::x6, a64::MemOperand(a64::x1));
 			armAsm->Stp(a64::x7, a64::x8, a64::MemOperand(a64::x1, 16));
 		}
 		void VuRestoreAfterCall()
 		{
-			armAsm->Add(a64::x0, RCYCLES, kCtxVsave);
+			EAdd(a64::x0, RCYCLES, kCtxVsave);
 			for (int i = 0; i < 8; i++)
 				armAsm->Ldp(a64::VRegister(16 + 2 * i).Q(), a64::VRegister(17 + 2 * i).Q(), a64::MemOperand(a64::x0, 32 * i));
-			armAsm->Add(a64::x1, RCYCLES, kCtxXsave);
+			EAdd(a64::x1, RCYCLES, kCtxXsave);
 			armAsm->Ldp(a64::x5, a64::x6, a64::MemOperand(a64::x1));
 			armAsm->Ldp(a64::x7, a64::x8, a64::MemOperand(a64::x1, 16));
 			LoadVuBase();
@@ -3014,7 +3661,11 @@ namespace ee2
 			a64::Label* const done = NewLabel();
 
 			LoadVuBase();
+			const u8* const busy_at = armGetCurrentCodePointer();
 			VuBusyCheck(busy);
+			// The busy side path runs the handler on unchecked registers and
+			// joins after: nothing is known clean from this instruction then.
+			const bool busy_live = armGetCurrentCodePointer() != busy_at;
 			VConst();
 			const a64::VRegister vs = VRead(fs);
 			const a64::VRegister va = src == 7 ? v7 : vs;
@@ -3038,17 +3689,31 @@ namespace ee2
 				armAsm->Dup(v1.V4S(), VRead(ft).V4S(), src);
 			else
 			{
-				armAsm->Add(a64::x0, RVU, VuOff(&VU0.VI[src == 5 ? REG_I : REG_Q]));
+				EAdd(a64::x0, RVU, VuOff(&VU0.VI[src == 5 ? REG_I : REG_Q]));
 				armAsm->Ld1r(v1.V4S(), a64::MemOperand(a64::x0));
 			}
 			const a64::VRegister vacc = mac ? VRead(kVAcc) : v0;
 			const u8 mode = ArithMode();
+			// Clean inputs (A.vfin: no exponent 255 in the lanes used) make a
+			// clean result: no check. Otherwise the result's check, whose side
+			// path finishes the instruction by the model and leaves the block,
+			// so the main line goes on knowing the lanes clean.
+			const bool fin_on = VFinOn() && mode == kSiteFast && !s_in_slot && !busy_live;
+			const u8 l_en = static_cast<u8>(en);
+			const u8 l_fs = src == 7 ? 15 : l_en;
+			const u8 l_ft = src == 7 ? 15 : src == 4 ? l_en : src < 4 ? static_cast<u8>(8u >> src) : 0;
+			auto fin_of = [&](u32 g) -> u8 { return g == 0 ? 15 : VFin(g); }; // VF0 is (0, 0, 0, 1)
+			const bool clean = fin_on && !(Off2() & 65536) && src <= 7 && src != 5 && src != 6 && (fin_of(fs) & l_fs) == l_fs &&
+				(l_ft == 0 || (fin_of(ft) & l_ft) == l_ft) && (!mac || (VFin(kVAcc) & l_en) == l_en);
+			const u8 old_dest_fin = write ? (dest == 0 ? 0 : VFin(dest)) : 0;
 
 			Mark(kCatFmac);
 			if (mode == kSiteFast)
 			{
 				Mark(kCatFmacFast);
+				s_vfast_check = !clean;
 				VFast(kind, va, vb, vacc);
+				s_vfast_check = true;
 			}
 			else
 			{
@@ -3065,14 +3730,27 @@ namespace ee2
 				else
 					VAddSub(va, vb, kind == 1, false);
 			}
-			if (en != 15)
+			// Fast mode without the exponent-255 check (Off2 8192 on: the
+			// old recompiler's way, the host's result as it is).
+			const bool vcheck = !(mode == kSiteFast && (Off2() & 8192)) && !clean;
+			if (vcheck && en != 15)
 			{
 				VEnMask(v4, en);
-				armAsm->And(v3.V16B(), v3.V16B(), v4.V16B());
+				EAnd(v3.V16B(), v3.V16B(), v4.V16B());
 			}
-			armAsm->Umaxv(a64::s4, v3.V4S());
-			armAsm->Fmov(a64::w0, a64::s4);
-			armAsm->Cbnz(a64::w0, fix);
+			if (vcheck)
+			{
+				armAsm->Umaxv(a64::s4, v3.V4S());
+				armAsm->Fmov(a64::w0, a64::s4);
+				ECbnz(a64::w0, fix);
+			}
+			if (fin_on && !(Off2() & 8192))
+			{
+				// Past the check (or none needed): the inputs' lanes are clean.
+				if (fs != 0) VFinSet(fs, l_fs);
+				if (l_ft && ft != 0) VFinSet(ft, l_ft);
+				if (mac) VFinSet(kVAcc, l_en);
+			}
 			Mark(kCatFlags);
 			const bool dead = mode == kSiteFast && s_flags_dead;
 			if (dead)
@@ -3092,23 +3770,25 @@ namespace ee2
 				armAsm->Bic(v1.V16B(), v2.V16B(), KSIGN.V16B());
 				armAsm->Cmeq(v1.V4S(), v1.V4S(), 0);
 				armAsm->Movi(v4.V4S(), 1);
-				armAsm->And(v1.V16B(), v1.V16B(), v4.V16B());
+				EAnd(v1.V16B(), v1.V16B(), v4.V16B());
 				armAsm->Ushr(v4.V4S(), v2.V4S(), 27);
 				armAsm->Movi(v5.V4S(), 0x10);
-				armAsm->And(v4.V16B(), v4.V16B(), v5.V16B());
-				armAsm->Orr(v1.V16B(), v1.V16B(), v4.V16B());
+				EAnd(v4.V16B(), v4.V16B(), v5.V16B());
+				EOrr(v1.V16B(), v1.V16B(), v4.V16B());
 			}
 			// The result's nibbles (no O/U here): S and Z.
 			armAsm->Bic(v4.V16B(), v0.V16B(), KSIGN.V16B());
 			armAsm->Cmeq(v4.V4S(), v4.V4S(), 0);
 			armAsm->Movi(v5.V4S(), 1);
-			armAsm->And(v4.V16B(), v4.V16B(), v5.V16B());
+			EAnd(v4.V16B(), v4.V16B(), v5.V16B());
 			armAsm->Ushr(v5.V4S(), v0.V4S(), 27);
 			armAsm->Movi(v6.V4S(), 0x10);
-			armAsm->And(v5.V16B(), v5.V16B(), v6.V16B());
-			armAsm->Orr(v2.V16B(), v4.V16B(), v5.V16B());
+			EAnd(v5.V16B(), v5.V16B(), v6.V16B());
+			EOrr(v2.V16B(), v4.V16B(), v5.V16B());
 			}
-			armAsm->Bind(merge);
+			EBind(merge);
+			const Alloc at_merge = A;
+			auto tail = [=] {
 
 			// v0 the words, v2 the nibbles, v1 the product sticky (MADD/MSUB).
 			if (write)
@@ -3130,38 +3810,43 @@ namespace ee2
 			if (en != 15)
 			{
 				VEnMask(v4, en);
-				armAsm->And(v2.V16B(), v2.V16B(), v4.V16B());
+				EAnd(v2.V16B(), v2.V16B(), v4.V16B());
 				if (mac)
-					armAsm->And(v1.V16B(), v1.V16B(), v4.V16B());
+					EAnd(v1.V16B(), v1.V16B(), v4.V16B());
 			}
 			if (!A.vflags)
 			{
 				if (mac)
-					armAsm->Orr(VACC.V16B(), v2.V16B(), v1.V16B());
+					EOrr(VACC.V16B(), v2.V16B(), v1.V16B());
 				else
 					armAsm->Mov(VACC.V16B(), v2.V16B());
 			}
 			else
 			{
-				armAsm->Orr(VACC.V16B(), VACC.V16B(), v2.V16B());
+				EOrr(VACC.V16B(), VACC.V16B(), v2.V16B());
 				if (mac)
-					armAsm->Orr(VACC.V16B(), VACC.V16B(), v1.V16B());
+					EOrr(VACC.V16B(), VACC.V16B(), v1.V16B());
 			}
 			armAsm->Mov(VLAST.V16B(), v2.V16B());
 			A.vflags = true;
 			}
+				if (write)
+				if (write && fin_on && !(Off2() & 8192))
+					VFinSet(dest, static_cast<u8>((en != 15 ? old_dest_fin & ~l_en : 0) | l_en));
+			};
+			tail();
 			A.vcode_vu = code;
 			A.vcode_cpu = code;
-			armAsm->Bind(done);
+			EBind(done);
 			const Alloc after = A;
 
-			ColdLazy({fix}, [=] {
+			ColdLazy({fix}, [=, &exit] {
 				// The rare lanes: the model redoes the operation. Everything in
 				// a vector register (the cache, the pending flags, constants)
 				// and x5-x8 survive the call in g_ee2Ctx.
 				ColdEntry(fix);
 				VuSpillForCall();
-				armAsm->Add(a64::x0, RCYCLES, kCtxVtmp);
+				EAdd(a64::x0, RCYCLES, kCtxVtmp);
 				EStr(va.Q(), a64::MemOperand(a64::x0));
 				EStr(vb.Q(), a64::MemOperand(a64::x0, 16));
 				if (mac)
@@ -3169,12 +3854,28 @@ namespace ee2
 				EMovW(a64::w0, code);
 				EmitCall(reinterpret_cast<const void*>(&VuFmacFix));
 				VuRestoreAfterCall();
-				armAsm->Add(a64::x0, RCYCLES, kCtxVtmp);
+				EAdd(a64::x0, RCYCLES, kCtxVtmp);
 				ELdr(v0.Q(), a64::MemOperand(a64::x0, 48));
 				ELdr(v2.Q(), a64::MemOperand(a64::x0, 64));
 				if (mac)
 					ELdr(v1.Q(), a64::MemOperand(a64::x0, 80));
-				armAsm->B(merge);
+				if (fin_on && !(Off2() & 8192))
+				{
+					// Finish the instruction here and leave: the main line goes
+					// on with clean lanes only.
+					const Alloc keep = A;
+					const u32 keep_min = s_rcyc_min;
+					A = at_merge;
+					tail();
+					WriteBackOf(A);
+					StorePC(pc + 4);
+					AddCycles(defer + in.end_none); // as the busy path's redirect: the deferred charges, then the path's end
+					EB(&exit);
+					A = keep;
+					s_rcyc_min = keep_min;
+				}
+				else
+					EB(merge);
 			}, true);
 			ColdLazy({busy}, [=, &exit] {
 				ColdEntry(busy);
@@ -3183,7 +3884,7 @@ namespace ee2
 				EmitHandlerCallRaw(in, pc, exit);
 				ReloadOf(after);
 				SlowLeave(defer);
-				armAsm->B(done);
+				EB(done);
 			}, true);
 			return true;
 		}
@@ -3195,8 +3896,8 @@ namespace ee2
 			ELdr(a64::x3, Ctx(kCtxVmapP));
 			ELdr(a64::x3, a64::MemOperand(a64::x3));
 			ELdr(a64::x3, a64::MemOperand(a64::x3, a64::x4, a64::LSL, 3));
-			armAsm->Add(a64::x3, a64::x3, a64::Operand(a64::w2, a64::UXTW));
-			armAsm->Tbnz(a64::x3, 63, slow);
+			EAdd(a64::x3, a64::x3, a64::Operand(a64::w2, a64::UXTW));
+			ETbnz(a64::x3, 63, slow);
 			if (store)
 				EStr(v.Q(), a64::MemOperand(a64::x3));
 			else
@@ -3221,7 +3922,7 @@ namespace ee2
 			const a64::Register base = Read(rs, a64::x2);
 			// Unaligned as given: vtlb_memRead128/Write128 do not mask it either.
 			if (imm != 0)
-				armAsm->Add(a64::w2, base.W(), static_cast<s64>(imm));
+				EAdd(a64::w2, base.W(), static_cast<s64>(imm));
 			else
 				armAsm->Mov(a64::w2, base.W());
 			LoadVuBase();
@@ -3247,10 +3948,10 @@ namespace ee2
 					CallC(reinterpret_cast<const void*>(&VuCatchUp));
 					ReloadOf(before);
 					SlowLeave(defer);
-					armAsm->B(go);
-				});
+					EB(go);
+				}, true); // VU0 caught up: it is not running after
 			}
-			armAsm->Bind(go);
+			EBind(go);
 			if (!store)
 				v = VWrite(ft, false);
 			const bool fast = UseFastmem();
@@ -3269,19 +3970,59 @@ namespace ee2
 			A.vcode_cpu = code;
 			const Alloc after = A;
 			if (Off() & 1024)
-				armAsm->B(done);
+				EB(done);
+			// SQC2 to the hardware (the handler) may start VU0: that path ends
+			// the block after the store, so the main line keeps what it knows
+			// (VU0 idle, the clean lanes). Off2 2097152: it joins back.
+			const bool store_exit = store && !s_in_slot && !(Off2() & 2097152);
 			ColdLazy(fast ? std::vector<a64::Label*>{vm, slow} : std::vector<a64::Label*>{slow}, [=, &exit] {
 				if (fast)
 				{
 					ColdEntry(vm);
 					EmitVmapQ(store, v, slow);
-					armAsm->B(done);
+					EB(done);
 				}
 				ColdEntry(slow);
+				if (store_exit)
+				{
+					const u32 keep_min = s_rcyc_min;
+					SlowEnter(defer);
+					WriteBackOf(before);
+					EmitHandlerCallRaw(in, pc, exit);
+					AddCycles(in.end_none);
+					EB(&exit);
+					s_rcyc_min = keep_min;
+					return;
+				}
 				EmitSlowPath(in, pc, before, after, exit, false, defer);
-				armAsm->B(done);
-			}, !store); // a load cannot start VU0 (a store may: VIF0, FBRST)
-			armAsm->Bind(done);
+				EB(done);
+			}, !store || store_exit); // a load cannot start VU0 (a store may: VIF0, FBRST)
+			EBind(done);
+			if (!store && VFinOn() && !(Off2() & 524288) && !s_in_slot && ArithMode() == kSiteFast)
+			{
+				// The loaded word's lanes checked once (Off2 524288: not): none of
+				// exponent 255, the main line goes on with them known clean; else
+				// the block ends here and the next starts with them unknown.
+				VConst();
+				const a64::VRegister lv = VRead(ft);
+				a64::Label* const lfire = NewLabel();
+				armAsm->Shl(v6.V4S(), lv.V4S(), 1);
+				armAsm->Cmhs(v3.V4S(), v6.V4S(), v25.V4S());
+				armAsm->Umaxv(a64::s4, v3.V4S());
+				armAsm->Fmov(a64::w0, a64::s4);
+				ECbnz(a64::w0, lfire);
+				const Alloc at = A;
+				ColdLazy({lfire}, [=, &exit] {
+					ColdEntry(lfire);
+					const u32 keep_min = s_rcyc_min;
+					WriteBackOf(at);
+					StorePC(pc + 4);
+					AddCycles(defer + in.end_none);
+					EB(&exit);
+					s_rcyc_min = keep_min;
+				}, true);
+				VFinSet(ft, 15);
+			}
 			return true;
 		}
 
@@ -3337,7 +4078,28 @@ namespace ee2
 			a64::Label* const slow = NewLabel();
 			a64::Label* const done = NewLabel();
 			LoadVuBase();
+			const u8* const sbusy_at = armGetCurrentCodePointer();
 			VuBusyCheck(slow);
+			// Clean lanes carried through (Off2 1048576: not): a move, a
+			// rotation, ABS, MAX/MIN of clean ones stay clean; ITOF's are
+			// integers' floats. Not when the side path (busy) joins after.
+			const bool s_prop = VFinOn() && !(Off2() & 1048576) && armGetCurrentCodePointer() == sbusy_at && dest != 0;
+			u8 s_res = 0;
+			if (s_prop && op != kNop && op != kRsqrt)
+			{
+				auto fin_of = [&](u32 g) -> u8 { return g == 0 ? 15 : VFin(g); };
+				const u8 f = fin_of(fs);
+				if (op == kMove || op == kAbs) s_res = f;
+				else if (op == kMr32) s_res = static_cast<u8>(((f << 1) & 0xE) | ((f >> 3) & 1));
+				else if (op == kItof) s_res = 15;
+				else if (op == kMax || op == kMin)
+				{
+					const u8 g = fin_of(ft);
+					const u8 b = src == 4 ? g : src < 4 ? (((g >> (3 - src)) & 1) ? 15 : 0) : 0;
+					s_res = f & b;
+				}
+			}
+			const u8 s_old = dest != 0 ? VFin(dest) : 0;
 			if (op == kRsqrt)
 			{
 				// Q = Fs.fsf / sqrt(Ft.ftf), the host's fsqrt and fdiv (the old
@@ -3347,13 +4109,13 @@ namespace ee2
 				const u32 fsf = (code >> 21) & 3, ftf = (code >> 23) & 3;
 				armAsm->Mov(a64::w0, VRead(fs).V4S(), fsf);
 				armAsm->Mov(a64::w2, VRead(ft).V4S(), ftf);
-				armAsm->Tbnz(a64::w2, 31, slow);
+				ETbnz(a64::w2, 31, slow);
 				for (const a64::Register& w : {a64::w2, a64::w0})
 				{
 					armAsm->Ubfx(a64::w4, w, 23, 8);
-					armAsm->Cbz(a64::w4, slow);
-					armAsm->Cmp(a64::w4, 255);
-					armAsm->B(a64::eq, slow);
+					ECbz(a64::w4, slow);
+					ECmp(a64::w4, 255);
+					EB(a64::eq, slow);
 				}
 				armAsm->Fmov(a64::s0, a64::w2);
 				armAsm->Fmov(a64::s1, a64::w0);
@@ -3361,16 +4123,16 @@ namespace ee2
 				armAsm->Fdiv(a64::s4, a64::s1, a64::s0);
 				armAsm->Fmov(a64::w3, a64::s4);
 				armAsm->Ubfx(a64::w4, a64::w3, 23, 8);
-				armAsm->Cbz(a64::w4, slow);
-				armAsm->Cmp(a64::w4, 255);
-				armAsm->B(a64::eq, slow);
+				ECbz(a64::w4, slow);
+				ECmp(a64::w4, 255);
+				EB(a64::eq, slow);
 				EStr(a64::w3, a64::MemOperand(RVU, VuOff(&VU0.q)));
 				EStr(a64::w3, a64::MemOperand(RVU, VuOff(&VU0.VI[REG_Q]))); // SYNCFDIV
 				ELdr(a64::w0, a64::MemOperand(RVU, VuOff(&VU0.statusflag)));
-				armAsm->And(a64::w0, a64::w0, ~0x30u);
+				EAnd(a64::w0, a64::w0, ~0x30u);
 				EStr(a64::w0, a64::MemOperand(RVU, VuOff(&VU0.statusflag)));
 				ELdr(a64::w0, a64::MemOperand(RVU, VuOff(&VU0.VI[REG_STATUS_FLAG])));
-				armAsm->And(a64::w0, a64::w0, ~0x30u);
+				EAnd(a64::w0, a64::w0, ~0x30u);
 				EStr(a64::w0, a64::MemOperand(RVU, VuOff(&VU0.VI[REG_STATUS_FLAG])));
 			}
 			else if (op != kNop && dest != 0 && en != 0)
@@ -3381,14 +4143,14 @@ namespace ee2
 				{
 					case kMove: armAsm->Mov(v0.V16B(), a.V16B()); break;
 					case kMr32: armAsm->Ext(v0.V16B(), a.V16B(), a.V16B(), 4); break;
-					case kAbs: armAsm->And(v0.V16B(), a.V16B(), KABS.V16B()); break;
+					case kAbs: EAnd(v0.V16B(), a.V16B(), KABS.V16B()); break;
 					case kFtoi:
 						if (shift)
 						{
 							const u32 m = 0x3F800000u + (static_cast<u32>(shift) << 23); // 2^shift
 							armAsm->Movi(v1.V4S(), static_cast<u64>(m >> 24), a64::LSL, 24);
 							if ((m >> 16) & 0xFF)
-								armAsm->Orr(v1.V4S(), static_cast<u64>((m >> 16) & 0xFF), 16);
+								EOrr(v1.V4S(), static_cast<u64>((m >> 16) & 0xFF), 16);
 							armAsm->Fmul(v1.V4S(), a.V4S(), v1.V4S());
 						}
 						else
@@ -3407,7 +4169,7 @@ namespace ee2
 							const u32 m = 0x3F800000u - (static_cast<u32>(shift) << 23);
 							armAsm->Movi(v1.V4S(), static_cast<u64>(m >> 24), a64::LSL, 24);
 							if ((m >> 16) & 0xFF)
-								armAsm->Orr(v1.V4S(), static_cast<u64>((m >> 16) & 0xFF), 16);
+								EOrr(v1.V4S(), static_cast<u64>((m >> 16) & 0xFF), 16);
 							armAsm->Fmul(v0.V4S(), v0.V4S(), v1.V4S());
 						}
 						break;
@@ -3421,11 +4183,11 @@ namespace ee2
 							armAsm->Dup(v1.V4S(), VRead(ft).V4S(), src);
 						else
 						{
-							armAsm->Add(a64::x0, RVU, VuOff(&VU0.VI[REG_I]));
+							EAdd(a64::x0, RVU, VuOff(&VU0.VI[REG_I]));
 							armAsm->Ld1r(v1.V4S(), a64::MemOperand(a64::x0));
 						}
 						// Both negative: the other way round (sign-magnitude order).
-						armAsm->And(v2.V16B(), a.V16B(), b.V16B());
+						EAnd(v2.V16B(), a.V16B(), b.V16B());
 						armAsm->Cmlt(v2.V4S(), v2.V4S(), 0);
 						armAsm->Smax(v3.V4S(), a.V4S(), b.V4S());
 						armAsm->Smin(v4.V4S(), a.V4S(), b.V4S());
@@ -3445,6 +4207,10 @@ namespace ee2
 					VEnMask(v4, en);
 					armAsm->Bit(d.V16B(), v0.V16B(), v4.V16B());
 				}
+				if (s_prop)
+				{
+					VFinSet(dest, static_cast<u8>((s_old & ~en) | (s_res & en)));
+				}
 			}
 			A.vcode_vu = code;
 			A.vcode_cpu = code;
@@ -3452,9 +4218,9 @@ namespace ee2
 			ColdLazy({slow}, [=, &exit] {
 				ColdEntry(slow);
 				EmitSlowPath(in, pc, before, after, exit, false, defer);
-				armAsm->B(done);
+				EB(done);
 			}, true);
-			armAsm->Bind(done);
+			EBind(done);
 			return true;
 		}
 
@@ -3493,9 +4259,9 @@ namespace ee2
 			ColdLazy({slow}, [=, &exit] {
 				ColdEntry(slow);
 				EmitSlowPath(in, pc, before, after, exit, false, defer);
-				armAsm->B(done);
-			});
-			armAsm->Bind(done);
+				EB(done);
+			}, true); // QMFC2/QMTC2's handler finishes VU0 at most, never starts it
+			EBind(done);
 			return true;
 		}
 
@@ -3512,7 +4278,7 @@ namespace ee2
 		// FpuKey: exponent 0 is a zero; else sign-magnitude as a signed integer.
 		void EmitFpuKey(const a64::Register& w, const a64::Register& t)
 		{
-			armAsm->And(t, w, 0x7FFFFFFF);
+			EAnd(t, w, 0x7FFFFFFF);
 			armAsm->Tst(w, 0x80000000);
 			armAsm->Cneg(t, t, a64::ne);
 			armAsm->Tst(w, 0x7F800000);
@@ -3522,7 +4288,7 @@ namespace ee2
 		void EmitClearOU()
 		{
 			ELdr(a64::w2, a64::MemOperand(RFPU, Fcr31Off()));
-			armAsm->And(a64::w2, a64::w2, ~0x0000C000u);
+			EAnd(a64::w2, a64::w2, ~0x0000C000u);
 			EStr(a64::w2, a64::MemOperand(RFPU, Fcr31Off()));
 		}
 
@@ -3531,12 +4297,12 @@ namespace ee2
 		{
 			a64::Label ok;
 			armAsm->Ubfx(a64::w2, a64::w3, 23, 8);
-			armAsm->Cmp(a64::w2, 255);
-			armAsm->B(a64::eq, bad);
-			armAsm->Cbnz(a64::w2, &ok);
+			ECmp(a64::w2, 255);
+			EB(a64::eq, bad);
+			ECbnz(a64::w2, &ok);
 			armAsm->Tst(a64::w3, 0x7FFFFFFF);
-			armAsm->B(a64::ne, bad);
-			armAsm->Bind(&ok);
+			EB(a64::ne, bad);
+			EBind(&ok);
 		}
 		bool EmitCop1Inline(u32 code, u32 pc, void (*handler)())
 		{
@@ -3570,7 +4336,7 @@ namespace ee2
 					base();
 					ELdr(w0, a64::MemOperand(x1, FprOff(fs)));
 					if (fn == 0x05)
-						armAsm->And(w0, w0, 0x7FFFFFFF);
+						EAnd(w0, w0, 0x7FFFFFFF);
 					else
 						armAsm->Eor(w0, w0, 0x80000000);
 					EStr(x0, a64::MemOperand(x1, FprOff(fd)));
@@ -3583,16 +4349,16 @@ namespace ee2
 					armAsm->Fcvtzs(w3, a64::s0);
 					armAsm->Asr(w2, w0, 31);
 					armAsm->Eor(w2, w2, 0x7FFFFFFF); // the saturation by sign
-					armAsm->And(w4, w0, 0x7F800000);
+					EAnd(w4, w0, 0x7F800000);
 					armAsm->Mov(w0, 0x4E800000);
-					armAsm->Cmp(w4, w0);
+					ECmp(w4, w0);
 					armAsm->Csel(w0, w3, w2, a64::ls);
 					EStr(x0, a64::MemOperand(x1, FprOff(fd)));
 					return true;
 				case 0x30: // C.F
 					base();
 					ELdr(w2, a64::MemOperand(x1, Fcr31Off()));
-					armAsm->And(w2, w2, ~0x00800000u);
+					EAnd(w2, w2, ~0x00800000u);
 					EStr(w2, a64::MemOperand(x1, Fcr31Off()));
 					return true;
 				case 0x32: // C.EQ.S
@@ -3603,7 +4369,7 @@ namespace ee2
 					ELdr(w2, a64::MemOperand(x1, FprOff(ft)));
 					EmitFpuKey(w0, w3);
 					EmitFpuKey(w2, w3);
-					armAsm->Cmp(w0, w2);
+					ECmp(w0, w2);
 					armAsm->Cset(w3, fn == 0x32 ? a64::eq : fn == 0x34 ? a64::lt : a64::le);
 					ELdr(w4, a64::MemOperand(x1, Fcr31Off()));
 					armAsm->Bfi(w4, w3, 23, 1);
@@ -3635,7 +4401,8 @@ namespace ee2
 					}
 					if (mode == kSiteFast)
 					{
-						EmitScalarCheck(slow);
+						if (!(Off2() & 16384))
+							EmitScalarCheck(slow);
 						EStr(a64::x3, a64::MemOperand(x1, FprOff(fd)));
 						EmitClearOU();
 					}
@@ -3650,19 +4417,19 @@ namespace ee2
 						else
 							VAddSub(v1, v0, fn == 0x01, false);
 						armAsm->Fmov(w2, a64::s3);
-						armAsm->Cbnz(w2, slow);
+						ECbnz(w2, slow);
 						armAsm->Fmov(w0, a64::s0);
 						EStr(x0, a64::MemOperand(x1, FprOff(fd)));
 						EmitClearOU();
 					}
-					armAsm->Bind(done);
+					EBind(done);
 					ColdLazy({slow}, [=] {
 						ColdEntry(slow);
 						VuSpillForCall();
 						StoreCode(code);
 						EmitCall(reinterpret_cast<const void*>(slow_fn));
 						VuRestoreAfterCall();
-						armAsm->B(done);
+						EB(done);
 					}, true); // the FPU model: VU0 untouched
 					return true;
 				}
@@ -3681,11 +4448,11 @@ namespace ee2
 					ELdr(a64::s0, a64::MemOperand(x1, FprOff(ft)));
 					armAsm->Fmov(w2, a64::s0);
 					armAsm->Ubfx(w4, w2, 23, 8);
-					armAsm->Cmp(w4, 255);
-					armAsm->B(a64::eq, bad); // the model's operands
+					ECmp(w4, 255);
+					EB(a64::eq, bad); // the model's operands
 					if (fn == 0x03)
 					{
-						armAsm->Cbz(w4, by_zero); // a zero or denormal divisor
+						ECbz(w4, by_zero); // a zero or denormal divisor
 						ELdr(a64::s1, a64::MemOperand(x1, FprOff(fs)));
 						armAsm->Fdiv(a64::s4, a64::s1, a64::s0); // a denormal dividend flushes to 0, as on the EE
 					}
@@ -3694,14 +4461,14 @@ namespace ee2
 						// Fs / sqrt(Ft) (RSQRT_S: eeDivide over eeSqrtBits), for
 						// a positive ordinary Ft and an ordinary nonzero Fs; the
 						// rest (flags I/D, saturation) is the model's.
-						armAsm->Cbz(w4, bad);
-						armAsm->Tbnz(w2, 31, bad);
+						ECbz(w4, bad);
+						ETbnz(w2, 31, bad);
 						ELdr(a64::s1, a64::MemOperand(x1, FprOff(fs)));
 						armAsm->Fmov(w0, a64::s1);
 						armAsm->Ubfx(w0, w0, 23, 8);
-						armAsm->Cbz(w0, bad);
-						armAsm->Cmp(w0, 255);
-						armAsm->B(a64::eq, bad);
+						ECbz(w0, bad);
+						ECmp(w0, 255);
+						EB(a64::eq, bad);
 						armAsm->Fsqrt(a64::s0, a64::s0);
 						armAsm->Fdiv(a64::s4, a64::s1, a64::s0);
 					}
@@ -3709,7 +4476,7 @@ namespace ee2
 					{
 						// |Ft| (a zero or denormal flushes to +0, as eeSqrtBits);
 						// a set sign bit raises I.
-						armAsm->And(w0, w2, 0x7FFFFFFF);
+						EAnd(w0, w2, 0x7FFFFFFF);
 						armAsm->Fmov(a64::s0, w0);
 						armAsm->Fsqrt(a64::s4, a64::s0);
 						armAsm->Lsr(w0, w2, 31); // the sign (EmitScalarCheck takes w2)
@@ -3718,11 +4485,11 @@ namespace ee2
 					EmitScalarCheck(bad);
 					EStr(a64::x3, a64::MemOperand(x1, FprOff(fd)));
 					ELdr(w4, a64::MemOperand(x1, Fcr31Off()));
-					armAsm->And(w4, w4, ~0x00030000u); // I and D cleared
+					EAnd(w4, w4, ~0x00030000u); // I and D cleared
 					if (fn == 0x04)
 					{
-						armAsm->Orr(w4, w4, a64::Operand(w0, a64::LSL, 17)); // I
-						armAsm->Orr(w4, w4, a64::Operand(w0, a64::LSL, 6));  // SI
+						EOrr(w4, w4, a64::Operand(w0, a64::LSL, 17)); // I
+						EOrr(w4, w4, a64::Operand(w0, a64::LSL, 6));  // SI
 					}
 					EStr(w4, a64::MemOperand(x1, Fcr31Off()));
 					if (fn == 0x03)
@@ -3733,21 +4500,21 @@ namespace ee2
 							ColdEntry(by_zero);
 							ELdr(w0, a64::MemOperand(x1, FprOff(fs)));
 							armAsm->Eor(w3, w0, w2);
-							armAsm->And(w3, w3, 0x80000000u);
-							armAsm->Orr(w3, w3, 0x7FFFFFFFu);
+							EAnd(w3, w3, 0x80000000u);
+							EOrr(w3, w3, 0x7FFFFFFFu);
 							EStr(a64::x3, a64::MemOperand(x1, FprOff(fd)));
 							ELdr(w4, a64::MemOperand(x1, Fcr31Off()));
-							armAsm->And(w4, w4, ~0x00030000u);
+							EAnd(w4, w4, ~0x00030000u);
 							armAsm->Mov(w2, 0x00010020u); // D | SD
 							armAsm->Mov(w3, 0x00020040u); // I | SI
 							armAsm->Tst(w0, 0x7F800000);
 							armAsm->Csel(w2, w3, w2, a64::eq);
-							armAsm->Orr(w4, w4, w2);
+							EOrr(w4, w4, w2);
 							EStr(w4, a64::MemOperand(x1, Fcr31Off()));
-							armAsm->B(done);
+							EB(done);
 						}, true); // VU0 untouched
 					}
-					armAsm->Bind(done);
+					EBind(done);
 					const Alloc s = A;
 					ColdLazy({bad}, [=] {
 						ColdEntry(bad);
@@ -3755,7 +4522,7 @@ namespace ee2
 						StoreCode(code);
 						EmitCall(reinterpret_cast<const void*>(handler));
 						ReloadOf(s);
-						armAsm->B(done);
+						EB(done);
 					}, true); // the FPU handler: VU0 untouched
 					return true;
 				}
@@ -3766,8 +4533,8 @@ namespace ee2
 					base();
 					ELdr(w0, a64::MemOperand(x1, FprOff(fs)));
 					ELdr(w2, a64::MemOperand(x1, FprOff(ft)));
-					armAsm->And(w4, w0, w2);
-					armAsm->Cmp(w0, w2);
+					EAnd(w4, w0, w2);
+					ECmp(w0, w2);
 					armAsm->Csel(w3, w0, w2, a64::gt); // the signed max
 					armAsm->Csel(w2, w0, w2, a64::lt); // the signed min
 					armAsm->Tst(w4, 0x80000000);
@@ -3816,7 +4583,7 @@ namespace ee2
 					EmitScalarCheck(bad);
 					EStr(a64::x3, a64::MemOperand(x1, (fn == 0x1C || fn == 0x1D) ? FprOff(fd) : acc));
 					EmitClearOU();
-					armAsm->Bind(done);
+					EBind(done);
 					const Alloc s = A;
 					ColdLazy({bad}, [=] {
 						ColdEntry(bad);
@@ -3824,7 +4591,7 @@ namespace ee2
 						StoreCode(code);
 						EmitCall(reinterpret_cast<const void*>(handler));
 						ReloadOf(s);
-						armAsm->B(done);
+						EB(done);
 					}, true); // the FPU handler: VU0 untouched
 					return true;
 				}
@@ -3842,15 +4609,20 @@ namespace ee2
 			u32 rt;
 			a64::Register val, d;
 		};
+		bool FprDirect() { return false; } // Off: direct FPR operands gave wrong addresses (unaligned LWC1 storm); kept for later
 		ptrdiff_t EmitAccess(const Access& a, const a64::MemOperand& mem)
 		{
 			ptrdiff_t site;
 			auto here = [] { return armGetCurrentCodePointer() - s_block_start; };
 			if (a.fpr)
 			{
+				// The FPR straight off fpuRegs (or x1 = its address, the old way).
+				const a64::MemOperand f = FprDirect() ?
+					a64::MemOperand(RFPU, static_cast<s64>(reinterpret_cast<u8*>(&fpuRegs.fpr[a.rt]) - reinterpret_cast<u8*>(&fpuRegs))) :
+					a64::MemOperand(a64::x1);
 				if (a.store)
 				{
-					ELdr(a64::w0, a64::MemOperand(a64::x1));
+					ELdr(a64::w0, f);
 					site = here();
 					EStr(a64::w0, mem);
 				}
@@ -3858,7 +4630,7 @@ namespace ee2
 				{
 					site = here();
 					ELdr(a64::w0, mem);
-					EStr(a64::x0, a64::MemOperand(a64::x1)); // SetWord: the word, zero-extended
+					EStr(a64::x0, f); // SetWord: the word, zero-extended
 				}
 				return site;
 			}
@@ -3898,8 +4670,8 @@ namespace ee2
 			ELdr(a64::x3, Ctx(kCtxVmapP));
 			ELdr(a64::x3, a64::MemOperand(a64::x3));
 			ELdr(a64::x3, a64::MemOperand(a64::x3, a64::x4, a64::LSL, 3));
-			armAsm->Add(a64::x3, a64::x3, a64::Operand(a64::w2, a64::UXTW));
-			armAsm->Tbnz(a64::x3, 63, slow);
+			EAdd(a64::x3, a64::x3, a64::Operand(a64::w2, a64::UXTW));
+			ETbnz(a64::x3, 63, slow);
 			EmitAccess(a, a64::MemOperand(a64::x3));
 		}
 		bool UseFastmem() { return CHECK_FASTMEM && vtlb_private::vtlbdata.fastmem_base != 0 && !(Off() & 0x400000); }
@@ -3970,10 +4742,10 @@ namespace ee2
 			if (rel)
 			{
 				if (!in_run)
-					armAsm->Add(a64::x3, RFASTMEM, a64::Operand(base.W(), a64::UXTW));
+					EAdd(a64::x3, RFASTMEM, a64::Operand(base.W(), a64::UXTW));
 			}
 			else if (imm != 0)
-				armAsm->Add(addr, base.W(), static_cast<s64>(imm));
+				EAdd(addr, base.W(), static_cast<s64>(imm));
 			else
 				armAsm->Mov(addr, base.W());
 			const Alloc before = A;
@@ -3983,11 +4755,11 @@ namespace ee2
 			a64::Label* const joined = NewLabel();
 			if (merge)
 			{
-				armAsm->And(a64::w1, addr, 7); // the byte within the doubleword
-				armAsm->And(addr, addr, ~7u);
+				EAnd(a64::w1, addr, 7); // the byte within the doubleword
+				EAnd(addr, addr, ~7u);
 			}
 			else if (size == 16)
-				armAsm->And(addr, addr, ~15u);
+				EAnd(addr, addr, ~15u);
 			else if (size > 1)
 			{
 				const bool known = AlignOn() && rs != 0 && s_amod[rs] >= size && ((s_ares[rs] + static_cast<u32>(imm)) & (size - 1)) == 0;
@@ -3996,7 +4768,7 @@ namespace ee2
 				if ((Off() & 0x8000) && (rs == 0 ? (imm & (size - 1)) != 0 : !known))
 				{
 					armAsm->Tst(addr, size - 1);
-					armAsm->B(a64::ne, slow);
+					EB(a64::ne, slow);
 				}
 				if (rs != 0 && s_amod[rs] < size)
 				{
@@ -4007,9 +4779,9 @@ namespace ee2
 			// The access itself, the same on both maps; returns where the
 			// instruction that touches guest memory starts.
 			Access acc{size, store, sign, fpr, rt, val, a64::x0};
-			if (fpr)
+			if (fpr && !FprDirect())
 			{
-				armAsm->Add(a64::x1, RFPU, static_cast<s64>(reinterpret_cast<u8*>(&fpuRegs.fpr[rt]) - reinterpret_cast<u8*>(&fpuRegs)));
+				EAdd(a64::x1, RFPU, static_cast<s64>(reinterpret_cast<u8*>(&fpuRegs.fpr[rt]) - reinterpret_cast<u8*>(&fpuRegs)));
 			}
 			else if (!store && size < 16 && !merge)
 				acc.d = Write(rt);
@@ -4027,7 +4799,7 @@ namespace ee2
 				EmitVmapAccess(acc, slow);
 			if (!store && size == 16 && !fpr)
 				InvalidateGuest(rt); // clean or stale: cpuRegs has all 128 bits now
-			armAsm->Bind(joined);
+			EBind(joined);
 			if (merge)
 			{
 				// R5900OpcodeImpl's LDL/LDR: x0 the doubleword, w1 the byte.
@@ -4036,7 +4808,7 @@ namespace ee2
 				if (merge == 1)
 				{
 					armAsm->Mov(a64::w3, 56);
-					armAsm->Sub(a64::w1, a64::w3, a64::w1);
+					ESub(a64::w1, a64::w3, a64::w1);
 					armAsm->Lsl(a64::x0, a64::x0, a64::x1);
 					armAsm->Mov(a64::x3, ~0ull);
 					armAsm->Lsl(a64::x3, a64::x3, a64::x1);
@@ -4048,12 +4820,12 @@ namespace ee2
 					armAsm->Lsr(a64::x3, a64::x3, a64::x1);
 				}
 				armAsm->Bic(d, d, a64::x3);
-				armAsm->Orr(d, d, a64::x0);
+				EOrr(d, d, a64::x0);
 			}
 			const Alloc after = A;
 			const u32 defer = s_defer;
 			if (Off() & 1024)
-				armAsm->B(done);
+				EB(done);
 			ColdLazy(fast ? std::vector<a64::Label*>{vm, slow} : std::vector<a64::Label*>{slow}, [=, &exit] {
 				// x3-relative: the guest address from x3 for the page-table
 				// path, and x3 back for the accesses after (from the base's
@@ -4064,28 +4836,28 @@ namespace ee2
 					ColdEntry(vm);
 					if (rel)
 					{
-						armAsm->Sub(addr, a64::w3, RFASTMEM.W());
+						ESub(addr, a64::w3, RFASTMEM.W());
 						if (imm != 0)
-							armAsm->Add(addr, addr, static_cast<s64>(imm));
+							EAdd(addr, addr, static_cast<s64>(imm));
 					}
 					EmitVmapAccess(acc, slow);
 					if (keep_x3)
 					{
-						armAsm->Sub(a64::w4, addr, static_cast<s64>(imm));
-						armAsm->Add(a64::x3, RFASTMEM, a64::Operand(a64::w4, a64::UXTW));
+						ESub(a64::w4, addr, static_cast<s64>(imm));
+						EAdd(a64::x3, RFASTMEM, a64::Operand(a64::w4, a64::UXTW));
 					}
-					armAsm->B(merge ? joined : done);
+					EB(merge ? joined : done);
 				}
 				ColdEntry(slow);
 				EmitSlowPath(in, pc, before, after, exit, taken_slot, defer);
 				if (keep_x3)
 				{
 					ELdr(a64::w4, a64::MemOperand(RSTATE, GprOff(rs)));
-					armAsm->Add(a64::x3, RFASTMEM, a64::Operand(a64::w4, a64::UXTW));
+					EAdd(a64::x3, RFASTMEM, a64::Operand(a64::w4, a64::UXTW));
 				}
-				armAsm->B(done);
+				EB(done);
 			}, !store); // as above
-			armAsm->Bind(done);
+			EBind(done);
 			if (rel && (store || rt != rs))
 			{
 				s_hrun_rs = static_cast<int>(rs);
@@ -4151,7 +4923,7 @@ namespace ee2
 				else
 					armAsm->Adds(a64::w0, s.W(), t.W());
 			}
-			armAsm->B(a64::vs, slow);
+			EB(a64::vs, slow);
 			if (dst != 0)
 			{
 				const a64::Register d = Write(dst);
@@ -4162,13 +4934,13 @@ namespace ee2
 			}
 			const Alloc after = A;
 			if (Off() & 1024)
-				armAsm->B(done);
+				EB(done);
 			ColdLazy({slow}, [=, &exit] {
 				ColdEntry(slow);
 				EmitSlowPath(in, pc, before, after, exit, taken_slot);
-				armAsm->B(done);
+				EB(done);
 			}, true); // the overflow exception: VU0 untouched
-			armAsm->Bind(done);
+			EBind(done);
 			return true;
 		}
 
@@ -4203,8 +4975,10 @@ namespace ee2
 				const u32 op = in.code >> 26;
 				bool done = false;
 				s_slot_taken = taken;
+				s_in_slot = true;
 				if (op == 0x12 || op == 0x36 || op == 0x3E)
 					done = EmitFmacInline(in, spc, exit) || EmitXqc2Inline(in, spc, exit) || EmitQmc2Inline(in, spc, exit) || EmitVuSimple(in, spc, exit);
+				s_in_slot = false;
 				if (!done)
 				{
 					if (const VuMacroFn vfn = LookupVuMacro(in.code))
@@ -4234,17 +5008,17 @@ namespace ee2
 		void EmitUpdateCycles(bool extra = false, bool repeat_w4 = false)
 		{
 			if (extra)
-				armAsm->Add(RCYC, RCYC, a64::Operand(a64::x3, a64::LSL, 3));
+				EAdd(RCYC, RCYC, a64::Operand(a64::x3, a64::LSL, 3));
 			if (repeat_w4)
 			{
-				armAsm->Cmp(a64::w4, a64::w1);
-				armAsm->Add(a64::x0, RCYC, 8);
+				ECmp(a64::w4, a64::w1);
+				EAdd(a64::x0, RCYC, 8);
 				armAsm->Csel(RCYC, a64::x0, RCYC, a64::eq);
 			}
 		}
 
 		// To `skip` unless an event is due.
-		void EmitEventDueCheck(a64::Label& skip) { armAsm->Tbnz(RCYC, 63, &skip); }
+		void EmitEventDueCheck(a64::Label& skip) { ETbnz(RCYC, 63, &skip); }
 
 		// Is the idle-loop skip in intTakenBranchTail possible for this static
 		// target? Only for the BIOS idle loop or a short loop over unmapped words.
@@ -4309,21 +5083,24 @@ namespace ee2
 			const u32 r = static_cast<u32>(s_spin_reg);
 			a64::Label none;
 			armAsm->Neg(a64::x3, RCYC);
-			armAsm->Sub(a64::x3, a64::x3, 1);          // turn j is safe while RCYC + j * T < 0
+			ESub(a64::x3, a64::x3, 1);          // turn j is safe while RCYC + j * T < 0
 			armAsm->Mov(a64::x4, s_spin_cycles);
 			armAsm->Udiv(a64::x3, a64::x3, a64::x4);   // turns before one could be due
-			ELdr(a64::w5, Gpr(r));
-			armAsm->Sub(a64::w6, a64::w5, 1);          // turns before the last (r != 0 here)
-			armAsm->Cmp(a64::x3, a64::x6);
+			if (PinSlot(r) >= 0)
+				armAsm->Mov(a64::w5, kPoolRegs[PinSlot(r)].W()); // passed in its register (cpuRegs may be behind)
+			else
+				ELdr(a64::w5, Gpr(r));
+			ESub(a64::w6, a64::w5, 1);          // turns before the last (r != 0 here)
+			ECmp(a64::x3, a64::x6);
 			armAsm->Csel(a64::x3, a64::x3, a64::x6, a64::lo);
-			armAsm->Cbz(a64::x3, &none);
-			armAsm->Sub(a64::w5, a64::w5, a64::w3);
+			ECbz(a64::x3, &none);
+			ESub(a64::w5, a64::w5, a64::w3);
 			armAsm->Sxtw(a64::x5, a64::w5);
 			EStr(a64::x5, Gpr(r));
 			if (PinSlot(r) >= 0)
 				armAsm->Mov(kPoolRegs[PinSlot(r)], a64::x5);
 			armAsm->Madd(RCYC, a64::x3, a64::x4, RCYC);
-			armAsm->Bind(&none);
+			EBind(&none);
 		}
 
 		// Block linking. A static exit jumps straight to its target's code with
@@ -4334,21 +5111,58 @@ namespace ee2
 		{
 			u8* site;
 			const u8* cold;
+			u32 sig; // a link inside the page (extras kept in registers): its page's; 0 otherwise
 		};
 		std::unordered_map<u32, std::vector<LinkSite>> s_links; // target pc -> sites
+		// Blocks built with counters (EE thread): looked at every so often; once
+		// their branches have a verdict, built again without them (see HotOn).
+		struct BLearning
+		{
+			u32 start;
+			const void* code;
+			u32 age;
+			std::vector<Block::BLearn> br;
+		};
+		std::vector<BLearning> s_blearning;
+		std::vector<u32> s_relearn; // starts to build again (RunLoop)
 		struct PendingLink
 		{
 			ptrdiff_t site;
 			a64::Label* cold;
 			u32 target;
+			u32 sig;
 		};
-		thread_local std::vector<PendingLink> s_new_links; // of the block being emitted
+		// One heap object per thread behind a plain pointer: no TLS wrapper call (__tls_init) on each use. // of the block being emitted
+		std::vector<PendingLink>& s_new_links_tls() { thread_local std::vector<PendingLink>* p = nullptr; if (!p) [[unlikely]] p = new std::vector<PendingLink>(); return *p; }
+#define s_new_links (s_new_links_tls())
 
 		bool Linkable(const Block& t)
 		{
 			return !t.manual && t.code && t.eighths_per_cycle == EighthsPerCycle();
 		}
-		void Patch(u8* site, const void* dest) { armEmitJmpPtr(site, dest, true); }
+		void Patch(u8* site, const void* dest)
+		{
+			// A call's link stays a BL (the return predictor's push).
+			if ((*reinterpret_cast<const u32*>(site) & 0xFC000000u) == 0x94000000u)
+			{
+				const intptr_t off = (reinterpret_cast<intptr_t>(dest) - reinterpret_cast<intptr_t>(site)) >> 2;
+				armPatchCodeWord(site, 0x94000000u | (static_cast<u32>(off) & 0x03FFFFFFu));
+				HostSys::FlushInstructionCache(site, 4);
+				return;
+			}
+			armEmitJmpPtr(site, dest, true);
+		}
+		// A link's destination in `t`: its entry (which loads the page's extra
+		// registers), or past it for a link inside the page with the same set;
+		// null if the sets differ (the link stays on its cold path, which stores).
+		const void* LinkDest(u32 sig, const Block& t)
+		{
+			if (sig == 0)
+				return t.code;
+			if (sig != t.px_sig)
+				return nullptr;
+			return static_cast<const u8*>(t.code) + t.thunk;
+		}
 		void LinkIncoming(const Block& b)
 		{
 			if (!Linkable(b))
@@ -4356,7 +5170,8 @@ namespace ee2
 			auto it = s_links.find(b.start);
 			if (it != s_links.end())
 				for (const LinkSite& l : it->second)
-					Patch(l.site, b.code);
+					if (const void* d = LinkDest(l.sig, b))
+						Patch(l.site, d);
 		}
 		void Unlink(u32 target)
 		{
@@ -4373,7 +5188,8 @@ namespace ee2
 		}
 
 		// Registers in cpuRegs, RCYC live: on to the block at `target`.
-		void LinkTo(u32 target)
+		bool RetOn() { return !(Off2() & 16); }
+		void LinkTo(u32 target, bool call = false, bool internal = false)
 		{
 			CatScope cat_scope(kCatLink);
 			RestorePinned();
@@ -4384,31 +5200,76 @@ namespace ee2
 				return;
 			}
 			a64::Label* const cold = NewLabel();
-			armAsm->Ldrb(a64::w0, Ctx(kCtxPending));
-			armAsm->Cbnz(a64::w0, cold);
-			s_new_links.push_back({armGetCurrentCodePointer() - s_block_start, cold, target});
-			armAsm->B(cold);
-			Cold([cold, target] {
-				armAsm->Bind(cold);
+			const PageX px = internal ? s_px : PageX{};
+			// The pending clears: a clear on the EE thread unlinks the blocks it
+			// hits at once (Clear), so a link tests the flag only where the
+			// block raised it itself, or where builders on other threads could
+			// be registering links at that moment (Clear cannot unlink then).
+			if (s_block_raises || BgMode() == 1)
+			{
+				armAsm->Ldrb(a64::w0, Ctx(kCtxPending));
+				ECbnz(a64::w0, cold);
+			}
+			s_new_links.push_back({armGetCurrentCodePointer() - s_block_start, cold, target, px.sig});
+			if (call)
+				armAsm->Bl(cold);
+			else
+				EB(cold);
+			Cold([cold, target, px] {
+				EBind(cold);
+				StoreExtras(px); // the target's entry loads them
 				EMovW(a64::w0, target);
 				armEmitJmp(s_pc_dispatch);
 			});
 		}
 
 		// x2 = cpuRegs.cycle: the event test if one is due, then on to `target`.
-		void ExitTo(u32 target, bool test_event)
+		void ExitTo(u32 target, bool test_event, bool call = false, bool internal = false)
 		{
+			RestorePinned(); // in their registers for the stubs as for the target
 			if (test_event)
 			{
 				a64::Label* const due = NewLabel();
-				armAsm->Tbz(RCYC, 63, due);
-				Cold([due, target] {
-					armAsm->Bind(due);
+				ETbz(RCYC, 63, due);
+				const PageX px = internal ? s_px : PageX{};
+				Cold([due, target, px] {
+					EBind(due);
+					StoreExtras(px);
 					EMovW(a64::w0, target);
 					armEmitJmp(s_pc_event);
 				});
 			}
-			LinkTo(target);
+			LinkTo(target, call, internal);
+		}
+		// The taken side links inside the page (the plain tail: no C on the way).
+		bool TakenInternal(const Block::Plan& p, u32 bpc)
+		{
+			if (p.reg_jump || p.link != 0 || !Internal(p.target))
+				return false;
+			if ((Off() & 0x4000) || g_ee2Ctx.cycle_rate != 0)
+				return false;
+			return !(EmuConfig.Speedhacks.WaitLoop && WaitLoopMaySkip(p.target, bpc + 8));
+		}
+
+		// A call's return on the return stack: `ret` goes on at `cont` (x16, x17, w0 scratch).
+		void PushRet(u32 ret, a64::Label* cont)
+		{
+			// x29: the top entry; the ring is 256-aligned, so its low byte wraps.
+			EAdd(a64::x16, a64::x29, 16);
+			armAsm->Bfxil(a64::x29, a64::x16, 0, 8);
+			EMovW(a64::w0, ret);
+			armAsm->Adr(a64::x17, cont);
+			armAsm->Stp(a64::x0, a64::x17, a64::MemOperand(a64::x29));
+		}
+		// w1 = the return pc: RET to the code the call left if it is the top's.
+		void PopRet(a64::Label* miss)
+		{
+			armAsm->Ldp(a64::x0, a64::x30, a64::MemOperand(a64::x29));
+			ESub(a64::x16, a64::x29, 16);
+			armAsm->Bfxil(a64::x29, a64::x16, 0, 8);
+			ECmp(a64::w0, a64::w1);
+			EB(a64::ne, miss);
+			armAsm->Ret();
 		}
 
 		void EmitTakenTail(const Block::Plan& p, u32 bpc)
@@ -4429,6 +5290,7 @@ namespace ee2
 			if (!p.reg_jump && waitloop && WaitLoopMaySkip(p.target, pc_after))
 			{
 				StorePC(pc_after); // the idle-loop check measures from here
+				StorePinnedAll();
 				armAsm->Mov(a64::w0, a64::w1);
 				CallC(reinterpret_cast<const void*>(&intEE2TakenBranch));
 				LoadPinnedAll();
@@ -4439,50 +5301,80 @@ namespace ee2
 			if (Off() & 0x4000)
 			{
 				armAsm->Ldrsb(a64::w0, Ctx(kCtxRate));
-				armAsm->Cbnz(a64::w0, slow);
+				ECbnz(a64::w0, slow);
 			}
 			else if (g_ee2Ctx.cycle_rate != 0)
-				armAsm->B(slow); // compiled for the rate in force: RunLoop drops the code when it changes
+				EB(slow); // compiled for the rate in force: RunLoop drops the code when it changes
 			const bool late_repeat = keep_last && waitloop && !p.reg_jump;
 			if (keep_last && waitloop && !late_repeat)
 			{
 				// A repeat of the last target gets the wait-loop check's own
 				// conversion first; it is folded into the one below (w3 = 1).
 				ELdr(a64::w0, Ctx(kCtxLastBranch));
-				armAsm->Cmp(a64::w0, a64::w1);
+				ECmp(a64::w0, a64::w1);
 				armAsm->Cset(a64::w3, a64::eq);
 				if (p.reg_jump)
 				{
 					// A short backward register jump might be an idle loop over
 					// unmapped words, or the BIOS one: the C tail decides.
 					a64::Label not_repeat;
-					armAsm->B(a64::ne, &not_repeat);
+					EB(a64::ne, &not_repeat);
 					EMovW(a64::w0, pc_after);
-					armAsm->Sub(a64::w0, a64::w0, a64::w1);
-					armAsm->Cmp(a64::w0, 4 * 10);
-					armAsm->B(a64::lo, slow);
+					ESub(a64::w0, a64::w0, a64::w1);
+					ECmp(a64::w0, 4 * 10);
+					EB(a64::lo, slow);
 					armAsm->Mov(a64::w0, 0x81fc0);
-					armAsm->Cmp(a64::w1, a64::w0);
-					armAsm->B(a64::eq, slow);
-					armAsm->Bind(&not_repeat);
+					ECmp(a64::w1, a64::w0);
+					EB(a64::eq, slow);
+					EBind(&not_repeat);
 				}
 			}
 			if (late_repeat)
 				ELdr(a64::w4, Ctx(kCtxLastBranch)); // compared in the conversion (a static target)
 			if (keep_last)
 				EStr(a64::w1, Ctx(kCtxLastBranch));
-			if (s_slot_handler || (Off() & 8192))
+			if ((s_slot_handler && !BranchClearAtCall()) || (Off() & 8192))
 				EStr(a64::wzr, a64::MemOperand(RSTATE, kOffBranch));
 			EmitUpdateCycles(keep_last && waitloop && !late_repeat, late_repeat);
 			if (p.reg_jump)
 			{
-				a64::Label no_event;
-				EStr(a64::w1, a64::MemOperand(RSTATE, kOffPC));
-				EmitEventDueCheck(no_event);
-				CallC(reinterpret_cast<const void*>(&intEE2EventTest));
-				LoadPinnedAll();
-				armAsm->Bind(&no_event);
-				JumpTo(s_dispatch);
+				// The event test out of line (the shared stub: pc in w0).
+				a64::Label* const due = NewLabel();
+				const bool ret_try = RetOn() && p.rs == 31 && p.link == 0;
+				if (!ret_try)
+					EStr(a64::w1, a64::MemOperand(RSTATE, kOffPC));
+				ETbz(RCYC, 63, due);
+				if (RetOn() && p.link == 31)
+				{
+					// A call through a register: BL to the dispatch (the predictor's
+					// push), its return comes back here by RET.
+					a64::Label* const cont = NewLabel();
+					PushRet(pc_after, cont);
+					armEmitCall(s_dispatch, true);
+					EBind(cont);
+					LinkTo(pc_after);
+					Cold([due] {
+						EBind(due);
+						armAsm->Mov(a64::w0, a64::w1);
+						armEmitJmp(s_pc_event);
+					});
+				}
+				else
+				{
+					if (ret_try)
+					{
+						a64::Label miss;
+						PopRet(&miss);
+						EBind(&miss);
+						EStr(a64::w1, a64::MemOperand(RSTATE, kOffPC)); // the dispatch reads it
+					}
+					JumpTo(s_dispatch);
+					Cold([due] {
+						EBind(due);
+						armAsm->Mov(a64::w0, a64::w1);
+						armEmitJmp(s_pc_event);
+					});
+				}
 			}
 			else if (p.target == s_entry_pc && s_entry)
 			{
@@ -4491,28 +5383,41 @@ namespace ee2
 				const u32 target = p.target;
 				a64::Label* const due = NewLabel();
 				a64::Label* const out = NewLabel();
-				armAsm->Tbz(RCYC, 63, due);
+				ETbz(RCYC, 63, due);
 				if (s_spin_reg >= 0)
 					EmitSpinSkip();
 				armAsm->Ldrb(a64::w0, Ctx(kCtxPending));
-				armAsm->Cbnz(a64::w0, out);
-				armAsm->B(s_entry);
-				Cold([due, out, target] {
-					armAsm->Bind(due);
+				ECbnz(a64::w0, out);
+				EB(s_entry);
+				const PageX px = TakenInternal(p, bpc) ? s_px : PageX{};
+				Cold([due, out, target, px] {
+					EBind(due);
+					StoreExtras(px);
 					EMovW(a64::w0, target);
 					armEmitJmp(s_pc_event);
-					armAsm->Bind(out);
+					EBind(out);
+					StoreExtras(px);
 					EMovW(a64::w0, target);
 					armEmitJmp(s_pc_exit);
 				});
 			}
+			else if (RetOn() && p.link == 31 && p.cond == 0xFF && !keep_last)
+			{
+				// A call: BL into the callee (the predictor's push), its return
+				// comes back here by RET and goes on to the return pc's block.
+				a64::Label* const cont = NewLabel();
+				PushRet(pc_after, cont);
+				ExitTo(p.target, true, true);
+				EBind(cont);
+				LinkTo(pc_after);
+			}
 			else
-				ExitTo(p.target, true);
+				ExitTo(p.target, true, false, TakenInternal(p, bpc));
 
 			const bool set_w1 = !keep_last && !p.reg_jump; // a register jump's target is in w1 already
 			const u32 target = p.target;
 			Cold([slow, pc_after, set_w1, target] {
-				armAsm->Bind(slow);
+				EBind(slow);
 				if (set_w1)
 					EMovW(a64::w1, target);
 				EMovW(a64::w0, pc_after); // the idle-loop check measures from here (w1 = target)
@@ -4523,9 +5428,11 @@ namespace ee2
 		// The path's branch and delay slot with the interpreter's semantics
 		// (Interpreter.cpp's handlers and doBranch, FPU.cpp's BC1), every charge
 		// precomputed. Leaves through the dispatcher.
-		void EmitBody(const Block& b, a64::Label& exit);
+		void EmitBody(const Block& b, a64::Label& exit, u32 carry_in = 0);
+		bool CarryOn() { return !(Off2() & 128); }
 		bool FlagNeutral(u32 code);
 		bool FlagsDeadFrom(u32 pc);
+		void EmitNotTaken(const Block& b, const Block::Plan& p, u32 bpc, u32 carry, a64::Label& exit, u32 ci_nt);
 		void EmitBranch(const Block& b, u32 bpc, u32 pending, a64::Label& exit)
 		{
 			CatScope cat_scope(kCatBranch);
@@ -4560,14 +5467,16 @@ namespace ee2
 			}
 			// To nt when the branch is not taken: straight on the compare (the
 			// flags, or a test of rs against zero).
-			a64::Label nt;
-			std::function<void()> to_nt;
+			a64::Label& nt = *NewLabel(); // a side path may bind it after this returns
+			a64::Label& tk = *NewLabel();
+			std::function<void()> to_nt, to_tk;
 			if (p.fcc)
 			{
 				ELdr(a64::w0, a64::MemOperand(RFPU, reinterpret_cast<u8*>(&fpuRegs.fprc[31]) - reinterpret_cast<u8*>(&fpuRegs)));
 				armAsm->Tst(a64::w0, 0x00800000);
 				const a64::Condition c = static_cast<a64::Condition>(p.cond);
-				to_nt = [c, &nt] { armAsm->B(a64::InvertCondition(c), &nt); };
+				to_nt = [c, &nt] { EB(a64::InvertCondition(c), &nt); };
+				to_tk = [c, &tk] { EB(c, &tk); };
 			}
 			else if (p.cond != 0xFF)
 			{
@@ -4576,21 +5485,23 @@ namespace ee2
 				const a64::Condition c = static_cast<a64::Condition>(p.cond);
 				if (p.cmp_rt && !vs_zero)
 				{
-					armAsm->Cmp(s, Read(p.rt, a64::x1));
-					to_nt = [c, &nt] { armAsm->B(a64::InvertCondition(c), &nt); };
+					ECmp(s, Read(p.rt, a64::x1));
+					to_nt = [c, &nt] { EB(a64::InvertCondition(c), &nt); };
+					to_tk = [c, &tk] { EB(c, &tk); };
 				}
 				else if (c == a64::eq)
-					to_nt = [s, &nt] { armAsm->Cbnz(s, &nt); };
+					to_nt = [s, &nt] { ECbnz(s, &nt); }, to_tk = [s, &tk] { ECbz(s, &tk); };
 				else if (c == a64::ne)
-					to_nt = [s, &nt] { armAsm->Cbz(s, &nt); };
+					to_nt = [s, &nt] { ECbz(s, &nt); }, to_tk = [s, &tk] { ECbnz(s, &tk); };
 				else if (c == a64::lt)
-					to_nt = [s, &nt] { armAsm->Tbz(s, 63, &nt); };
+					to_nt = [s, &nt] { ETbz(s, 63, &nt); }, to_tk = [s, &tk] { ETbnz(s, 63, &tk); };
 				else if (c == a64::ge)
-					to_nt = [s, &nt] { armAsm->Tbnz(s, 63, &nt); };
+					to_nt = [s, &nt] { ETbnz(s, 63, &nt); }, to_tk = [s, &tk] { ETbz(s, 63, &tk); };
 				else
 				{
-					armAsm->Cmp(s, 0);
-					to_nt = [c, &nt] { armAsm->B(a64::InvertCondition(c), &nt); };
+					ECmp(s, 0);
+					to_nt = [c, &nt] { EB(a64::InvertCondition(c), &nt); };
+					to_tk = [c, &tk] { EB(c, &tk); };
 				}
 			}
 			if (p.reg_jump && p.link != 0)
@@ -4601,11 +5512,54 @@ namespace ee2
 			u8 split_amod[32], split_ares[32];
 			std::memcpy(split_amod, s_amod, sizeof(s_amod));
 			std::memcpy(split_ares, s_ares, sizeof(s_ares));
-			if (p.cond != 0xFF)
+			u32 ci_tk = ~0u, ci_nt = ~0u;
+			if (s_learn_build && p.cond != 0xFF && !p.likely && !p.slot_ends)
+			{
+				ci_tk = NewCounter();
+				ci_nt = NewCounter();
+				s_new_bl.push_back({bpc, ci_tk, ci_nt});
+			}
+			// The learned rare side out of line: the hot side runs straight on.
+			const bool cold_tk = p.cond != 0xFF && !p.likely && !p.slot_ends && p.hot == 1 && HotOn();
+			const bool cold_nt = p.cond != 0xFF && !p.likely && !p.slot_ends && p.hot == 2 && (!b.cont || b.cont_tk) && HotOn();
+			if (cold_tk)
+			{
+				to_tk();
+				Cold([=, &tk, &exit] {
+					const Alloc keep_a = A;
+					const bool keep_vb = s_vbusy_ok;
+					const u32 keep_rc = s_rcyc_min;
+					u8 keep_amod[32], keep_ares[32];
+					std::memcpy(keep_amod, s_amod, sizeof(s_amod));
+					std::memcpy(keep_ares, s_ares, sizeof(s_ares));
+					EBind(&tk);
+					A = split;
+					s_vbusy_ok = split_vbusy;
+					s_rcyc_min = split_rcyc;
+					std::memcpy(s_amod, split_amod, sizeof(s_amod));
+					std::memcpy(s_ares, split_ares, sizeof(s_ares));
+					CountSide(ci_tk);
+					const u32 left = EmitSlot(p, bpc + 4, true, exit, carry);
+					WriteBackLink(TakenInternal(p, bpc));
+					AddCycles(left + p.taken_end);
+					EmitTakenTail(p, bpc);
+					A = keep_a;
+					s_vbusy_ok = keep_vb;
+					s_rcyc_min = keep_rc;
+					std::memcpy(s_amod, keep_amod, sizeof(s_amod));
+					std::memcpy(s_ares, keep_ares, sizeof(s_ares));
+				});
+			}
+			else if (p.cond != 0xFF)
 				to_nt();
 
 			// Taken.
-			if (p.slot_ends)
+			if (!cold_tk)
+				CountSide(ci_tk);
+			if (cold_tk)
+			{
+			}
+			else if (p.slot_ends)
 			{
 				// The interpreter's branch handler runs the slot (its exception),
 				// as for a branch EE2 does not run; the branch's charge is in
@@ -4614,29 +5568,128 @@ namespace ee2
 				AddCycles(carry);
 				armMoveAddressToReg(a64::x0, &b);
 				CallC(reinterpret_cast<const void*>(&RunBranchCharged));
-				armAsm->B(&exit);
+				EB(&exit);
+			}
+			else if (b.cont && b.cont_ret)
+			{
+				// The return of a call the trace went into: on here while ra is
+				// that return, else the register jump's own tail.
+				const u32 left = EmitSlot(p, bpc + 4, true, exit, carry);
+				AddCycles(left + p.taken_end);
+				if ((s_slot_handler && !BranchClearAtCall()) || (Off() & 8192))
+					EStr(a64::wzr, a64::MemOperand(RSTATE, kOffBranch));
+				a64::Label* const other = NewLabel();
+				ELdr(a64::w0, Ctx(kCtxJump));
+				EMovW(a64::w1, b.cont_ret);
+				ECmp(a64::w0, a64::w1);
+				EB(a64::ne, other);
+				const Alloc keep_r = A;
+				const Block::Plan pc_plan = p;
+				Cold([=] {
+					const Alloc keep_a = A;
+					const bool keep_vb = s_vbusy_ok;
+					const u32 keep_rc = s_rcyc_min;
+					EBind(other);
+					A = keep_r;
+					WriteBackLink();
+					EmitTakenTail(pc_plan, bpc);
+					A = keep_a;
+					s_vbusy_ok = keep_vb;
+					s_rcyc_min = keep_rc;
+				});
+				a64::Label* const due = NewLabel();
+				ETbz(RCYC, 63, due);
+				const Alloc keep = A;
+				const u32 target = b.cont_ret;
+				Cold([=] {
+					EBind(due);
+					WriteBackOf(keep);
+					if (PinOn())
+						for (int i = 0; i < kPinned; i++)
+							if (keep.host_of[kPinnedGuest[i]] != i)
+								ELdr(kPoolRegs[i], Gpr(kPinnedGuest[i]));
+					EMovW(a64::w0, target);
+					armEmitJmp(s_pc_event);
+				});
+				CatScope seg(kCatOther);
+				EmitBody(*b.cont, exit);
+			}
+			else if (b.cont && b.cont_tk)
+			{
+				// The trace: on to the target's code here, the caches as they are.
+				const u32 left = EmitSlot(p, bpc + 4, true, exit, carry);
+				AddCycles(left + p.taken_end);
+				if ((s_slot_handler && !BranchClearAtCall()) || (Off() & 8192))
+					EStr(a64::wzr, a64::MemOperand(RSTATE, kOffBranch));
+				// The taken tail's event test: due, out to the event stub as the exit would.
+				a64::Label* const due = NewLabel();
+				ETbz(RCYC, 63, due);
+				const Alloc keep = A;
+				const u32 target = p.target;
+				Cold([=] {
+					EBind(due);
+					WriteBackOf(keep);
+					if (PinOn())
+						for (int i = 0; i < kPinned; i++)
+							if (keep.host_of[kPinnedGuest[i]] != i)
+								ELdr(kPoolRegs[i], Gpr(kPinnedGuest[i]));
+					EMovW(a64::w0, target);
+					armEmitJmp(s_pc_event);
+				});
+				CatScope seg(kCatOther);
+				EmitBody(*b.cont, exit);
 			}
 			else
 			{
 				const u32 left = EmitSlot(p, bpc + 4, true, exit, carry);
-				WriteBackAll();
+				WriteBackLink(TakenInternal(p, bpc));
 				AddCycles(left + p.taken_end);
 				EmitTakenTail(p, bpc);
 			}
 			if (p.cond == 0xFF)
 				return;
-
-			armAsm->Bind(&nt);
+			if (cold_nt)
+			{
+				const Block* const bp = &b;
+				Cold([=, &nt, &exit] {
+					const Alloc keep_a = A;
+					const bool keep_vb = s_vbusy_ok;
+					const u32 keep_rc = s_rcyc_min;
+					u8 keep_amod[32], keep_ares[32];
+					std::memcpy(keep_amod, s_amod, sizeof(s_amod));
+					std::memcpy(keep_ares, s_ares, sizeof(s_ares));
+					EBind(&nt);
+					A = split;
+					s_vbusy_ok = split_vbusy;
+					s_rcyc_min = split_rcyc;
+					std::memcpy(s_amod, split_amod, sizeof(s_amod));
+					std::memcpy(s_ares, split_ares, sizeof(s_ares));
+					EmitNotTaken(*bp, p, bpc, carry, exit, ci_nt);
+					A = keep_a;
+					s_vbusy_ok = keep_vb;
+					s_rcyc_min = keep_rc;
+					std::memcpy(s_amod, keep_amod, sizeof(s_amod));
+					std::memcpy(s_ares, keep_ares, sizeof(s_ares));
+				});
+				return;
+			}
+			if (!cold_tk)
+				EBind(&nt);
 			A = split;
 			s_vbusy_ok = split_vbusy; // the taken path's checks did not run here
 			s_rcyc_min = split_rcyc;
 			std::memcpy(s_amod, split_amod, sizeof(s_amod));
 			std::memcpy(s_ares, split_ares, sizeof(s_ares));
+			EmitNotTaken(b, p, bpc, carry, exit, ci_nt);
+		}
+		void EmitNotTaken(const Block& b, const Block::Plan& p, u32 bpc, u32 carry, a64::Label& exit, u32 ci_nt)
+		{
+			CountSide(ci_nt);
 			if (p.likely)
 			{
-				WriteBackAll();
+				WriteBackLink(Internal(bpc + 8));
 				AddCycles(carry + p.likely_nt_end);
-				ExitTo(bpc + 8, p.test_likely_nt);
+				ExitTo(bpc + 8, p.test_likely_nt, false, Internal(bpc + 8));
 				return;
 			}
 			if (p.test_nt)
@@ -4648,30 +5701,35 @@ namespace ee2
 				const u32 brk = p.branch_break;
 				AddCycles(carry);
 				carry = 0;
-				armAsm->Tbz(RCYC, 63, due);
+				ETbz(RCYC, 63, due);
 				Cold([=, &exit] {
-					armAsm->Bind(due);
+					EBind(due);
 					WriteBackOf(keep);
 					StorePC(bpc + 4);
 					Arm(brk);
 					CallC(reinterpret_cast<const void*>(&intEE2EventTest));
 					Disarm(&exit);
 					ReloadOf(keep);
-					armAsm->B(back);
+					EB(back);
 				});
-				armAsm->Bind(back);
+				EBind(back);
 			}
 			const u32 left_nt = EmitSlot(p, bpc + 4, false, exit, carry);
-			if (b.cont)
+			if (b.cont && !b.cont_tk && !b.cont_ret)
 			{
-				AddCycles(left_nt + p.nt_end);
 				CatScope seg(kCatOther); // the next segment is its own code, not the branch's
+				if (CarryOn())
+				{
+					EmitBody(*b.cont, exit, left_nt + p.nt_end); // nothing reads the count before its next charge
+					return;
+				}
+				AddCycles(left_nt + p.nt_end);
 				EmitBody(*b.cont, exit);
 				return;
 			}
-			WriteBackAll();
+			WriteBackLink(Internal(bpc + 8));
 			AddCycles(left_nt + p.nt_end);
-			ExitTo(bpc + 8, false);
+			ExitTo(bpc + 8, false, false, Internal(bpc + 8));
 		}
 
 		// The shared stubs at the head of the code region: enter (from RunLoop,
@@ -4713,20 +5771,50 @@ namespace ee2
 				std::lock_guard<std::mutex> lk(s_need_mu);
 				s_need_full.insert(pc);
 			}
+			std::unordered_map<u32, u8> hots;
+			for (const Block* sg = &old; sg; sg = sg->cont.get())
+				if (sg->end == End::Branch)
+					hots[sg->start + static_cast<u32>(sg->insts.size()) * 4] = sg->plan.hot;
+			const int learn = old.learn_build ? 1 : 0;
+			std::vector<WalkStep> walk;
+			for (const Block* sg = &old; sg->cont; sg = sg->cont.get())
+				walk.push_back({sg->cont->start, sg->cont_tk, sg->cont_ret});
+			const u32 old_code = old.code_size, old_segs = static_cast<u32>(walk.size());
+			const u32 old_sig = old.px_sig;
 			Drop(pc);
+			s_hot_override = &hots;
+			s_learn_override = learn;
+			s_walk_override = &walk;
+			s_px_override = old_sig;
 			Block* const nb = Build(pc, budget); // the same layout as the lazy one
+			s_hot_override = nullptr;
+			s_learn_override = -1;
+			s_walk_override = nullptr;
+			s_px_override = -1;
 			if (!nb || nb->prefix != prefix || off < 0 || static_cast<u32>(off) >= prefix)
+			{
+				u32 nsegs = 0;
+				if (nb)
+					for (const Block* sg = nb; sg->cont; sg = sg->cont.get())
+						nsegs++;
+				Console.Error(fmt::format("EE2 trap mismatch pc={:08x} off={} prefix {} -> {} code {} -> {} segs {} -> {} built={}",
+					pc, off, prefix, nb ? nb->prefix : 0, old_code, nb ? nb->code_size : 0, old_segs, nsegs, nb != nullptr));
 				pxFailRel("EE2: the full block does not match its lazy one");
+			}
 			return At(*nb, static_cast<u32>(off));
 		}
 
-		void EmitStubs()
+		void EmitStubs(u8* at = nullptr)
 		{
-			armSetAsmPtr(SysMemory::GetEE2Rec(), kStubBytes, nullptr);
+			const bool region_start = !at;
+			if (!at)
+				at = SysMemory::GetEE2Rec();
+			armSetAsmPtr(at, kStubBytes, nullptr);
 			armStartBlock();
 
 			s_exit = armGetCurrentCodePointer();
 			CycleToMemory();
+			EStr(a64::x29, Ctx(kCtxRsPtr)); // the return stack's top, for the next entry
 			armAsm->Ldp(a64::x27, a64::x28, a64::MemOperand(a64::sp, 80));
 			armAsm->Ldp(a64::x25, a64::x26, a64::MemOperand(a64::sp, 64));
 			armAsm->Ldp(a64::x23, a64::x24, a64::MemOperand(a64::sp, 48));
@@ -4735,9 +5823,14 @@ namespace ee2
 			armAsm->Ldp(a64::x29, a64::x30, a64::MemOperand(a64::sp, 96, a64::PostIndex));
 			armAsm->Ret();
 
-			s_enter = armGetCurrentCodePointer();
+			// Out from a way between blocks: the pinned ones first.
+			s_exit_pinned = armGetCurrentCodePointer();
+			StorePinnedAll();
+			armEmitJmp(s_exit);
+
+			if (region_start)
+				s_enter = armGetCurrentCodePointer();
 			armAsm->Stp(a64::x29, a64::x30, a64::MemOperand(a64::sp, -96, a64::PreIndex));
-			armAsm->Mov(a64::x29, a64::sp);
 			armAsm->Stp(a64::x19, a64::x20, a64::MemOperand(a64::sp, 16));
 			armAsm->Stp(a64::x21, a64::x22, a64::MemOperand(a64::sp, 32));
 			armAsm->Stp(a64::x23, a64::x24, a64::MemOperand(a64::sp, 48));
@@ -4760,7 +5853,16 @@ namespace ee2
 			ELdr(RFASTMEM, a64::MemOperand(RFASTMEM));
 			CycleFromMemory();
 			LoadPinnedAll();
+			if (!g_ee2Ctx.rs_ptr)
+				g_ee2Ctx.rs_ptr = &g_ee2Ctx.rs[0];
+			ELdr(a64::x29, Ctx(kCtxRsPtr)); // the return stack's top
 			armAsm->Br(a64::x0);
+
+			s_vu_mat = nullptr;
+			const u8* const vu_mat = armGetCurrentCodePointer();
+			VuMaterializeBody();
+			armAsm->Ret();
+			s_vu_mat = vu_mat;
 
 			s_dispatch = armGetCurrentCodePointer();
 			EmitDispatch();
@@ -4770,6 +5872,7 @@ namespace ee2
 			EmitDispatch();
 			s_pc_event = armGetCurrentCodePointer();
 			EStr(a64::w0, a64::MemOperand(RSTATE, kOffPC));
+			StorePinnedAll();
 			CycleToMemory();
 			EmitCall(reinterpret_cast<const void*>(&intEE2EventTest));
 			CycleFromMemory();
@@ -4777,9 +5880,10 @@ namespace ee2
 			EmitDispatch();
 			s_pc_exit = armGetCurrentCodePointer();
 			EStr(a64::w0, a64::MemOperand(RSTATE, kOffPC));
-			armEmitJmp(s_exit);
+			armEmitJmp(s_exit_pinned);
 			s_taken_c = armGetCurrentCodePointer();
 			EStr(a64::w0, a64::MemOperand(RSTATE, kOffPC));
+			StorePinnedAll();
 			armAsm->Mov(a64::w0, a64::w1);
 			CycleToMemory();
 			EmitCall(reinterpret_cast<const void*>(&intEE2TakenBranch));
@@ -4792,7 +5896,7 @@ namespace ee2
 			s_trap = armGetCurrentCodePointer();
 			{
 				constexpr int kFrame = 32 * 8 + 32 * 16 + 16;
-				armAsm->Sub(a64::sp, a64::sp, kFrame);
+				ESub(a64::sp, a64::sp, kFrame);
 				for (int i = 0; i < 30; i += 2)
 					armAsm->Stp(a64::XRegister(i), a64::XRegister(i + 1), a64::MemOperand(a64::sp, i * 8));
 				armAsm->Str(a64::x30, a64::MemOperand(a64::sp, 240));
@@ -4811,7 +5915,7 @@ namespace ee2
 					armAsm->Ldp(a64::XRegister(i), a64::XRegister(i + 1), a64::MemOperand(a64::sp, i * 8));
 				armAsm->Ldr(a64::x30, a64::MemOperand(a64::sp, 240));
 				armAsm->Ldr(a64::x16, a64::MemOperand(a64::sp, 768));
-				armAsm->Add(a64::sp, a64::sp, kFrame);
+				EAdd(a64::sp, a64::sp, kFrame);
 				armAsm->Br(a64::x16);
 			}
 
@@ -4858,24 +5962,66 @@ namespace ee2
 			return false;
 		}
 		// From a guest pc on: an FMAC comes before anything that reads VU0's
-		// flags or leaves the straight line (the code as it is now in memory).
-		bool FlagsDeadFrom(u32 pc)
+		// flags, on every way the code can go (static branches followed, both
+		// sides; a register jump or the budget's end: they may be read). The
+		// code as it is now in memory.
+		bool FlagsFlowOn() { return !(Off2() & 64); }
+		bool FlagsDeadWalk(u32 pc, int& budget, int depth)
 		{
-			if (!VuSpeculate() || (Off() & 0x8000) || (Off() & 0x200000))
-				return false;
-			for (int n = 0; n < 32; n++, pc += 4)
+			for (; budget > 0; budget--, pc += 4)
 			{
 				const u32* const w = reinterpret_cast<const u32*>(PSM(pc));
 				if (!w)
 					return false;
+				const u32 code = *w;
 				int kind, src;
 				bool to_acc;
-				if (DecodeFmac(*w, kind, src, to_acc))
+				if (DecodeFmac(code, kind, src, to_acc))
 					return true;
-				if (!FlagNeutral(*w))
+				if (FlagNeutral(code))
+					continue;
+				if (!FlagsFlowOn() || depth >= 4)
 					return false;
+				// A branch: its slot, then every way on.
+				const u32 op = code >> 26, rt = (code >> 16) & 31;
+				const s32 off = static_cast<s16>(code & 0xFFFF) * 4;
+				bool cond = false, likely = false, jump = false;
+				u32 target = 0;
+				if (op == 2 || op == 3)
+					jump = true, target = ((pc + 4) & 0xF0000000u) | ((code & 0x03FFFFFFu) << 2);
+				else if ((op >= 4 && op <= 7) || (op == 1 && (rt & 0x0E) == 0))
+					cond = true, likely = op == 1 ? (rt & 2) != 0 : false, target = pc + 4 + off;
+				else if (op >= 0x14 && op <= 0x17)
+					cond = true, likely = true, target = pc + 4 + off;
+				else if (op == 1 && (rt == 0x10 || rt == 0x11 || rt == 0x12 || rt == 0x13))
+					cond = true, likely = (rt & 2) != 0, target = pc + 4 + off;
+				else
+					return false; // a reader, a register jump, anything else
+				const u32* const sw = reinterpret_cast<const u32*>(PSM(pc + 4));
+				if (!sw)
+					return false;
+				const bool slot_fmac = DecodeFmac(*sw, kind, src, to_acc);
+				if (!slot_fmac && !FlagNeutral(*sw))
+					return false;
+				budget -= 2;
+				// Taken: the slot ran (an FMAC there settles it).
+				if (!slot_fmac && !FlagsDeadWalk(target, budget, depth + 1))
+					return false;
+				if (jump)
+					return true;
+				// Not taken: past the slot (a likely branch skips it).
+				if (!likely && slot_fmac)
+					return true;
+				return FlagsDeadWalk(pc + 8, budget, depth + 1);
 			}
 			return false;
+		}
+		bool FlagsDeadFrom(u32 pc)
+		{
+			if (!VuSpeculate() || (Off() & 0x8000) || (Off() & 0x200000))
+				return false;
+			int budget = FlagsFlowOn() ? 96 : 32;
+			return FlagsDeadWalk(pc, budget, FlagsFlowOn() ? 0 : 4);
 		}
 		bool FlagsDeadAt(const Block& b, size_t i)
 		{
@@ -4890,14 +6036,15 @@ namespace ee2
 				if (!FlagNeutral(b.insts[j].code))
 					return false;
 			}
-			return false; // the path's end
+			// The path's end: on from there (its branch, or where it was cut).
+			return FlagsFlowOn() && FlagsDeadFrom(b.start + static_cast<u32>(b.insts.size()) * 4);
 		}
 
 		// A path's instructions and its end (Emit; a superblock's next segment
 		// from EmitBranch).
-		void EmitBody(const Block& b, a64::Label& exit)
+		void EmitBody(const Block& b, a64::Label& exit, u32 carry_in)
 		{
-			u32 pending = 0;
+			u32 pending = carry_in; // the previous segment's charge, added with this one's
 			u32 pc = b.start;
 			for (size_t ii = 0; ii < b.insts.size(); ii++)
 			{
@@ -4974,9 +6121,9 @@ namespace ee2
 
 			if (b.end == End::None)
 			{
-				WriteBackAll();
+				WriteBackLink(Internal(pc));
 				AddCycles(pending + b.insts.back().end_none);
-				ExitTo(pc, false);
+				ExitTo(pc, false, false, Internal(pc));
 			}
 			else if (!b.plan.native)
 			{
@@ -4991,18 +6138,25 @@ namespace ee2
 			}
 		}
 
-		thread_local std::vector<u32> s_data_words; // offsets of the trap entries' data words (not code)
+		// One heap object per thread behind a plain pointer: no TLS wrapper call (__tls_init) on each use. // offsets of the trap entries' data words (not code)
+		std::vector<u32>& s_data_words_tls() { thread_local std::vector<u32>* p = nullptr; if (!p) [[unlikely]] p = new std::vector<u32>(); return *p; }
+#define s_data_words (s_data_words_tls())
 
+		thread_local u8* s_chunk_stubs = nullptr; // this builder's chunk's stubs (emitted by Emit)
+		thread_local u8* s_stubs_at = nullptr;    // where this thread's stub pointers point
 		bool NewChunk()
 		{
 			std::lock_guard<std::mutex> lk(s_region_mu);
-			if (static_cast<size_t>(SysMemory::GetEE2RecEnd() - s_region_next) < kCodeChunk)
+			// Chunks on 2 MB boundaries: a chunk's branches stay inside one 4 MB region.
+			u8* const base = reinterpret_cast<u8*>((reinterpret_cast<uptr>(s_region_next) + kCodeChunk - 1) & ~static_cast<uptr>(kCodeChunk - 1));
+			if (base > SysMemory::GetEE2RecEnd() || static_cast<size_t>(SysMemory::GetEE2RecEnd() - base) < kCodeChunk)
 				return false;
-			s_scratch = s_region_next;
-			s_chunk_end = s_region_next + kCodeChunk;
+			s_chunk_stubs = base;
+			s_scratch = base + kStubBytes;
+			s_chunk_end = base + kCodeChunk;
 			s_win_lo = s_scratch + kScratch;
 			s_win_end = s_win_hi = s_win_lo + kWindow;
-			s_region_next += kCodeChunk;
+			s_region_next = base + kCodeChunk;
 			s_chunk_epoch = s_epoch.load(std::memory_order_relaxed);
 			return true;
 		}
@@ -5057,8 +6211,26 @@ namespace ee2
 			const u32* in = reinterpret_cast<const u32*>(src);
 			auto map = [&](s64 off) -> u8* { return off < main_end ? main_dst + off : cold_dst + (off - main_end); };
 			auto wr = [&](u32 i) -> u32* { return reinterpret_cast<u32*>(i * 4 < main_end ? wmain + i * 4 : wcold + (i * 4 - main_end)); };
+			const bool vscan = !(Off2() & 4096);
 			for (u32 i = 0; i < n; i++)
 			{
+				// Four words at a time past the ones with no PC-relative form
+				// (most of them): one NEON test instead of three per word.
+				if (vscan && (i & 3) == 0)
+				{
+					while (i + 4 <= n)
+					{
+						const uint32x4_t v = vld1q_u32(in + i);
+						const uint32x4_t a = vceqq_u32(vandq_u32(v, vdupq_n_u32(0x1C000000u)), vdupq_n_u32(0x14000000u));
+						const uint32x4_t b = vceqq_u32(vandq_u32(v, vdupq_n_u32(0x3B000000u)), vdupq_n_u32(0x18000000u));
+						const uint32x4_t c = vceqq_u32(vandq_u32(v, vdupq_n_u32(0x1F000000u)), vdupq_n_u32(0x10000000u));
+						if (vmaxvq_u32(vorrq_u32(vorrq_u32(a, b), c)) != 0)
+							break;
+						i += 4;
+					}
+					if (i >= n)
+						break;
+				}
 				if (data[i >> 6] & (u64{1} << (i & 63)))
 					continue;
 				u32 w = in[i];
@@ -5249,12 +6421,23 @@ namespace ee2
 			                           const_cast<u8*>(static_cast<const u8*>(b.cold)) + (off - b.code_size);
 		}
 
+		bool EmitOnce(Block& b);
 		bool Emit(Block& b)
+		{
+			s_raw_br = RawBrOn();
+			return EmitOnce(b);
+		}
+		bool EmitOnce(Block& b)
 		{
 			// Each builder emits into its own chunk of the region.
 			if (s_chunk_epoch != s_epoch.load(std::memory_order_relaxed) || !s_scratch)
 				if (!NewChunk())
 					return false;
+			if (s_stubs_at != s_chunk_stubs)
+			{
+				EmitStubs(s_chunk_stubs);
+				s_stubs_at = s_chunk_stubs;
+			}
 			armSetAsmPtr(s_scratch, kScratch, nullptr);
 			u8* const start = armStartBlock();
 			s_block_start = start;
@@ -5263,22 +6446,37 @@ namespace ee2
 			Mark(kCatOther);
 			s_new_links.clear();
 			s_new_faults.clear();
+			s_new_bl.clear();
+			s_learn_build = s_learn_override >= 0 ? s_learn_override != 0 : HotOn() && !b.manual && !Learned(b.start);
+			b.learn_build = s_learn_build;
 			s_slot_handler = false;
+			s_block_raises = false;
+			s_px = s_px_override >= 0 ? PageXOf(static_cast<u32>(s_px_override)) :
+			       (PxOn() && PinOn() && !b.manual && PxCount() > 0) ? PageExtras(b.start) : PageX{};
+			s_px_page = (b.start & 0x1FFFFFFF) >> 12;
+			b.px_sig = s_px.sig;
 			AllocReset();
+			// The entry from anywhere but a link inside the page: the extras in.
+			for (int i = 0; i < s_px.n; i++)
+				ELdr(kPoolRegs[kPinned + i], Gpr(s_px.g[i]));
+			b.thunk = static_cast<u32>(armGetCurrentCodePointer() - start);
 			a64::Label entry;
-			armAsm->Bind(&entry);
+			EBind(&entry);
 			s_entry = (Off() & 512) || b.manual ? nullptr : &entry; // manual: words checked at every entry
 			s_entry_pc = b.start;
 			FindSpin(b);
 
 			a64::Label exit;
 			EmitBody(b, exit);
-			armAsm->Bind(&exit);
+			EBind(&exit);
 			JumpTo(s_exit);
 			const u32 main_end = static_cast<u32>(armGetCurrentCodePointer() - start);
 			s_data_words.clear();
-			for (const auto& f : s_cold)
+			for (size_t i = 0; i < s_cold.size(); i++) // a side path may add more
+			{
+				std::function<void()> f = std::move(s_cold[i]);
 				f();
+			}
 			s_cold.clear();
 			// The lazy side paths' entries: a call of the trap (lazy) or a branch
 			// to the path (full), three words each.
@@ -5288,12 +6486,12 @@ namespace ee2
 				Mark(c.cat);
 				for (a64::Label* e : c.entries)
 				{
-					armAsm->Bind(e);
+					EBind(e);
 					if (s_emit_full)
 					{
 						a64::Label* const inner = NewLabel();
 						s_inner[e] = inner;
-						armAsm->B(inner);
+						EB(inner);
 						armAsm->dci(0xD503201Fu);
 						armAsm->dci(0xD503201Fu);
 					}
@@ -5319,11 +6517,27 @@ namespace ee2
 			s_cold_now = false;
 
 			const u32 total = static_cast<u32>(armEndBlock() - start);
+			if (s_raw_br && total > 32 * 1024 - 64)
+			{
+				// Too long for the plain branches' range: the vixl way.
+				s_new_links.clear();
+				s_new_bl.clear();
+				s_new_faults.clear();
+				s_labels.clear();
+				armSetAsmPtr(nullptr, 0, nullptr);
+				s_entry = nullptr;
+				s_raw_br = false;
+				const bool ok = EmitOnce(b);
+				s_raw_br = RawBrOn();
+				return ok;
+			}
 			// The tables are the EE thread's: Install registers these.
 			b.plinks.clear();
 			for (const PendingLink& l : s_new_links)
-				b.plinks.push_back({static_cast<u32>(l.site), static_cast<u32>(l.cold->GetLocation()), l.target});
+				b.plinks.push_back({static_cast<u32>(l.site), static_cast<u32>(l.cold->GetLocation()), l.target, l.sig});
 			s_new_links.clear();
+			b.blearn = std::move(s_new_bl);
+			s_new_bl.clear();
 			b.pfaults.clear();
 			for (const PendingFault& f : s_new_faults)
 				b.pfaults.push_back({static_cast<u32>(f.site), static_cast<u32>(f.vm->GetLocation())});
@@ -5402,6 +6616,15 @@ namespace ee2
 					mmap_MarkCountedRamPage(b->phys);
 				for (const Block* s = b.get(); s; s = s->cont.get())
 				{
+					if ((s->start >> 12) != (b->start >> 12))
+					{
+						const u32 sphys = s->start & 0x1FFFFFFF;
+						const vtlb_ProtectionMode smode = mmap_GetRamPageInfo(sphys);
+						if (smode == ProtMode_Manual)
+							return nullptr;
+						if (smode == ProtMode_None || smode == ProtMode_Write)
+							mmap_MarkCountedRamPage(sphys);
+					}
 					if (!s->xslot)
 						continue;
 					const u32 xphys = s->xslot & 0x1FFFFFFF;
@@ -5411,8 +6634,13 @@ namespace ee2
 					if (xmode == ProtMode_None || xmode == ProtMode_Write)
 						mmap_MarkCountedRamPage(xphys);
 				}
-				if (vtlb_memSafeCmpBytes(b->start, b->check.data(), static_cast<u32>(b->check.size() * 4)) != 0)
-					return nullptr; // written since the scan (the page is watched from now on)
+				size_t at = 0;
+				for (const auto& r : b->check_at)
+				{
+					if (vtlb_memSafeCmpBytes(r.first, b->check.data() + at, r.second * 4) != 0)
+						return nullptr; // written since the scan (the page is watched from now on)
+					at += r.second;
+				}
 			}
 			const u32 start = b->start;
 			const bool replaces = s_blocks.count(start) != 0; // an upgrade or a trap's rebuild: indexed already
@@ -5421,10 +6649,11 @@ namespace ee2
 			for (const Block::PLink& l : b->plinks)
 			{
 				u8* const site = At(*b, l.site);
-				s_links[l.target].push_back({site, At(*b, l.cold)});
+				s_links[l.target].push_back({site, At(*b, l.cold), l.sig});
 				auto it = s_blocks.find(l.target);
 				if (it != s_blocks.end() && Linkable(*it->second))
-					Patch(site, it->second->code);
+					if (const void* d = LinkDest(l.sig, *it->second))
+						Patch(site, d);
 			}
 			for (const auto& f : b->pfaults)
 				s_fault_sites[reinterpret_cast<uptr>(At(*b, f.first))] = reinterpret_cast<uptr>(At(*b, f.second));
@@ -5439,19 +6668,34 @@ namespace ee2
 			}
 			b->plinks.clear();
 			b->pfaults.clear();
+			if (!b->blearn.empty())
+				s_blearning.push_back({b->start, b->code, 0, std::move(b->blearn)});
+			b->blearn.clear();
 			Block* raw = b.get();
 			s_blocks[start] = std::move(b);
 			LinkIncoming(*raw);
-			if (!replaces)
 			{
-				s_by_vpage[start >> 12].push_back(start);
-				s_by_ppage[raw->phys >> 12].push_back(start);
+				// Every page the block's words lie on (a replacement may cover others).
+				auto index = [start](u32 pc) {
+					auto add = [start](std::vector<u32>& v) {
+						if (std::find(v.begin(), v.end(), start) == v.end())
+							v.push_back(start);
+					};
+					add(s_by_vpage[pc >> 12]);
+					add(s_by_ppage[(pc & 0x1FFFFFFF) >> 12]);
+				};
+				if (!replaces)
+				{
+					s_by_vpage[start >> 12].push_back(start);
+					s_by_ppage[raw->phys >> 12].push_back(start);
+				}
 				for (const Block* s = raw; s; s = s->cont.get())
+				{
+					if ((s->start >> 12) != (start >> 12))
+						index(s->start);
 					if (s->xslot)
-					{
-						s_by_vpage[s->xslot >> 12].push_back(start);
-						s_by_ppage[(s->xslot & 0x1FFFFFFF) >> 12].push_back(start);
-					}
+						index(s->xslot);
+				}
 			}
 			return raw;
 		}
@@ -5480,6 +6724,12 @@ namespace ee2
 				s_graveyard.push_back(std::move(kv.second));
 			s_blocks.clear();
 			s_links.clear(); // the code they patch is gone
+			ClearRet();
+			{
+				std::lock_guard<std::mutex> lk(s_px_mu);
+				s_pagex.clear();
+			}
+			s_blearning.clear(); // the verdicts and the learned starts stay: built again with them, no counters
 			s_fault_sites.clear();
 			ClearCache();
 			s_by_vpage.clear();
@@ -5499,6 +6749,15 @@ namespace ee2
 			s_graveyard.push_back(std::move(kv.second));
 		s_blocks.clear();
 		s_links.clear(); // the code is gone: nothing may be patched there again
+		ClearRet();
+		s_blearning.clear();
+		s_relearn.clear();
+		{
+			std::lock_guard<std::mutex> lk(s_hot_mu);
+			s_hot.clear();
+			s_learned.clear();
+		}
+		s_hot_crc = 0; // the game's verdicts in again before its first block (RunLoop)
 		s_fault_sites.clear();
 		ClearCache();
 		s_by_vpage.clear();
@@ -5516,11 +6775,33 @@ namespace ee2
 		{
 			DropPageIndex(s_by_vpage, p);
 			DropPageIndex(s_by_ppage, p);
+			std::lock_guard<std::mutex> lk(s_px_mu);
+			s_pagex.erase(p & 0x1FFFF); // counted again from the new words
 		}
+	}
+
+	static thread_local bool t_ee_thread = false;
+	static void UnlinkPageIndex(const std::unordered_map<u32, std::vector<u32>>& index, u32 page)
+	{
+		const auto it = index.find(page);
+		if (it != index.end())
+			for (const u32 start : it->second)
+				Unlink(start);
 	}
 
 	void Clear(u32 addr, u32 size_words)
 	{
+		// On the EE thread with no builder elsewhere: the blocks on those pages
+		// unlinked now (links do not test the pending flag); dropped in RunLoop.
+		if (t_ee_thread && size_words && BgMode() != 1)
+		{
+			const u32 first = addr >> 12, last = (addr + size_words * 4 - 1) >> 12;
+			for (u32 p = first; p <= last; p++)
+			{
+				UnlinkPageIndex(s_by_vpage, p);
+				UnlinkPageIndex(s_by_ppage, p);
+			}
+		}
 		LockPending();
 		if (s_pending_count < kPendingSlots)
 			s_pending[s_pending_count++] = {addr, size_words};
@@ -5551,8 +6832,75 @@ namespace ee2
 	}
 
 	s8 s_compiled_rate = 0;
+
+	// The branch sides' verdicts, every 256th event test: a block whose first
+	// branch has been through 64 times (or that has waited 64 looks) has each of
+	// its branches judged (99 in 100 one way: that side hot) and is built again.
+	// The work behind LearnTick: its own function, so the every-event-test
+	// call is a counter and a return (no frame, no stack guard).
+	__attribute__((noinline)) static void LearnTickWork();
+	void LearnTick()
+	{
+		static u32 tick = 0;
+		if (++tick & 255) [[likely]]
+			return;
+		LearnTickWork();
+	}
+	static void LearnTickWork()
+	{
+		if (s_hot_crc == 0 && HotOn())
+			LoadHotForGame(); // the game's file, once its disc is known
+		if (s_blearning.empty())
+			return;
+		for (size_t i = 0; i < s_blearning.size();)
+		{
+			BLearning& l = s_blearning[i];
+			auto it = s_blocks.find(l.start);
+			const bool live = it != s_blocks.end() && it->second->code == l.code;
+			const u32 n0 = s_bcnt[l.br[0].tk] + s_bcnt[l.br[0].nt];
+			l.age++;
+			if (live && n0 < 64 && l.age < 64)
+			{
+				i++;
+				continue;
+			}
+			if (live)
+			{
+				// Built again only when it is hot; a cold block keeps its
+				// counters (it hardly runs).
+				bool change = false;
+				{
+					std::lock_guard<std::mutex> lk(s_hot_mu);
+					for (const Block::BLearn& k : l.br)
+					{
+						const u64 tk = s_bcnt[k.tk], nt = s_bcnt[k.nt];
+						if (tk + nt < 32)
+							continue; // too few to tell
+						const u8 h = tk * 100 >= (tk + nt) * 99 ? 2 : nt * 100 >= (tk + nt) * 99 ? 1 : 0;
+						s_hot[k.bpc] = h;
+						change |= h != 0;
+					}
+					s_learned.insert(l.start);
+				}
+				s_hot_unsaved++;
+				(void)change;
+				if (n0 >= 32) // warm or hot: without the counters (branches judged where there were enough runs)
+				{
+					s_relearn.push_back(l.start);
+				}
+			}
+			l = std::move(s_blearning.back());
+			s_blearning.pop_back();
+		}
+		u64 now, freq;
+		__asm__ volatile("mrs %0, cntvct_el0" : "=r"(now));
+		__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+		SaveHotSoon(now, freq);
+	}
+
 	void RunLoop()
 	{
+		t_ee_thread = true;
 		for (;;)
 		{
 			if (s_pending_any.load(std::memory_order_acquire))
@@ -5560,6 +6908,26 @@ namespace ee2
 			if (!s_graveyard.empty())
 				s_graveyard.clear();
 			InstallReady();
+			if (!s_relearn.empty())
+			{
+				std::vector<u32> again;
+				again.swap(s_relearn);
+				if (BgMode() == 2)
+				{
+					{
+						std::lock_guard<std::mutex> lk(s_q_mu);
+						QueueEpoch();
+						for (u32 pc : again)
+							s_ahead.push_front({pc, kAheadDepth, kMaxSuperInsts, 2});
+					}
+					s_bg.seq.fetch_add(1, std::memory_order_seq_cst);
+					WakeBuilders(true);
+				}
+				else
+					for (u32 pc : again)
+						if (s_blocks.count(pc))
+							Build(pc);
+			}
 			FlushOpenPath();
 			const u32 cfg = (EmuConfig.Speedhacks.WaitLoop ? 1u : 0u) | (EmuConfig.Gamefixes.GoemonTlbHack ? 2u : 0u);
 			if (cfg != s_compiled_cfg)

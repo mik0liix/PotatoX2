@@ -456,6 +456,7 @@ void intEE2UpdateAndEventTest()
 void intEE2EventTest()
 {
 	intEventTest();
+	ee2::LearnTick();
 }
 
 u32* intEE2LastBranchToPtr()
@@ -771,7 +772,9 @@ void intEventTest()
 	// Perform counters, ints, and IOP updates:
 	g_intEventTestShared();
 
-	if (intExitExecution || intExitRequested.exchange(false, std::memory_order_acquire))
+	// A relaxed look first (no store on every event test), as recEventTest
+	// does; the acquire exchange only when a request is there.
+	if (intExitExecution || (intExitRequested.load(std::memory_order_relaxed) && intExitRequested.exchange(false, std::memory_order_acquire)))
 	{
 		intExitExecution = false;
 		if (CHECK_EEREC)
