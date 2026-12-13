@@ -124,7 +124,7 @@ void VU_Thread::Reset()
 	m_ato_read_pos = 0;
 	m_read_pos = 0;
 	m_read_seen = 0;
-	m_defer = m_commit_pending = m_kick_pending = false;
+	m_defer = m_commit_pending = m_kick_pending = m_pending = false;
 	std::memset(&vif, 0, sizeof(vif));
 	std::memset(&vifRegs, 0, sizeof(vifRegs));
 	for (size_t i = 0; i < 4; ++i)
@@ -223,8 +223,7 @@ __ri void VU_Thread::WaitOnSize(s32 size, bool before_wrap)
 	// so the clock is not read until the first yield actually happens.
 	u64 wait_begin = 0;
 
-	extern u32 VifOff();
-	const bool seen = !(VifOff() & 4);
+	const bool seen = !(g_vifoff & 4);
 	for (bool fresh = !seen;; fresh = true)
 	{
 		// First the position seen last time (no load of the VU thread's line);
@@ -247,7 +246,7 @@ __ri void VU_Thread::WaitOnSize(s32 size, bool before_wrap)
 		{          // Let MTVU run to free up buffer space
 			if (wait_begin == 0)
 				wait_begin = EECycleRateSampler::BeginWait();
-			KickStart();
+			semaEvent.NotifyOfWork(); // not KickStart: inside a transfer that would only note it
 			// Locking might trigger a full flush of the ring buffer. Yield
 			// will be more aggressive, and only flush the minimal size.
 			// Performance will be smoother but it will consume extra CPU cycle
@@ -258,6 +257,16 @@ __ri void VU_Thread::WaitOnSize(s32 size, bool before_wrap)
 
 	if (wait_begin != 0)
 		EECycleRateSampler::EndVU1Wait(wait_begin);
+}
+
+// ReserveSpace's answer without its calls, from the read position seen last
+// time (it only moves on): true when that already gives room and no wrap is due.
+__fi bool VU_Thread::RoomSeen(s32 size) const
+{
+	if (m_write_pos + size > (buffer_size - 1))
+		return false;
+	const s32 readPos = m_read_seen;
+	return readPos <= m_write_pos || readPos > m_write_pos + size + _4kb;
 }
 
 // Makes sure theres enough room in the ring buffer
@@ -299,8 +308,9 @@ __fi u32* VU_Thread::GetWritePtr()
 	return &buffer[m_write_pos];
 }
 
-void VU_Thread::FlushDeferred()
+void VU_Thread::FlushDeferredNow()
 {
+	m_pending = false;
 	if (m_commit_pending)
 	{
 		m_commit_pending = false;
@@ -317,7 +327,7 @@ __fi void VU_Thread::CommitWritePos()
 {
 	if (m_defer && !MTVU_ALWAYS_KICK && !MTVU_SYNC_MODE)
 	{
-		m_commit_pending = true;
+		m_commit_pending = m_pending = true;
 		return;
 	}
 	m_ato_write_pos.store(m_write_pos, std::memory_order_release);
@@ -466,7 +476,7 @@ void VU_Thread::KickStart()
 {
 	if (m_defer)
 	{
-		m_kick_pending = true;
+		m_kick_pending = m_pending = true;
 		return;
 	}
 	FlushDeferred();
@@ -491,6 +501,9 @@ void VU_Thread::ExecuteVU(u32 vu_addr, u32 vif_top, u32 vif_itop, u32 fbrst)
 {
 	MTVU_LOG("MTVU - ExecuteVU!");
 	Get_MTVUChanges(); // Clear any pending interrupts
+	const bool held = m_defer;
+	if (!(g_vifoff & 32))
+		m_defer = false; // VU1 is the long pole: its program must start now, not at the transfer's end
 	ReserveSpace(5);
 	Write(MTVU_VU_EXECUTE);
 	Write(vu_addr);
@@ -500,6 +513,7 @@ void VU_Thread::ExecuteVU(u32 vu_addr, u32 vif_top, u32 vif_itop, u32 fbrst)
 	CommitWritePos();
 	gifUnit.TransferGSPacketData(GIF_TRANS_MTVU, NULL, 0);
 	KickStart();
+	m_defer = held;
 	u32 cycles = std::max(Get_vuCycles(), 4u);
 	u32 skip_cycles = std::min(cycles, 3000u);
 	cpuRegs.cycle += skip_cycles * EmuConfig.Speedhacks.EECycleSkip;
@@ -516,7 +530,33 @@ void VU_Thread::ExecuteVU(u32 vu_addr, u32 vif_top, u32 vif_itop, u32 fbrst)
 void VU_Thread::VifUnpack(vifStruct& _vif, VIFregisters& _vifRegs, const u8* data, u32 size)
 {
 	MTVU_LOG("MTVU - VifUnpack!");
-	u32 vif_copy_size = (u32)((uptr)&_vif.StructEnd - (uptr)&_vif.tag);
+	const u32 vif_copy_size = (u32)((uptr)&_vif.StructEnd - (uptr)&_vif.tag);
+	const s32 total = 1 + size_u32(vif_copy_size) + size_u32(sizeof(VIFregistersMTVU)) + 1 + size_u32(size);
+	if (!(g_vifoff & 16))
+	{
+		// The usual case in one go: room by the read position seen last time,
+		// the header stored straight, no ring checks per field.
+		if (!RoomSeen(total))
+			ReserveSpace(total);
+		u32* p = GetWritePtr();
+		p[0] = MTVU_VIF_UNPACK;
+		std::memcpy(p + 1, &_vif.tag, vif_copy_size);
+		p += 1 + size_u32(vif_copy_size);
+		VIFregistersMTVU* r = reinterpret_cast<VIFregistersMTVU*>(p);
+		r->cycle = _vifRegs.cycle;
+		r->mode = _vifRegs.mode;
+		r->num = _vifRegs.num;
+		r->mask = _vifRegs.mask;
+		r->top = _vifRegs.top;
+		r->itop = _vifRegs.itop;
+		p += size_u32(sizeof(VIFregistersMTVU));
+		p[0] = size;
+		std::memcpy(p + 1, data, size);
+		m_write_pos += total;
+		CommitWritePos();
+		KickStart();
+		return;
+	}
 	ReserveSpace(1 + size_u32(vif_copy_size) + size_u32(sizeof(VIFregistersMTVU)) + 1 + size_u32(size));
 	Write(MTVU_VIF_UNPACK);
 	Write(&_vif.tag, vif_copy_size);

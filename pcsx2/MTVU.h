@@ -33,6 +33,7 @@ class VU_Thread final {
 	bool m_defer = false;
 	bool m_commit_pending = false;
 	bool m_kick_pending = false;
+	bool m_pending = false; // either of the two above
 	Threading::WorkSema semaEvent;
 	std::atomic_bool m_shutdown_flag{false};
 
@@ -81,7 +82,12 @@ public:
 	// at DeferEnd (or before anything waits on the VU thread).
 	void DeferBegin() { m_defer = true; }
 	void DeferEnd() { m_defer = false; FlushDeferred(); }
-	void FlushDeferred();
+	__fi void FlushDeferred()
+	{
+		if (m_pending)
+			FlushDeferredNow();
+	}
+	void FlushDeferredNow();
 
 	// Used for assertions...
 	bool IsDone();
@@ -124,6 +130,7 @@ private:
 
 	void WaitOnSize(s32 size, bool before_wrap = false);
 	void ReserveSpace(s32 size);
+	bool RoomSeen(s32 size) const;
 
 	s32 GetReadPos();
 	s32 GetWritePos();

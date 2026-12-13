@@ -13,7 +13,10 @@
 // VIF1 fast paths (2026-12-13), each with its own off bit in debug.armsx2.vifoff
 // (environment DEBUG_ARMSX2_VIFOFF in the headless runner): 1 the one-word
 // codes done in the loop, 2 an UNPACK's setup and data in one step, 4 the
-// MTVU queue (EE-side read position, one commit and wake per transfer).
+// MTVU queue (EE-side read position, one commit and wake per transfer),
+// 8 a DMA chain's next step in the same vif1Interrupt call when nothing else
+// is pending, 16 the unpack packet written to the MTVU queue in one go,
+// 32 a VU1 program start not held back to the end of the transfer.
 #include <cstdio>
 #include <cstdlib>
 #ifdef __ANDROID__
@@ -30,11 +33,7 @@ static u32 VifOffRead()
 #endif
 	return static_cast<u32>(std::strtoul(b, nullptr, 0));
 }
-u32 VifOff()
-{
-	static const u32 v = VifOffRead();
-	return v;
-}
+const u32 g_vifoff = VifOffRead();
 
 // A VIF1 code of one word that only sets registers (and NOP): done here as its
 // handler's first pass would. False: not one of them.
@@ -118,13 +117,13 @@ _vifT void vifTransferLoop(u32* &data) {
 			}
 		}
 
-		if (idx && vifX.pass == 0 && !(VifOff() & 1) && vif1OneWordCode(data))
+		if (idx && vifX.pass == 0 && !(g_vifoff & 1) && vif1OneWordCode(data))
 		{
 			data++;
 			pSize--;
 			continue; // a register write: no stall can have come of it but NOP's (tested at the top)
 		}
-		if (idx && vifX.pass == 0 && !(VifOff() & 2) && vifCmdHandler[1][vifX.cmd & 0x7f] == vifCmdHandler[1][0x6c])
+		if (idx && vifX.pass == 0 && !(g_vifoff & 2) && vifCmdHandler[1][vifX.cmd & 0x7f] == vifCmdHandler[1][0x6c])
 		{
 			// UNPACK: the setup pass, then (as the next turn of the loop would) its data.
 			vifUnpackSetup<1>(data);
@@ -159,7 +158,7 @@ _vifT static __fi bool vifTransfer(u32 *data, int size, bool TTE) {
 	int transferred = vifX.irqoffset.enabled ? vifX.irqoffset.value : 0;
 
 	vifX.vifpacketsize = size;
-	const bool defer = idx && THREAD_VU1 && !(VifOff() & 4);
+	const bool defer = idx && THREAD_VU1 && !(g_vifoff & 4);
 	if (defer)
 		vu1Thread.DeferBegin();
 	vifTransferLoop<idx>(data);

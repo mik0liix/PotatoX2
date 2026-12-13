@@ -274,8 +274,20 @@ __fi void vif1VUFinish()
 	//DevCon.Warning("VU1 state cleared");
 }
 
+// vifoff bit 8 off: the next step of a VIF1 DMA due in under 4 cycles is
+// taken in this same call. CPU_INT would only have flagged it for the
+// interrupt scan's next pass (dropping the cycles), and when no other event is
+// pending that pass reaches nothing before VIF1: the same work, in the same order.
+extern EE_intProcessStatus eeRunInterruptScan; // R5900.cpp
+static __fi bool vif1StepAgain()
+{
+	return !(g_vifoff & 8) && g_vif1Cycles < 4 && eeRunInterruptScan != INT_NOT_RUNNING &&
+		!(cpuRegs.dmastall & (1 << DMAC_VIF1)) && !(cpuRegs.interrupt & ~(1u << DMAC_VIF1)) && !CHECK_EETIMINGHACK;
+}
+
 __fi void vif1Interrupt()
 {
+again:
 	VIF_LOG("vif1Interrupt: %8.8llx chcr %x, done %x, qwc %x", cpuRegs.cycle, vif1ch.chcr._u32, vif1.done, vif1ch.qwc);
 
 	g_vif1Cycles = 0;
@@ -403,6 +415,8 @@ __fi void vif1Interrupt()
 				//	DevCon.Warning("Waiting %d instead of %d", cpuGetCycles(VU_MTVU_BUSY), static_cast<int>(g_vif1Cycles));
 				CPU_INT(DMAC_VIF1, std::max(static_cast<int>(g_vif1Cycles), cpuGetCycles(VU_MTVU_BUSY)));
 			}
+			else if (vif1StepAgain())
+				goto again;
 			else
 				CPU_INT(DMAC_VIF1, g_vif1Cycles);
 		}
@@ -431,6 +445,8 @@ __fi void vif1Interrupt()
 				//	DevCon.Warning("Waiting %d instead of %d", cpuGetCycles(VU_MTVU_BUSY), static_cast<int>(g_vif1Cycles));
 				CPU_INT(DMAC_VIF1, std::max(static_cast<int>(g_vif1Cycles), cpuGetCycles(VU_MTVU_BUSY)));
 			}
+			else if (vif1StepAgain())
+				goto again;
 			else
 				CPU_INT(DMAC_VIF1, g_vif1Cycles);
 		}

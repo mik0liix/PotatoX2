@@ -152,3 +152,4 @@ extern void vif0FLUSH();
 extern void vif1FLUSH();
 
 extern void vifExecQueue(int idx);
+extern const u32 g_vifoff; // debug.armsx2.vifoff: off bits of the VIF1 fast paths (Vif_Transfer.cpp)
