@@ -182,6 +182,27 @@ namespace ee2
 			u32 bytes() const { return (static_cast<u32>(insts.size()) + (end == End::Branch ? 1u : 0u)) * 4; }
 		};
 
+		// A trap's rebuild: the old block, whose words, page mode and cycle rate the scan
+		// takes instead of memory's and the page table's now (the game may have
+		// written the code or a page may have gone manual since; the layout must not change).
+		thread_local const Block* s_freeze = nullptr;
+		bool FreezeWord(u32 pc, u32& w)
+		{
+			for (const Block* c = s_freeze; c; c = c->cont.get())
+			{
+				if (pc < c->start)
+					continue;
+				const u32 i = (pc - c->start) / 4;
+				const u32 n = static_cast<u32>(c->insts.size());
+				if (i < n)
+					return w = c->insts[i].code, true;
+				if (c->end == End::Branch && i == n)
+					return w = c->branch_code, true;
+				if (c->end == End::Branch && c->plan.native && i == n + 1)
+					return w = c->plan.slot_code, true;
+			}
+			return false;
+		}
 		std::unordered_map<u32, std::unique_ptr<Block>> s_blocks;      // by virtual start pc
 		std::unordered_map<u32, std::vector<u32>> s_by_vpage;            // virtual page -> block starts
 		std::unordered_map<u32, std::vector<u32>> s_by_ppage;            // physical page -> block starts
@@ -346,10 +367,14 @@ namespace ee2
 			// A slot on the next page: the block is registered and protected
 			// there too (Install), unless that page is checked by hand.
 			const bool cross = (spc & 0xFFF) == 0;
-			if (cross && (b.manual || ((spc >> 12) == 0x81) || ((spc >> 12) == 0x80001) || mmap_GetRamPageInfo(spc & 0x1FFFFFFF) == ProtMode_Manual))
+			if (cross && !s_freeze && (b.manual || ((spc >> 12) == 0x81) || ((spc >> 12) == 0x80001) || mmap_GetRamPageInfo(spc & 0x1FFFFFFF) == ProtMode_Manual))
 				ok = false;
 			bool valid = false;
-			const u32 slot = ok ? vtlb_ramRead<mem32_t>(spc, &valid) : 0;
+			u32 slot = 0;
+			if (s_freeze) // native then only if it was (its slot is among the old words)
+				valid = ok && FreezeWord(spc, slot);
+			else
+				slot = ok ? vtlb_ramRead<mem32_t>(spc, &valid) : 0;
 			if (!ok || !valid || Issue::IsBranch(slot) || (GetInstruction(slot).flags & IS_BRANCH))
 				return; // RunBranch
 			if (Issue::EndsPath(slot))
@@ -388,7 +413,9 @@ namespace ee2
 			for (u32 pc = start;; pc += 4)
 			{
 				bool valid = false;
-				const u32 code = vtlb_ramRead<mem32_t>(pc, &valid);
+				u32 code = 0;
+				if (!s_freeze || !(valid = FreezeWord(pc, code)))
+					code = vtlb_ramRead<mem32_t>(pc, &valid);
 				if (!valid)
 					break;
 				const OPCODE& op = GetInstruction(code);
@@ -663,11 +690,11 @@ namespace ee2
 			auto b = std::make_unique<Block>();
 			b->start = start;
 			b->phys = start & 0x1FFFFFFF; // the RAM/ROM mirrors fold onto physical the way the old recompiler's HWADDR does
-			b->eighths_per_cycle = EighthsPerCycle();
+			b->eighths_per_cycle = s_freeze ? s_freeze->eighths_per_cycle : EighthsPerCycle();
 
 			const bool thread_stack = ((start >> 12) == 0x81) || ((start >> 12) == 0x80001);
 			const vtlb_ProtectionMode mode = thread_stack ? ProtMode_Manual : mmap_GetRamPageInfo(b->phys);
-			b->manual = (mode == ProtMode_Manual);
+			b->manual = s_freeze ? s_freeze->manual : (mode == ProtMode_Manual);
 
 			ScanPath(*b, start);
 			if (b->insts.empty() && b->end != End::Branch)
@@ -728,6 +755,7 @@ namespace ee2
 		u8* At(const Block& b, u32 off);
 		Block* Build(u32 start, u32 budget = kMaxSuperInsts);
 		Block* BuildZone(u32 start, u32 budget);
+		Block* RebuildFrozen(u32 pc, u32 budget, bool zone);
 
 		bool StillCurrent(const Block& b)
 		{
@@ -5752,6 +5780,27 @@ namespace ee2
 		// other through dispatch; guest registers are in cpuRegs at every jump.
 		// From the trap stub: `data` follows the BL of a lazy entry (the block's
 		// pc). Builds the block again in full and returns the same entry there.
+		// A trap rebuild's mismatch: both blocks, segment by segment, and their
+		// main lines' bytes up to the prefix, to EmuFolders::Cache/ee2/mismatch.txt.
+		std::string DescribeBlock(const Block& b)
+		{
+			std::string o = fmt::format("start={:08x} prefix={} code={} cold={} zone={} heat={:x} learn={} budget={} cut={} up={} px={:x} thunk={} manual={}\n",
+				b.start, b.prefix, b.code_size, b.cold_size, b.zone, b.heat, b.learn_build, b.budget, b.cut, b.upgrade, b.px_sig, b.thunk, b.manual);
+			int k = 0;
+			for (const Block* sg = &b; sg; sg = sg->cont.get(), k++)
+				o += fmt::format("  seg{} start={:08x} insts={} end={} hot={} native={} tk={} ret={:08x} xslot={:08x}\n", k, sg->start,
+					sg->insts.size(), static_cast<int>(sg->end), sg->plan.hot, sg->plan.native, sg->cont_tk, sg->cont_ret, sg->xslot);
+			return o;
+		}
+		std::string HexOf(const void* p, u32 n)
+		{
+			std::string o;
+			const u32* w = static_cast<const u32*>(p);
+			for (u32 i = 0; p && i < n / 4; i++)
+				o += fmt::format("{:08x}{}", w[i], (i % 8) == 7 ? "\n" : " ");
+			return o + "\n";
+		}
+
 		const u8* TrapBuild(const u32* data)
 		{
 			const u32 pc = data[0];
@@ -5795,13 +5844,16 @@ namespace ee2
 			const u32 old_code = old.code_size, old_segs = static_cast<u32>(walk.size());
 			const u32 old_sig = old.px_sig;
 			const bool old_zone = old.zone;
+			const std::string old_desc = DescribeBlock(old) + HexOf(old.code, std::min(old.code_size, old.prefix));
 			s_heat_override = old.heat != ~0u ? 1 : 0;
 			Drop(pc);
 			s_hot_override = &hots;
 			s_learn_override = learn;
 			s_walk_override = &walk;
 			s_px_override = old_sig;
-			Block* const nb = old_zone ? BuildZone(pc, budget) : Build(pc, budget); // the same layout as the lazy one
+			s_freeze = &old; // its words, page mode and rate, not memory's now
+			Block* const nb = RebuildFrozen(pc, budget, old_zone); // the same layout as the lazy one
+			s_freeze = nullptr;
 			s_heat_override = -1;
 			s_hot_override = nullptr;
 			s_learn_override = -1;
@@ -5815,6 +5867,16 @@ namespace ee2
 						nsegs++;
 				Console.Error(fmt::format("EE2 trap mismatch pc={:08x} off={} prefix {} -> {} code {} -> {} segs {} -> {} built={}",
 					pc, off, prefix, nb ? nb->prefix : 0, old_code, nb ? nb->code_size : 0, old_segs, nsegs, nb != nullptr));
+				{
+					const std::string dir = Path::Combine(EmuFolders::Cache, "ee2");
+					FileSystem::EnsureDirectoryExists(dir.c_str(), false);
+					if (std::FILE* f = FileSystem::OpenCFile(Path::Combine(dir, "mismatch.txt").c_str(), "w"))
+					{
+						const std::string nd = nb ? DescribeBlock(*nb) + HexOf(nb->code, std::min(nb->code_size, nb->prefix)) : std::string("none\n");
+						std::fprintf(f, "pc=%08x off=%td frame=%u\nOLD %s\nNEW %s", pc, off, g_FrameCount, old_desc.c_str(), nd.c_str());
+						std::fclose(f);
+					}
+				}
 				pxFailRel("EE2: the full block does not match its lazy one");
 			}
 			return At(*nb, static_cast<u32>(off));
@@ -6625,26 +6687,29 @@ namespace ee2
 	{
 		// On the EE thread: the built block into the tables, its links made,
 		// unless the code was dropped meanwhile or its words have changed.
-		Block* Install(std::unique_ptr<Block> b)
+		// Whether Install takes the block: built in this code epoch, its pages not
+		// gone manual and its words as in memory (`mark`: the pages it lies on are
+		// counted from now on, as Install's own look does).
+		bool Installable(const Block* b, bool mark)
 		{
 			if (!b || b->epoch != s_epoch)
-				return nullptr;
+				return false;
 			if (!b->manual)
 			{
 				const vtlb_ProtectionMode mode = mmap_GetRamPageInfo(b->phys);
 				if (mode == ProtMode_Manual)
-					return nullptr; // the page went manual meanwhile: build it again
-				if (mode == ProtMode_None || mode == ProtMode_Write)
+					return false; // the page went manual meanwhile: build it again
+				if (mark && (mode == ProtMode_None || mode == ProtMode_Write))
 					mmap_MarkCountedRamPage(b->phys);
-				for (const Block* s = b.get(); s; s = s->cont.get())
+				for (const Block* s = b; s; s = s->cont.get())
 				{
 					if ((s->start >> 12) != (b->start >> 12))
 					{
 						const u32 sphys = s->start & 0x1FFFFFFF;
 						const vtlb_ProtectionMode smode = mmap_GetRamPageInfo(sphys);
 						if (smode == ProtMode_Manual)
-							return nullptr;
-						if (smode == ProtMode_None || smode == ProtMode_Write)
+							return false;
+						if (mark && (smode == ProtMode_None || smode == ProtMode_Write))
 							mmap_MarkCountedRamPage(sphys);
 					}
 					if (!s->xslot)
@@ -6652,18 +6717,39 @@ namespace ee2
 					const u32 xphys = s->xslot & 0x1FFFFFFF;
 					const vtlb_ProtectionMode xmode = mmap_GetRamPageInfo(xphys);
 					if (xmode == ProtMode_Manual)
-						return nullptr; // the slot's page went manual: build it again (RunBranch then)
-					if (xmode == ProtMode_None || xmode == ProtMode_Write)
+						return false;
+					if (mark && (xmode == ProtMode_None || xmode == ProtMode_Write))
 						mmap_MarkCountedRamPage(xphys);
 				}
 				size_t at = 0;
 				for (const auto& r : b->check_at)
 				{
 					if (vtlb_memSafeCmpBytes(r.first, b->check.data() + at, r.second * 4) != 0)
-						return nullptr; // written since the scan (the page is watched from now on)
+						return false; // written since the scan (the page is watched from now on)
 					at += r.second;
 				}
 			}
+			return true;
+		}
+		// A trap's rebuild that Install would not take (its page changed since the
+		// old block was built): the code for the old block's side path all the same,
+		// with its fault sites, out of the tables, freed with the graveyard at
+		// RunLoop like the block it stands in for. Its links go through the dispatch.
+		Block* Detach(std::unique_ptr<Block> b)
+		{
+			for (const auto& f : b->pfaults)
+				s_fault_sites[reinterpret_cast<uptr>(At(*b, f.first))] = reinterpret_cast<uptr>(At(*b, f.second));
+			b->plinks.clear();
+			b->pfaults.clear();
+			b->blearn.clear();
+			Block* const raw = b.get();
+			s_graveyard.push_back(std::move(b));
+			return raw;
+		}
+		Block* Install(std::unique_ptr<Block> b)
+		{
+			if (!Installable(b.get(), true))
+				return nullptr;
 			const u32 start = b->start;
 			const bool replaces = s_blocks.count(start) != 0; // an upgrade or a trap's rebuild: indexed already
 			if (replaces)
@@ -6787,6 +6873,41 @@ namespace ee2
 				nb->zone = true;
 			return nb;
 		}
+
+		// A trap's rebuild (s_freeze set): built from the old block's words, then
+		// installed if its pages are as they were, else kept out of the tables
+		// (Detach) for the one run that needs its side path.
+		Block* RebuildFrozen(u32 pc, u32 budget, bool zone)
+		{
+			if (zone)
+			{
+				SwapPlace(s_zone_state);
+				s_zone_build = true;
+			}
+			std::unique_ptr<Block> b;
+			{
+				std::shared_lock<std::shared_mutex> lk(s_code_mu);
+				b = BuildCode(pc, budget);
+			}
+			if (!b && s_region_full)
+			{
+				DropAllCode(); // code cache full: start over (the trap's own block is never returned to)
+				std::shared_lock<std::shared_mutex> lk(s_code_mu);
+				b = BuildCode(pc, budget);
+			}
+			Block* nb = nullptr;
+			if (b)
+				nb = Installable(b.get(), false) ? Install(std::move(b)) : Detach(std::move(b));
+			if (zone)
+			{
+				s_zone_build = false;
+				SwapPlace(s_zone_state);
+				if (nb)
+					nb->zone = true;
+			}
+			return nb;
+		}
+
 
 		// The arbiter's order, built a few at a time from RunLoop.
 		std::vector<u32> s_zone_q;
