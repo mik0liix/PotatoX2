@@ -22,6 +22,11 @@
 
 #include "common/Pcsx2Types.h"
 
+// debug.armsx2.evoff (environment DEBUG_ARMSX2_EVOFF in the headless runner): off bits of the cheaper
+// event test (2026-12-13). 1: LagRules::Bound answers from its last result while nothing it looks at
+// has changed. 2: ReplyMonitor::OnEventTest's plain case (not idle, same frame, no wake window) in short.
+extern const u32 g_evoff;
+
 namespace IopThread
 {
 	/// The rules, as indices (stats) and as bits (LagRulesConfig::mask).
@@ -223,6 +228,7 @@ namespace IopThread
 		/// The bound for an event test at `cycle`. `idle`: the event test was reached by a fast-forward. `streams`: StreamBit bits.
 		/// `frame`: the frame count. `loose`: the bound with no rule. Returns at most `loose`. Counts the event test.
 		s64 Bound(u64 cycle, bool idle, u32 streams, u32 frame, s64 loose);
+		s64 BoundFull(u64 cycle, bool idle, u32 frame, u32 streams, s64 loose);
 
 		/// The rule that held at the last Bound() call that was tight, or -1.
 		s32 LastRule() const { return m_last_rule; }
@@ -231,6 +237,14 @@ namespace IopThread
 
 	private:
 		bool Open(u64 until, u64 cycle) const { return static_cast<s64>(until - cycle) > 0; }
+
+		// The last Bound() result holds while idle, the stream and boot conditions and the loose bound are
+		// the same and the cycle is before c_until (the first time an open window or the outstanding request's
+		// age would close); the On* calls, Reset and Configure drop it.
+		bool m_cache_ok = false;
+		bool m_c_idle = false;
+		s64 m_c_loose = 0;
+		u64 m_c_until = 0;
 
 		LagRulesConfig m_cfg;
 		LagRulesStats m_stats;

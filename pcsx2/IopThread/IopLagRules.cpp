@@ -4,6 +4,24 @@
 #include "IopThread/IopLagRules.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
+
+static u32 EvOffRead()
+{
+	char b[96] = {};
+	if (const char* e = std::getenv("DEBUG_ARMSX2_EVOFF"))
+		std::snprintf(b, sizeof(b), "%s", e);
+#ifdef __ANDROID__
+	else
+		__system_property_get("debug.armsx2.evoff", b);
+#endif
+	return static_cast<u32>(std::strtoul(b, nullptr, 0));
+}
+const u32 g_evoff = EvOffRead();
 
 namespace IopThread
 {
@@ -32,6 +50,7 @@ namespace IopThread
 
 	void LagRules::Configure(const LagRulesConfig& config)
 	{
+		m_cache_ok = false;
 		m_cfg = config;
 		m_cfg.mask &= LagRule::kAll;
 		m_cfg.tight = std::max<s32>(m_cfg.tight, kMinLag);
@@ -39,6 +58,7 @@ namespace IopThread
 
 	void LagRules::Reset(u32 frame)
 	{
+		m_cache_ok = false;
 		m_stats = {};
 		m_window_until = m_mailbox_until = m_poll_until = 0;
 		m_outstanding = false;
@@ -52,6 +72,7 @@ namespace IopThread
 
 	void LagRules::OnEeSifStart(u64 cycle, u32 channel)
 	{
+		m_cache_ok = false;
 		if (!m_cfg.mask || channel > 1)
 			return;
 		if (channel == 1)
@@ -69,6 +90,7 @@ namespace IopThread
 
 	void LagRules::OnIopReply(u64 cycle)
 	{
+		m_cache_ok = false;
 		if (!m_cfg.mask || !m_cfg.close_on_reply)
 			return;
 		m_outstanding = false;
@@ -81,6 +103,7 @@ namespace IopThread
 
 	void LagRules::OnMailboxAccess(u64 cycle)
 	{
+		m_cache_ok = false;
 		if (!(m_cfg.mask & LagRule::Bit(LagRule::Mailbox)))
 			return;
 		m_mailbox_until = cycle + m_cfg.mailbox_window;
@@ -89,6 +112,7 @@ namespace IopThread
 
 	void LagRules::OnEePoll(u64 cycle)
 	{
+		m_cache_ok = false;
 		if (!(m_cfg.mask & LagRule::Bit(LagRule::Poll)))
 			return;
 		m_poll_until = cycle + m_cfg.poll_window;
@@ -96,6 +120,46 @@ namespace IopThread
 	}
 
 	s64 LagRules::Bound(u64 cycle, bool idle, u32 streams, u32 frame, s64 loose)
+	{
+		if (m_cache_ok && !(g_evoff & 1))
+		{
+			const u32 mask = m_cfg.mask;
+			const bool stream = (mask & LagRule::Bit(LagRule::Stream)) && (streams & m_cfg.stream_bits) != 0;
+			const bool boot = (mask & LagRule::Bit(LagRule::Boot)) && static_cast<u32>(frame - m_boot_from) < m_cfg.boot_frames;
+			if (idle == m_c_idle && stream == m_was_stream && boot == m_was_boot && loose == m_c_loose && static_cast<s64>(m_c_until - cycle) > 0)
+			{
+				// What the full walk below would find, its books kept the same way.
+				m_stats.total_event_tests++;
+				const u64 span = cycle - m_prev;
+				m_prev = cycle;
+				m_stats.total_cycles = cycle - m_first;
+				if (m_last_rule < 0)
+					return loose;
+				m_stats.event_tests[m_last_rule]++;
+				m_stats.cycles[m_last_rule] += span;
+				return m_cfg.tight;
+			}
+		}
+		const s64 result = BoundFull(cycle, idle, frame, streams, loose);
+		// Until when that answer holds: the first open window's or the outstanding request's end.
+		u64 until = cycle + (u64{1} << 62);
+		auto lim = [&](u64 u) {
+			if (static_cast<s64>(u - cycle) > 0 && static_cast<s64>(u - until) < 0)
+				until = u;
+		};
+		lim(m_window_until);
+		lim(m_poll_until);
+		lim(m_mailbox_until);
+		if (m_outstanding)
+			lim(m_outstanding_since + m_cfg.outstanding_max_age + 1);
+		m_c_until = until;
+		m_c_idle = idle;
+		m_c_loose = loose;
+		m_cache_ok = true;
+		return result;
+	}
+
+	s64 LagRules::BoundFull(u64 cycle, bool idle, u32 frame, u32 streams, s64 loose)
 	{
 		m_stats.total_event_tests++;
 		const u64 span = m_have_prev ? cycle - m_prev : 0;

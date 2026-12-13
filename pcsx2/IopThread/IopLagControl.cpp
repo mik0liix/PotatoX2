@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "IopThread/IopLagControl.h"
+#include "IopThread/IopLagRules.h"
 
 #include <algorithm>
 
@@ -91,6 +92,19 @@ namespace IopThread
 
 	bool ReplyMonitor::OnEventTest(u64 cycle, bool via_ff, u32 frame)
 	{
+		if (!via_ff && m_have_prev && cycle >= m_prev && m_have_frame && frame == m_frame && m_wake_n == 0 && !(g_evoff & 2))
+		{
+			// The usual event test: not idle, the same frame, no wake window open. What the walk below does then.
+			m_stats.event_tests++;
+			m_in_streak = false;
+			m_event_ff = false;
+			m_prev = cycle;
+			const u64 bucket = cycle >> kBucketShift;
+			m_ring[bucket % kBuckets] = Sample{static_cast<u32>(bucket), m_ff_cum};
+			m_stats.ff_cycles = m_ff_cum;
+			m_stats.ee_cycles = cycle - m_first;
+			return false;
+		}
 		// A clock that went backwards (a state was loaded) starts the books of the interval again.
 		if (m_have_prev && cycle < m_prev)
 		{
