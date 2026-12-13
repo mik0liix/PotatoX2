@@ -4,6 +4,7 @@
 #include <map>
 #include <tuple>
 #include <arm_neon.h>
+#include "Counters.h"
 #include "ee2/Ee2.h"
 
 #include "Common.h"
@@ -171,6 +172,13 @@ namespace ee2
 			u32 budget = 0;
 			bool cut = false;
 			bool upgrade = false;
+			// The hot zone (ee2off2 0x800000 off): outside it a block counts its
+			// entries (s_bcnt[heat]); the arbiter rebuilds the hot ones into the
+			// zone, in the order they pass to each other, without the counter.
+			u32 heat = ~0u;
+			u32 heat_seen = 0;
+			bool zone = false;
+			std::vector<u32> succ; // the targets its links go to
 			u32 bytes() const { return (static_cast<u32>(insts.size()) + (end == End::Branch ? 1u : 0u)) * 4; }
 		};
 
@@ -415,6 +423,10 @@ namespace ee2
 		// A trap's rebuild: the verdicts and the learning its block was built with.
 		thread_local const std::unordered_map<u32, u8>* s_hot_override = nullptr;
 		thread_local int s_learn_override = -1;
+		thread_local int s_heat_override = -1; // a trap's rebuild: an entry counter as the lazy block had
+		thread_local bool s_zone_build = false; // emitting into the hot zone (EE thread)
+		bool ZoneOn() { return !(Off2() & 0x800000); }
+		bool ZoneByHeatOnly() { return (Off2() & 0x1000000) != 0; } // order by heat alone, not by who passes to whom
 		u8 HotOf(u32 bpc)
 		{
 			if (!HotOn())
@@ -715,6 +727,7 @@ namespace ee2
 		Block* Install(std::unique_ptr<Block> b);
 		u8* At(const Block& b, u32 off);
 		Block* Build(u32 start, u32 budget = kMaxSuperInsts);
+		Block* BuildZone(u32 start, u32 budget);
 
 		bool StillCurrent(const Block& b)
 		{
@@ -5781,12 +5794,15 @@ namespace ee2
 				walk.push_back({sg->cont->start, sg->cont_tk, sg->cont_ret});
 			const u32 old_code = old.code_size, old_segs = static_cast<u32>(walk.size());
 			const u32 old_sig = old.px_sig;
+			const bool old_zone = old.zone;
+			s_heat_override = old.heat != ~0u ? 1 : 0;
 			Drop(pc);
 			s_hot_override = &hots;
 			s_learn_override = learn;
 			s_walk_override = &walk;
 			s_px_override = old_sig;
-			Block* const nb = Build(pc, budget); // the same layout as the lazy one
+			Block* const nb = old_zone ? BuildZone(pc, budget) : Build(pc, budget); // the same layout as the lazy one
+			s_heat_override = -1;
 			s_hot_override = nullptr;
 			s_learn_override = -1;
 			s_walk_override = nullptr;
@@ -6463,6 +6479,12 @@ namespace ee2
 			a64::Label entry;
 			EBind(&entry);
 			s_entry = (Off() & 512) || b.manual ? nullptr : &entry; // manual: words checked at every entry
+			b.heat = ~0u;
+			if (s_heat_override >= 0 ? s_heat_override != 0 : (ZoneOn() && !s_zone_build && !b.manual))
+			{
+				b.heat = NewCounter(); // its entries, loops back to the entry included
+				CountSide(b.heat);
+			}
 			s_entry_pc = b.start;
 			FindSpin(b);
 
@@ -6646,6 +6668,10 @@ namespace ee2
 			const bool replaces = s_blocks.count(start) != 0; // an upgrade or a trap's rebuild: indexed already
 			if (replaces)
 				Drop(start);
+			b->succ.clear();
+			for (const Block::PLink& l : b->plinks)
+				if (std::find(b->succ.begin(), b->succ.end(), l.target) == b->succ.end())
+					b->succ.push_back(l.target);
 			for (const Block::PLink& l : b->plinks)
 			{
 				u8* const site = At(*b, l.site);
@@ -6717,9 +6743,158 @@ namespace ee2
 			return Install(std::move(b));
 		}
 
+		// The hot zone's placement state: the EE thread's own chunk state is
+		// swapped for it while zone blocks are emitted (its own chunk, with its
+		// own stubs next to the hot code).
+		struct PlaceState
+		{
+			u8 *scratch = nullptr, *win_lo = nullptr, *win_hi = nullptr, *win_end = nullptr, *chunk_end = nullptr;
+			u8 *chunk_stubs = nullptr, *stubs_at = nullptr;
+			u32 chunk_epoch = ~0u;
+			const u8 *exit = nullptr, *exit_pinned = nullptr, *dispatch = nullptr, *pc_dispatch = nullptr, *pc_event = nullptr;
+			const u8 *pc_exit = nullptr, *taken_c = nullptr, *trap = nullptr, *vu_mat = nullptr;
+		};
+		PlaceState s_zone_state;
+		void SwapPlace(PlaceState& z)
+		{
+			std::swap(z.scratch, s_scratch);
+			std::swap(z.win_lo, s_win_lo);
+			std::swap(z.win_hi, s_win_hi);
+			std::swap(z.win_end, s_win_end);
+			std::swap(z.chunk_end, s_chunk_end);
+			std::swap(z.chunk_stubs, s_chunk_stubs);
+			std::swap(z.stubs_at, s_stubs_at);
+			std::swap(z.chunk_epoch, s_chunk_epoch);
+			std::swap(z.exit, s_exit);
+			std::swap(z.exit_pinned, s_exit_pinned);
+			std::swap(z.dispatch, s_dispatch);
+			std::swap(z.pc_dispatch, s_pc_dispatch);
+			std::swap(z.pc_event, s_pc_event);
+			std::swap(z.pc_exit, s_pc_exit);
+			std::swap(z.taken_c, s_taken_c);
+			std::swap(z.trap, s_trap);
+			std::swap(z.vu_mat, s_vu_mat);
+		}
+		// Built into the zone, on the EE thread.
+		Block* BuildZone(u32 start, u32 budget)
+		{
+			SwapPlace(s_zone_state);
+			s_zone_build = true;
+			Block* const nb = Build(start, budget);
+			s_zone_build = false;
+			SwapPlace(s_zone_state);
+			if (nb)
+				nb->zone = true;
+			return nb;
+		}
+
+		// The arbiter's order, built a few at a time from RunLoop.
+		std::vector<u32> s_zone_q;
+		size_t s_zone_pos = 0;
+		uint s_zone_at = 0; // g_FrameCount of the last look
+		u32 s_zone_rounds = 0;
+		void ZoneBuildSome()
+		{
+			for (int n = 0; n < 48 && s_zone_pos < s_zone_q.size(); n++)
+			{
+				const u32 start = s_zone_q[s_zone_pos++];
+				auto it = s_blocks.find(start);
+				if (it == s_blocks.end() || it->second->zone || it->second->manual)
+					continue;
+				const u32 budget = it->second->budget ? it->second->budget : kMaxSuperInsts;
+				BuildZone(start, budget);
+			}
+			if (s_zone_pos >= s_zone_q.size())
+			{
+				s_zone_q.clear();
+				s_zone_pos = 0;
+			}
+		}
+
+		// Every 15 emulated frames (EE thread, from LearnTickWork: the same on
+		// every host, however fast it runs): the blocks outside
+		// the zone that ran most since the last look go into it, chained so a
+		// block is followed by the hottest one it passes to.
+		void ZoneTick()
+		{
+			const uint now = g_FrameCount;
+			if (!ZoneOn() || !s_zone_q.empty() || (now - s_zone_at < 15 && now >= s_zone_at))
+				return;
+			s_zone_at = now;
+			std::unordered_set<u32> learning;
+			for (const BLearning& l : s_blearning)
+				learning.insert(l.start);
+			struct Cand
+			{
+				u32 start, d;
+				const Block* b;
+			};
+			std::vector<Cand> c;
+			u64 total = 0;
+			for (auto& kv : s_blocks)
+			{
+				Block* const b = kv.second.get();
+				if (b->heat == ~0u || b->zone || !b->code)
+					continue;
+				const u32 v = s_bcnt[b->heat];
+				const u32 d = v - b->heat_seen;
+				b->heat_seen = v;
+				if (!d || learning.count(kv.first))
+					continue;
+				total += d;
+				c.push_back({kv.first, d, b});
+			}
+			std::sort(c.begin(), c.end(), [](const Cand& a, const Cand& b) { return a.d > b.d; });
+			std::unordered_map<u32, size_t> pick; // start -> index in c
+			u64 cum = 0;
+			for (size_t i = 0; i < c.size() && i < 3000; i++)
+			{
+				if (c[i].d < 8 || cum * 100 >= total * 98)
+					break;
+				cum += c[i].d;
+				pick[c[i].start] = i;
+			}
+			if (pick.empty())
+				return;
+			std::vector<bool> placed(c.size(), false);
+			size_t next_hot = 0;
+			for (;;)
+			{
+				while (next_hot < c.size() && (placed[next_hot] || !pick.count(c[next_hot].start)))
+					next_hot++;
+				if (next_hot >= c.size())
+					break;
+				size_t cur = next_hot;
+				for (;;)
+				{
+					placed[cur] = true;
+					s_zone_q.push_back(c[cur].start);
+					if (ZoneByHeatOnly())
+						break;
+					size_t best = ~size_t{0};
+					for (u32 t : c[cur].b->succ)
+					{
+						auto it = pick.find(t);
+						if (it != pick.end() && !placed[it->second] && (best == ~size_t{0} || c[it->second].d > c[best].d))
+							best = it->second;
+					}
+					if (best == ~size_t{0})
+						break;
+					cur = best;
+				}
+			}
+			s_zone_pos = 0;
+			s_zone_rounds++;
+			if (s_zone_rounds <= 8 || (s_zone_rounds & 63) == 0)
+				Console.WriteLn(fmt::format("EE2 zone: round {} frame {}: {} of {} counted blocks in ({} of {} entries)",
+					s_zone_rounds, now, s_zone_q.size(), c.size(), cum, total));
+		}
+
 		void DropAllCode()
 		{
 			std::unique_lock<std::shared_mutex> lk(s_code_mu); // not while a builder emits
+			s_zone_q.clear();
+			s_zone_pos = 0;
 			for (auto& kv : s_blocks)
 				s_graveyard.push_back(std::move(kv.second));
 			s_blocks.clear();
@@ -6850,6 +7025,7 @@ namespace ee2
 	{
 		if (s_hot_crc == 0 && HotOn())
 			LoadHotForGame(); // the game's file, once its disc is known
+		ZoneTick();
 		if (s_blearning.empty())
 			return;
 		for (size_t i = 0; i < s_blearning.size();)
@@ -6928,6 +7104,8 @@ namespace ee2
 						if (s_blocks.count(pc))
 							Build(pc);
 			}
+			if (!s_zone_q.empty())
+				ZoneBuildSome();
 			FlushOpenPath();
 			const u32 cfg = (EmuConfig.Speedhacks.WaitLoop ? 1u : 0u) | (EmuConfig.Gamefixes.GoemonTlbHack ? 2u : 0u);
 			if (cfg != s_compiled_cfg)
