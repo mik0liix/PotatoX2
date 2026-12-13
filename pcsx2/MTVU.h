@@ -25,6 +25,14 @@ class VU_Thread final {
 	alignas(__cachelinesize) std::atomic<int> m_ato_write_pos;    // Only modified by EE thread
 	alignas(__cachelinesize) int  m_read_pos; // temporary read pos (local to the VU thread)
 	int  m_write_pos; // temporary write pos (local to the EE thread)
+	// EE thread only (VIF1 fast path, debug.armsx2.vifoff bit 4): the VU
+	// thread's read position as last seen (it only moves on, so an old one is
+	// a safe answer to "is there room"), and inside a VIF1 transfer the commit
+	// and the wake held back to its end.
+	int  m_read_seen = 0;
+	bool m_defer = false;
+	bool m_commit_pending = false;
+	bool m_kick_pending = false;
 	Threading::WorkSema semaEvent;
 	std::atomic_bool m_shutdown_flag{false};
 
@@ -68,6 +76,12 @@ public:
 
 	// Get MTVU to start processing its packets if it isn't already
 	void KickStart();
+
+	// A VIF1 transfer: its packets are committed and the VU thread woken once,
+	// at DeferEnd (or before anything waits on the VU thread).
+	void DeferBegin() { m_defer = true; }
+	void DeferEnd() { m_defer = false; FlushDeferred(); }
+	void FlushDeferred();
 
 	// Used for assertions...
 	bool IsDone();

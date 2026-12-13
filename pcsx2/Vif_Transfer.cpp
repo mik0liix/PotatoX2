@@ -4,10 +4,85 @@
 #include "Common.h"
 #include "Vif_Dma.h"
 #include "Vif_Dynarec.h"
+#include "MTVU.h"
 
 //------------------------------------------------------------------
 // VifCode Transfer Interpreter (Vif0/Vif1)
 //------------------------------------------------------------------
+
+// VIF1 fast paths (2026-12-13), each with its own off bit in debug.armsx2.vifoff
+// (environment DEBUG_ARMSX2_VIFOFF in the headless runner): 1 the one-word
+// codes done in the loop, 2 an UNPACK's setup and data in one step, 4 the
+// MTVU queue (EE-side read position, one commit and wake per transfer).
+#include <cstdio>
+#include <cstdlib>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
+static u32 VifOffRead()
+{
+	char b[96] = {};
+	if (const char* e = std::getenv("DEBUG_ARMSX2_VIFOFF"))
+		std::snprintf(b, sizeof(b), "%s", e);
+#ifdef __ANDROID__
+	else
+		__system_property_get("debug.armsx2.vifoff", b);
+#endif
+	return static_cast<u32>(std::strtoul(b, nullptr, 0));
+}
+u32 VifOff()
+{
+	static const u32 v = VifOffRead();
+	return v;
+}
+
+// A VIF1 code of one word that only sets registers (and NOP): done here as its
+// handler's first pass would. False: not one of them.
+static __fi bool vif1OneWordCode(const u32* data)
+{
+	vifStruct& vifX = vif1;
+	VIFregisters& regs = vif1Regs;
+	switch (vifX.cmd & 0x7f)
+	{
+		case 0x00: // NOP
+			vifX.cmd = 0;
+			vifX.pass = 0;
+			vifExecQueue(1);
+			if (vifX.vifpacketsize > 1 && ((data[1] >> 24) & 0x7f) == 0x6 && (data[1] & 0x1)) // MSKPATH3 next
+			{
+				vifX.vifstalled.enabled = VifStallEnable(vif1ch);
+				vifX.vifstalled.value = VIF_TIMING_BREAK;
+			}
+			return true;
+		case 0x01: // STCYCL
+			regs.cycle.cl = static_cast<u8>(regs.code);
+			regs.cycle.wl = static_cast<u8>(regs.code >> 8);
+			break;
+		case 0x02: // OFFSET
+			regs.stat.DBF = false;
+			regs.ofst = regs.code & 0x3ff;
+			regs.tops = regs.base;
+			break;
+		case 0x03: // BASE
+			regs.base = regs.code & 0x3ff;
+			break;
+		case 0x04: // ITOP
+			regs.itops = regs.code & 0x3ff;
+			break;
+		case 0x05: // STMOD
+			regs.mode = regs.code & 0x3;
+			break;
+		case 0x07: // MARK
+			regs.mark = static_cast<u16>(regs.code);
+			regs.stat.MRK = true;
+			break;
+		default:
+			return false;
+	}
+	vifX.cmd = 0;
+	vifX.pass = 0;
+	return true;
+}
 
 // Interprets packet
 _vifT void vifTransferLoop(u32* &data) {
@@ -43,6 +118,28 @@ _vifT void vifTransferLoop(u32* &data) {
 			}
 		}
 
+		if (idx && vifX.pass == 0 && !(VifOff() & 1) && vif1OneWordCode(data))
+		{
+			data++;
+			pSize--;
+			continue; // a register write: no stall can have come of it but NOP's (tested at the top)
+		}
+		if (idx && vifX.pass == 0 && !(VifOff() & 2) && vifCmdHandler[1][vifX.cmd & 0x7f] == vifCmdHandler[1][0x6c])
+		{
+			// UNPACK: the setup pass, then (as the next turn of the loop would) its data.
+			vifUnpackSetup<1>(data);
+			data++;
+			pSize--;
+			if (pSize > 0 && !vifX.vifstalled.enabled)
+			{
+				ret = nVifUnpack<1>(reinterpret_cast<const u8*>(data));
+				data += ret;
+				pSize -= ret;
+			}
+			continue;
+		}
+		if (idx)
+			vu1Thread.FlushDeferred(); // the other codes may wait on the GS or the VU thread: what is queued goes first
 		ret = vifCmdHandler[idx][vifX.cmd & 0x7f](vifX.pass, data);
 		data   += ret;
 		pSize  -= ret;
@@ -62,7 +159,12 @@ _vifT static __fi bool vifTransfer(u32 *data, int size, bool TTE) {
 	int transferred = vifX.irqoffset.enabled ? vifX.irqoffset.value : 0;
 
 	vifX.vifpacketsize = size;
+	const bool defer = idx && THREAD_VU1 && !(VifOff() & 4);
+	if (defer)
+		vu1Thread.DeferBegin();
 	vifTransferLoop<idx>(data);
+	if (defer)
+		vu1Thread.DeferEnd();
 
 	transferred += size - vifX.vifpacketsize;
 

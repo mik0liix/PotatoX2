@@ -123,6 +123,8 @@ void VU_Thread::Reset()
 	m_write_pos = 0;
 	m_ato_read_pos = 0;
 	m_read_pos = 0;
+	m_read_seen = 0;
+	m_defer = m_commit_pending = m_kick_pending = false;
 	std::memset(&vif, 0, sizeof(vif));
 	std::memset(&vifRegs, 0, sizeof(vifRegs));
 	for (size_t i = 0; i < 4; ++i)
@@ -221,9 +223,14 @@ __ri void VU_Thread::WaitOnSize(s32 size, bool before_wrap)
 	// so the clock is not read until the first yield actually happens.
 	u64 wait_begin = 0;
 
-	for (;;)
+	extern u32 VifOff();
+	const bool seen = !(VifOff() & 4);
+	for (bool fresh = !seen;; fresh = true)
 	{
-		s32 readPos = GetReadPos();
+		// First the position seen last time (no load of the VU thread's line);
+		// only if that leaves no room, the current one.
+		s32 readPos = fresh ? GetReadPos() : m_read_seen;
+		m_read_seen = readPos;
 		// A reader still at 0 hasn't started this lap; once the writer wraps to 0 it would look caught up.
 		if (readPos <= m_write_pos && (readPos != 0 || !before_wrap))
 			break; // MTVU is reading in back of write_pos
@@ -234,6 +241,9 @@ __ri void VU_Thread::WaitOnSize(s32 size, bool before_wrap)
 		// Note: a wait lock instead of a yield also helps to avoid the bug.
 		if (readPos > m_write_pos + size + _4kb)
 			break; // Enough free front space
+		if (!fresh)
+			continue; // look at the current position before waiting
+		FlushDeferred(); // what this waits for must be in the VU thread's hands
 		{          // Let MTVU run to free up buffer space
 			if (wait_begin == 0)
 				wait_begin = EECycleRateSampler::BeginWait();
@@ -289,8 +299,27 @@ __fi u32* VU_Thread::GetWritePtr()
 	return &buffer[m_write_pos];
 }
 
+void VU_Thread::FlushDeferred()
+{
+	if (m_commit_pending)
+	{
+		m_commit_pending = false;
+		m_ato_write_pos.store(m_write_pos, std::memory_order_release);
+	}
+	if (m_kick_pending)
+	{
+		m_kick_pending = false;
+		semaEvent.NotifyOfWork();
+	}
+}
+
 __fi void VU_Thread::CommitWritePos()
 {
+	if (m_defer && !MTVU_ALWAYS_KICK && !MTVU_SYNC_MODE)
+	{
+		m_commit_pending = true;
+		return;
+	}
 	m_ato_write_pos.store(m_write_pos, std::memory_order_release);
 
 	if (MTVU_ALWAYS_KICK)
@@ -435,6 +464,12 @@ void VU_Thread::Apply_MTVUChanges(u32 interrupts)
 
 void VU_Thread::KickStart()
 {
+	if (m_defer)
+	{
+		m_kick_pending = true;
+		return;
+	}
+	FlushDeferred();
 	semaEvent.NotifyOfWork();
 }
 
@@ -446,6 +481,7 @@ bool VU_Thread::IsDone()
 void VU_Thread::WaitVU()
 {
 	MTVU_LOG("MTVU - WaitVU!");
+	FlushDeferred(); // all of it to the VU thread first, or the wait ends before it is done
 	const u64 wait_begin = EECycleRateSampler::BeginWait();
 	semaEvent.WaitForEmpty();
 	EECycleRateSampler::EndVU1Wait(wait_begin);
