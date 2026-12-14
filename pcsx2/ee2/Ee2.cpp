@@ -454,6 +454,28 @@ namespace ee2
 		thread_local bool s_zone_build = false; // emitting into the hot zone (EE thread)
 		bool ZoneOn() { return !(Off2() & 0x800000); }
 		bool ZoneByHeatOnly() { return (Off2() & 0x1000000) != 0; } // order by heat alone, not by who passes to whom
+		// The zone takes the blocks behind 99.9% of the entries (was 98%, at most 3000).
+		bool WideZoneOn() { return !(Off2() & 0x4000000); } // with StopUnjudged: touched code pages 1122 -> 1088 (PC, 2026-12-14)
+		// A learned block's superblock stops at a branch no learning has judged
+		// (its fall-through, never counted, mostly never runs: 2026-12-14, 86% of
+		// the never-run code in the hot main lines); the rest is its own block,
+		// built only if it runs.
+		bool StopUnjudgedOn() { return !(Off2() & 0x8000000); }
+		// A learned block's superblock does not go on into code that is a learned
+		// block's own start: it passes to that block (one copy of the hot code;
+		// 2026-12-14: each guest instruction was in 1.48 blocks on average).
+		bool NoDupOn() { return !(Off2() & 0x10000000); }
+		// The zone's code in wide windows (~0.9 MB): the main lines packed from
+		// the bottom, the cold parts packed from the top, so the rarely run code
+		// no longer sits between the hot code (2026-12-14, device: the zone's cold
+		// parts doubled the pages the EE thread ran in, iTLB walks). The event
+		// test's TBZ (+-32 KB) becomes ADDS + B.PL (+-1 MB) to reach.
+		bool FarColdOn() { return !(Off2() & 0x40000000); }
+		// The zone in the order blocks were first built (whole chains), not hottest
+		// first (2026-12-14, PC fetch model: iTLB misses 0.94 -> 0.48 per 1000
+		// instructions; device: iTLB refills 2.56 -> 1.62 (old EE 1.57), IPC 0.585 ->
+		// 0.632 (old EE 0.613)).
+		bool FirstBuildOrderOn() { return !(Off2() & 0x80000000); }
 		u8 HotOf(u32 bpc)
 		{
 			if (!HotOn())
@@ -532,6 +554,11 @@ namespace ee2
 					FileSystem::RenamePath(tmp.c_str(), path.c_str());
 			}).detach();
 		}
+		bool HasVerdict(u32 bpc)
+		{
+			std::lock_guard<std::mutex> lk(s_hot_mu);
+			return s_hot.count(bpc) != 0;
+		}
 		bool Learned(u32 start)
 		{
 			std::lock_guard<std::mutex> lk(s_hot_mu);
@@ -550,6 +577,13 @@ namespace ee2
 		constexpr size_t kMaxSuperInsts = 256;
 
 		std::unordered_set<u32> s_need_full; // blocks a lazy side path of was taken in
+		// PathFullOn: only the side paths that were taken get their code (by their
+		// index in the block's lazy list); the rest stay traps. 2026-12-14: all of a
+		// block's side paths came in at its first trap, and only 12.7% of that cold
+		// code ever ran; on the device it doubled the zone's pages (iTLB walks).
+		bool PathFullOn() { return !(Off2() & 0x20000000); }
+		std::unordered_map<u32, std::vector<bool>> s_need_paths; // under s_need_mu
+		thread_local std::vector<bool> s_full_paths;              // of the block being emitted
 		thread_local bool s_emit_full = true; // the block being emitted gets its side paths now
 		std::shared_mutex s_code_mu; // builders share it; DropAllCode/Reset take it alone
 		std::mutex s_need_mu;        // s_need_full
@@ -637,6 +671,7 @@ namespace ee2
 			}
 			Block* cur = &head;
 			size_t total = cur->insts.size();
+			const bool head_learned = (StopUnjudgedOn() || NoDupOn()) && HotOn() && !head.manual && Learned(head.start);
 			u32 calls[kMaxSegments];
 			int ncalls = 0; // the calls the trace went into: their return pcs
 			for (int seg = 1; SuperOn() && seg < kMaxSegments; seg++)
@@ -651,6 +686,10 @@ namespace ee2
 					ret = calls[--ncalls];
 				const bool tk = !ret && TraceFollows(head, cur);
 				if (!tk && !ret && (p.cond == 0xFF || p.hot == 2))
+					break;
+				if (!tk && !ret && p.hot == 0 && StopUnjudgedOn() && HotOn() && head_learned && !HasVerdict(bpc))
+					break;
+				if (NoDupOn() && head_learned && Learned(ret ? ret : tk ? p.target : bpc + 8))
 					break;
 				const u32 next = ret ? ret : tk ? p.target : bpc + 8;
 				if (!tk && !ret && ((next >> 12) != (head.start >> 12) || (next & 0xFFF) == 0))
@@ -739,9 +778,14 @@ namespace ee2
 			{
 				std::lock_guard<std::mutex> lk(s_need_mu);
 				s_emit_full = b->manual || (Off() & 0x80000000u) || s_need_full.count(start) != 0;
+				s_full_paths.clear();
+				if (!s_emit_full)
+					if (auto np = s_need_paths.find(start); np != s_need_paths.end())
+						s_full_paths = np->second;
 			}
 			const bool ok = Emit(*b);
 			s_emit_full = true;
+			s_full_paths.clear();
 			if (!ok)
 			{
 				s_region_full = true; // the EE thread drops everything and asks again
@@ -1438,6 +1482,10 @@ namespace ee2
 		constexpr size_t kScratch = 256 * 1024;        // a block never needs more
 		constexpr size_t kCodeChunk = 2 * 1024 * 1024; // a builder's share of the region at a time
 		constexpr size_t kWindow = 32 * 1024;
+		// FarColdOn: the zone's windows, two to a chunk (main and cold within +-1 MB).
+		constexpr size_t kFarWindow = ((kCodeChunk - 4096 - kScratch) / 2) & ~size_t{4095};
+		bool FarColdOn();
+		size_t WinSize();
 
 		// Pinned while blocks run (set by the enter stub). x22: the fastmem
 		// base. x23: the register-jump target across the delay slot. x21 and
@@ -1665,9 +1713,40 @@ namespace ee2
 		void EB(a64::Condition c, a64::Label* l) { if (s_raw_br) armAsm->b(l, c); else armAsm->B(c, l); }
 		void ETbz(const a64::Register& r, unsigned bit, a64::Label* l) { if (s_raw_br) armAsm->tbz(r, bit, l); else armAsm->Tbz(r, bit, l); }
 		void ETbnz(const a64::Register& r, unsigned bit, a64::Label* l) { if (s_raw_br) armAsm->tbnz(r, bit, l); else armAsm->Tbnz(r, bit, l); }
+		// The event test into the cold part: "due" when the cycle count is not
+		// negative. In the zone (FarColdOn), right after the add that set it and
+		// with no label here, the add sets the flags and B.PL reaches +-1 MB.
+		void ETbzDue(a64::Label* due);
 		void ECbz(const a64::Register& r, a64::Label* l) { if (s_raw_br) armAsm->cbz(r, l); else armAsm->Cbz(r, l); }
 		void ECbnz(const a64::Register& r, a64::Label* l) { if (s_raw_br) armAsm->cbnz(r, l); else armAsm->Cbnz(r, l); }
-		void EBind(a64::Label* l) { if (s_raw_br) armAsm->bind(l); else armAsm->Bind(l); }
+		// A bit test into the cold part with a +-1 MB reach in the zone (FarColdOn):
+		// the bit into x17 (free between instructions), then CBZ/CBNZ.
+		void ETbFar(bool nz, const a64::Register& r, unsigned bit, a64::Label* l)
+		{
+			if (FarColdOn() && s_zone_build)
+			{
+				const a64::Register t = r.Is64Bits() ? a64::x17 : a64::w17;
+				armAsm->ubfx(t, r, bit, 1);
+				if (nz)
+					ECbnz(t, l);
+				else
+					ECbz(t, l);
+				return;
+			}
+			if (nz)
+				ETbnz(r, bit, l);
+			else
+				ETbz(r, bit, l);
+		}
+		thread_local const u8* s_last_bind = nullptr; // where the last label was bound (FarColdOn)
+		void EBind(a64::Label* l)
+		{
+			if (s_raw_br)
+				armAsm->bind(l);
+			else
+				armAsm->Bind(l);
+			s_last_bind = armGetCurrentCodePointer();
+		}
 		// A 32-bit constant into a W register: MOVZ or MOVN alone, else MOVZ and
 		// MOVK (guest pcs and instruction words rarely fit anything shorter).
 		void EMovW(const a64::Register& rd, u32 v)
@@ -3588,7 +3667,7 @@ namespace ee2
 			s_vbusy_ok = true;
 			VFinForget(); // its side path runs VU0, which may write any VF
 			ELdr(a64::w0, a64::MemOperand(RVU, VuOff(&VU0.VI[REG_VPU_STAT])));
-			ETbnz(a64::w0, 0, busy);
+			ETbFar(true, a64::w0, 0, busy);
 		}
 
 		// The FPU and VU0 arithmetic: the plain host operation (the FPCR is the
@@ -4150,7 +4229,7 @@ namespace ee2
 				const u32 fsf = (code >> 21) & 3, ftf = (code >> 23) & 3;
 				armAsm->Mov(a64::w0, VRead(fs).V4S(), fsf);
 				armAsm->Mov(a64::w2, VRead(ft).V4S(), ftf);
-				ETbnz(a64::w2, 31, slow);
+				ETbFar(true, a64::w2, 31, slow);
 				for (const a64::Register& w : {a64::w2, a64::w0})
 				{
 					armAsm->Ubfx(a64::w4, w, 23, 8);
@@ -5060,6 +5139,24 @@ namespace ee2
 
 		// To `skip` unless an event is due.
 		void EmitEventDueCheck(a64::Label& skip) { ETbnz(RCYC, 63, &skip); }
+		void ETbzDue(a64::Label* due)
+		{
+			const u8* const here = armGetCurrentCodePointer();
+			if (FarColdOn() && s_zone_build && s_block_start && here - s_block_start >= 4 && s_last_bind != here)
+			{
+				u32* const prev = reinterpret_cast<u32*>(armGetWritableCodePtr(const_cast<u8*>(here) - 4));
+				const u32 w = *prev;
+				const u32 top = w >> 24;
+				// ADD/SUB (immediate or shifted/extended register), 64-bit, S clear, Rd = x25.
+				if ((top == 0x91 || top == 0xD1 || top == 0x8B || top == 0xCB) && (w & 31) == static_cast<u32>(RCYC.GetCode()))
+				{
+					*prev = w | (1u << 29); // ADDS / SUBS
+					EB(a64::pl, due);
+					return;
+				}
+			}
+			ETbFar(false, RCYC, 63, due);
+		}
 
 		// Is the idle-loop skip in intTakenBranchTail possible for this static
 		// target? Only for the BIOS idle loop or a short loop over unmapped words.
@@ -5271,7 +5368,7 @@ namespace ee2
 			if (test_event)
 			{
 				a64::Label* const due = NewLabel();
-				ETbz(RCYC, 63, due);
+				ETbzDue(due);
 				const PageX px = internal ? s_px : PageX{};
 				Cold([due, target, px] {
 					EBind(due);
@@ -5384,7 +5481,7 @@ namespace ee2
 				const bool ret_try = RetOn() && p.rs == 31 && p.link == 0;
 				if (!ret_try)
 					EStr(a64::w1, a64::MemOperand(RSTATE, kOffPC));
-				ETbz(RCYC, 63, due);
+				ETbzDue(due);
 				if (RetOn() && p.link == 31)
 				{
 					// A call through a register: BL to the dispatch (the predictor's
@@ -5424,7 +5521,7 @@ namespace ee2
 				const u32 target = p.target;
 				a64::Label* const due = NewLabel();
 				a64::Label* const out = NewLabel();
-				ETbz(RCYC, 63, due);
+				ETbzDue(due);
 				if (s_spin_reg >= 0)
 					EmitSpinSkip();
 				armAsm->Ldrb(a64::w0, Ctx(kCtxPending));
@@ -5639,7 +5736,7 @@ namespace ee2
 					s_rcyc_min = keep_rc;
 				});
 				a64::Label* const due = NewLabel();
-				ETbz(RCYC, 63, due);
+				ETbzDue(due);
 				const Alloc keep = A;
 				const u32 target = b.cont_ret;
 				Cold([=] {
@@ -5664,7 +5761,7 @@ namespace ee2
 					EStr(a64::wzr, a64::MemOperand(RSTATE, kOffBranch));
 				// The taken tail's event test: due, out to the event stub as the exit would.
 				a64::Label* const due = NewLabel();
-				ETbz(RCYC, 63, due);
+				ETbzDue(due);
 				const Alloc keep = A;
 				const u32 target = p.target;
 				Cold([=] {
@@ -5742,7 +5839,7 @@ namespace ee2
 				const u32 brk = p.branch_break;
 				AddCycles(carry);
 				carry = 0;
-				ETbz(RCYC, 63, due);
+				ETbzDue(due);
 				Cold([=, &exit] {
 					EBind(due);
 					WriteBackOf(keep);
@@ -5831,7 +5928,15 @@ namespace ee2
 			const u32 budget = old.budget ? old.budget : kMaxSuperInsts;
 			{
 				std::lock_guard<std::mutex> lk(s_need_mu);
-				s_need_full.insert(pc);
+				if (const u32 k = data[1]; k != 0)
+				{
+					std::vector<bool>& v = s_need_paths[pc];
+					if (v.size() < k)
+						v.resize(k, false);
+					v[k - 1] = true;
+				}
+				else
+					s_need_full.insert(pc);
 			}
 			std::unordered_map<u32, u8> hots;
 			for (const Block* sg = &old; sg; sg = sg->cont.get())
@@ -6233,7 +6338,7 @@ namespace ee2
 			s_scratch = base + kStubBytes;
 			s_chunk_end = base + kCodeChunk;
 			s_win_lo = s_scratch + kScratch;
-			s_win_end = s_win_hi = s_win_lo + kWindow;
+			s_win_end = s_win_hi = s_win_lo + WinSize();
 			s_region_next = base + kCodeChunk;
 			s_chunk_epoch = s_epoch.load(std::memory_order_relaxed);
 			return true;
@@ -6432,29 +6537,28 @@ namespace ee2
 		// The emitted block into a window: split when the two parts fit the
 		// current window's gap (else the next window), whole in fresh windows
 		// when it is longer than a window.
+		size_t WinSize() { return FarColdOn() && s_zone_build ? kFarWindow : kWindow; }
 		bool Place(Block& b, const u8* start, u32 total, u32 main_end)
 		{
 			auto align = [](u32 v) { return (v + 15u) & ~15u; };
 			const u32 cold = total - main_end;
+			const size_t W = WinSize();
 			u8* main_dst = nullptr;
 			u8* cold_dst = nullptr;
 			// The scratch the block is in stays as it is while a new chunk is
 			// taken (the copy reads it after).
-			if (align(main_end) + align(cold) + 16 <= kWindow)
+			auto next_window = [&]() -> bool {
+				if (static_cast<size_t>(s_chunk_end - s_win_end) < W)
+					return NewChunk();
+				s_win_lo = s_win_end;
+				s_win_end = s_win_hi = s_win_lo + W;
+				return true;
+			};
+			if (align(main_end) + align(cold) + 16 <= W)
 			{
 				if (static_cast<size_t>(s_win_hi - s_win_lo) < align(main_end) + align(cold))
-				{
-					if (static_cast<size_t>(s_chunk_end - s_win_end) < kWindow)
-					{
-						if (!NewChunk())
-							return false;
-					}
-					else
-					{
-						s_win_lo = s_win_end;
-						s_win_end = s_win_hi = s_win_lo + kWindow;
-					}
-				}
+					if (!next_window())
+						return false;
 				main_dst = s_win_lo;
 				cold_dst = s_win_hi - align(cold);
 				if (Relocate(start, total, main_end, main_dst, cold_dst))
@@ -6465,11 +6569,26 @@ namespace ee2
 				else
 					main_dst = nullptr;
 			}
+			if (!main_dst && W != kWindow && align(total) + 16 <= W)
+			{
+				// A wide window, a part out of reach (a short TBZ): whole, with the main lines.
+				if (static_cast<size_t>(s_win_hi - s_win_lo) < align(total))
+					if (!next_window())
+						return false;
+				main_dst = s_win_lo;
+				cold_dst = main_dst + main_end;
+				if (Relocate(start, total, main_end, main_dst, cold_dst))
+				{
+					s_win_lo += align(total);
+				}
+				else
+					main_dst = nullptr;
+			}
 			if (!main_dst)
 			{
 				// Whole, in windows of its own: the current one if untouched, else from the next.
-				const size_t need = (align(total) + kWindow - 1) / kWindow * kWindow;
-				u8* at = (s_win_lo == s_win_end - kWindow && s_win_hi == s_win_end) ? s_win_lo : s_win_end;
+				const size_t need = (align(total) + W - 1) / W * W;
+				u8* at = (s_win_lo == s_win_end - W && s_win_hi == s_win_end) ? s_win_lo : s_win_end;
 				if (static_cast<size_t>(s_chunk_end - at) < need)
 				{
 					if (!NewChunk())
@@ -6481,7 +6600,7 @@ namespace ee2
 				if (!Relocate(start, total, main_end, main_dst, cold_dst))
 					pxFailRel("EE2: a block's code does not reach from its new place");
 				s_win_lo = at + need;
-				s_win_end = s_win_hi = s_win_lo + kWindow;
+				s_win_end = s_win_hi = s_win_lo + W;
 				if (s_win_end > s_chunk_end)
 					s_win_lo = s_win_hi = s_win_end = s_chunk_end;
 			}
@@ -6564,14 +6683,16 @@ namespace ee2
 			s_cold.clear();
 			// The lazy side paths' entries: a call of the trap (lazy) or a branch
 			// to the path (full), three words each.
-			for (const LazyCold& c : s_lazy)
+			auto full_path = [](size_t k) { return s_emit_full || (k < s_full_paths.size() && s_full_paths[k]); };
+			for (size_t k = 0; k < s_lazy.size(); k++)
 			{
+				const LazyCold& c = s_lazy[k];
 				s_cold_now = true;
 				Mark(c.cat);
 				for (a64::Label* e : c.entries)
 				{
 					EBind(e);
-					if (s_emit_full)
+					if (full_path(k))
 					{
 						a64::Label* const inner = NewLabel();
 						s_inner[e] = inner;
@@ -6584,17 +6705,17 @@ namespace ee2
 						armAsm->bl((s_trap - armGetCurrentCodePointer()) / 4);
 						s_data_words.push_back(static_cast<u32>(armGetCurrentCodePointer() - start));
 						armAsm->dci(b.start);
-						armAsm->dci(0u);
+						armAsm->dci(PathFullOn() ? static_cast<u32>(k + 1) : 0u); // which side path (0: all)
 					}
 				}
 			}
 			b.prefix = static_cast<u32>(armGetCurrentCodePointer() - start);
-			if (s_emit_full)
-				for (const LazyCold& c : s_lazy)
+			for (size_t k = 0; k < s_lazy.size(); k++)
+				if (full_path(k))
 				{
 					s_cold_now = true;
-					Mark(c.cat);
-					c.f();
+					Mark(s_lazy[k].cat);
+					s_lazy[k].f();
 				}
 			s_lazy.clear();
 			s_inner.clear();
@@ -6968,9 +7089,11 @@ namespace ee2
 			std::sort(c.begin(), c.end(), [](const Cand& a, const Cand& b) { return a.d > b.d; });
 			std::unordered_map<u32, size_t> pick; // start -> index in c
 			u64 cum = 0;
-			for (size_t i = 0; i < c.size() && i < 3000; i++)
+			const size_t max_pick = WideZoneOn() ? 12000 : 3000;
+			const u64 share = WideZoneOn() ? 999 : 980;
+			for (size_t i = 0; i < c.size() && i < max_pick; i++)
 			{
-				if (c[i].d < 8 || cum * 100 >= total * 98)
+				if (c[i].d < 8 || cum * 1000 >= total * share)
 					break;
 				cum += c[i].d;
 				pick[c[i].start] = i;
@@ -6978,6 +7101,8 @@ namespace ee2
 			if (pick.empty())
 				return;
 			std::vector<bool> placed(c.size(), false);
+			std::vector<u32> chain_of; // the chain each queued block is in
+			u32 chains = 0;
 			size_t next_hot = 0;
 			for (;;)
 			{
@@ -6986,10 +7111,12 @@ namespace ee2
 				if (next_hot >= c.size())
 					break;
 				size_t cur = next_hot;
+				chains++;
 				for (;;)
 				{
 					placed[cur] = true;
 					s_zone_q.push_back(c[cur].start);
+					chain_of.push_back(chains);
 					if (ZoneByHeatOnly())
 						break;
 					size_t best = ~size_t{0};
@@ -7003,6 +7130,28 @@ namespace ee2
 						break;
 					cur = best;
 				}
+			}
+			if (FirstBuildOrderOn())
+			{
+				// Whole chains in the order of each chain's first built block (the heat
+				// counter's index, given at first build): blocks that run in the same
+				// part of a frame were first built close in time, so they end up on the
+				// same pages. Hottest-first scattered them over many pages: the iTLB
+				// missed 1.6x more than the old EE on the device (2026-12-14).
+				std::unordered_map<u32, u32> heat_of;
+				for (const Cand& x : c)
+					heat_of[x.start] = x.b->heat;
+				std::vector<u32> chain_key(chains + 1, ~0u);
+				for (size_t i = 0; i < s_zone_q.size(); i++)
+					chain_key[chain_of[i]] = std::min(chain_key[chain_of[i]], heat_of[s_zone_q[i]]);
+				std::vector<size_t> idx(s_zone_q.size());
+				for (size_t i = 0; i < idx.size(); i++)
+					idx[i] = i;
+				std::stable_sort(idx.begin(), idx.end(), [&](size_t a, size_t b) { return chain_key[chain_of[a]] < chain_key[chain_of[b]]; });
+				std::vector<u32> q;
+				for (size_t i : idx)
+					q.push_back(s_zone_q[i]);
+				s_zone_q.assign(q.begin(), q.end());
 			}
 			s_zone_pos = 0;
 			s_zone_rounds++;
@@ -7144,8 +7293,6 @@ namespace ee2
 	}
 	static void LearnTickWork()
 	{
-		if (s_hot_crc == 0 && HotOn())
-			LoadHotForGame(); // the game's file, once its disc is known
 		ZoneTick();
 		if (s_blearning.empty())
 			return;
@@ -7161,6 +7308,7 @@ namespace ee2
 				i++;
 				continue;
 			}
+
 			if (live)
 			{
 				// Built again only when it is hot; a cold block keeps its
@@ -7223,10 +7371,14 @@ namespace ee2
 				else
 					for (u32 pc : again)
 						if (s_blocks.count(pc))
+						{
 							Build(pc);
+						}
 			}
 			if (!s_zone_q.empty())
+			{
 				ZoneBuildSome();
+			}
 			FlushOpenPath();
 			const u32 cfg = (EmuConfig.Speedhacks.WaitLoop ? 1u : 0u) | (EmuConfig.Gamefixes.GoemonTlbHack ? 2u : 0u);
 			if (cfg != s_compiled_cfg)
