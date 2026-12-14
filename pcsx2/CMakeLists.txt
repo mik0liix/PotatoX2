@@ -1095,6 +1095,14 @@ set(pcsx2IPUHeaders
 	IPU/yuv2rgb.h
 )
 
+# The PS2 runtime subsystems' functions together, in pipeline order (pcsx2/ee2/hotorder.txt, made by
+# pcsx2/ee2/hotorder.sh from the object files, not from a game's profile): fewer code pages on the EE
+# thread. PC fetch model of the Cortex-A75, GoW2: iTLB misses -3.7% (3 pairs, 2026-12-14).
+option(PCSX2_HOT_ORDER "Link the PS2 runtime functions in pipeline order (lld)" ON)
+if(PCSX2_HOT_ORDER AND ANDROID AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ee2/hotorder.txt")
+	target_link_options(PCSX2_FLAGS INTERFACE "-Wl,--symbol-ordering-file=${CMAKE_CURRENT_SOURCE_DIR}/ee2/hotorder.txt" "-Wl,--no-warn-symbol-ordering")
+endif()
+
 if(DISABLE_ADVANCE_SIMD AND ARCH_X86)
 	target_compile_definitions(PCSX2 PUBLIC MULTI_ISA_SHARED_COMPILATION)
 	if(USE_GCC)
