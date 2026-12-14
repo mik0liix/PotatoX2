@@ -480,6 +480,11 @@ namespace ee2
 		// rebuilds (a relearned block keeps its place among the blocks it runs
 		// with; its heat counter's index is new). Off: ee2off2 0x2000000.
 		bool FirstSeqOn() { return !(Off2() & 0x2000000); }
+		// When a quarter more blocks were zoned after the last whole layout (at
+		// least 120 frames ago, at most 3 times: the old zone's code stays), the
+		// whole zone is laid out again in a fresh chunk, in first-install order.
+		// Off: ee2off2 0x200.
+		bool RelayoutOn() { return !(Off2() & 0x200); }
 		std::unordered_map<u32, u32> s_first_seq; // guest start -> order of first install (EE thread)
 		u32 FirstSeq(u32 start)
 		{
@@ -7046,6 +7051,12 @@ namespace ee2
 		size_t s_zone_pos = 0;
 		uint s_zone_at = 0; // g_FrameCount of the last look
 		u32 s_zone_rounds = 0;
+		// The zone laid out again, whole (RelayoutOn): blocks zoned after the
+		// layout went to its end, away from the blocks they run with.
+		u32 s_zone_full_size = 0;  // blocks queued by the last whole layout (the first two rounds at first)
+		u32 s_zone_since = 0;      // blocks queued since
+		u32 s_zone_relayouts = 0;
+		uint s_zone_full_at = 0;
 		void ZoneBuildSome()
 		{
 			for (int n = 0; n < 48 && s_zone_pos < s_zone_q.size(); n++)
@@ -7164,6 +7175,31 @@ namespace ee2
 					q.push_back(s_zone_q[i]);
 				s_zone_q.assign(q.begin(), q.end());
 			}
+			const bool full = RelayoutOn() && FirstBuildOrderOn() && s_zone_rounds >= 2 && s_zone_full_size &&
+				s_zone_since * 4 >= s_zone_full_size && now - s_zone_full_at >= 120 && s_zone_relayouts < 3;
+			if (full)
+			{
+				// Every zone block again, with the new ones, all in first-install order.
+				for (auto& kv : s_blocks)
+					if (kv.second->zone && kv.second->code && !kv.second->manual)
+					{
+						kv.second->zone = false;
+						s_zone_q.push_back(kv.first);
+					}
+				std::stable_sort(s_zone_q.begin(), s_zone_q.end(), [](u32 a, u32 b) { return FirstSeq(a) < FirstSeq(b); });
+				s_zone_q.erase(std::unique(s_zone_q.begin(), s_zone_q.end()), s_zone_q.end());
+				s_zone_state.scratch = nullptr; // a fresh chunk
+				s_zone_state.chunk_epoch = ~0u;
+				s_zone_full_size = static_cast<u32>(s_zone_q.size());
+				s_zone_since = 0;
+				s_zone_relayouts++;
+				s_zone_full_at = now;
+				Console.WriteLn(fmt::format("EE2 zone: laid out again ({}), frame {}: {} blocks", s_zone_relayouts, now, s_zone_q.size()));
+			}
+			else if (s_zone_rounds < 2)
+				s_zone_full_size += static_cast<u32>(s_zone_q.size()), s_zone_full_at = now;
+			else
+				s_zone_since += static_cast<u32>(s_zone_q.size());
 			s_zone_pos = 0;
 			s_zone_rounds++;
 			if (s_zone_rounds <= 8 || (s_zone_rounds & 63) == 0)
