@@ -17,6 +17,7 @@
 #include "arm64/AsmHelpers.h"
 #include "common/Perf.h"
 #include "EECycleRate.h"
+#include "IopThread/IopThreadMode.h"
 #include "GS/GSLittleStage.h"
 #include "VMManager.h"
 #include "common/FileSystem.h"
@@ -177,6 +178,7 @@ namespace ee2
 			// zone, in the order they pass to each other, without the counter.
 			u32 heat = ~0u;
 			u32 heat_seen = 0;
+			u32 heat_rec = ~0u; // its entry in s_heat_recs (HeatListOn)
 			bool zone = false;
 			std::vector<u32> succ; // the targets its links go to
 			u32 bytes() const { return (static_cast<u32>(insts.size()) + (end == End::Branch ? 1u : 0u)) * 4; }
@@ -204,6 +206,32 @@ namespace ee2
 			return false;
 		}
 		std::unordered_map<u32, std::unique_ptr<Block>> s_blocks;      // by virtual start pc
+		// The counted blocks (outside the zone) in one dense array for ZoneTick
+		// (HeatListOn): it reads their counters there, the Block of a block only
+		// when it picks it. 2026-12-14, PC model: its walk over all of s_blocks
+		// (some 10k nodes and Blocks over thousands of heap pages) every 15
+		// frames was EE2's largest source of data TLB misses: 3.1k a frame and
+		// 1.8k walks.
+		bool HeatListOn() { return !(Off2() & 512); }
+		struct HeatRec
+		{
+			u32 start, heat, seen;
+			Block* b;
+		};
+		std::vector<HeatRec> s_heat_recs;
+		void HeatRecDrop(Block* b)
+		{
+			const u32 i = b->heat_rec;
+			if (i == ~0u)
+				return;
+			b->heat_rec = ~0u;
+			if (i + 1 != s_heat_recs.size())
+			{
+				s_heat_recs[i] = s_heat_recs.back();
+				s_heat_recs[i].b->heat_rec = i;
+			}
+			s_heat_recs.pop_back();
+		}
 		std::unordered_map<u32, std::vector<u32>> s_by_vpage;            // virtual page -> block starts
 		std::unordered_map<u32, std::vector<u32>> s_by_ppage;            // physical page -> block starts
 		// Direct-mapped front of s_blocks for the dispatcher.
@@ -219,10 +247,34 @@ namespace ee2
 		constexpr u32 kCacheBits = 16;
 		CacheEntry s_cache[1u << kCacheBits];
 		__fi CacheEntry& CacheSlot(u32 pc) { return s_cache[(pc >> 2) & ((1u << kCacheBits) - 1)]; }
+		// The compact cache (CompactCacheOn): the dispatcher's half only, the
+		// pc and the entry's offset in the code region in one 8-byte word, so
+		// the table is a quarter as many pages (2026-12-14, PC model: the 32-byte
+		// table's 497 pages took 4.6k data TLB misses and 0.65k walks a frame);
+		// the blocks for Lookup in a table of their own, off the dispatch path.
+		bool CompactCacheOn() { return !(Off2() & 131072); }
+		struct CacheEntry8
+		{
+			u32 pc;
+			u32 off; // the entry's offset in the code region; 0: none (the stubs are there)
+		};
+		alignas(4096) CacheEntry8 s_cache8[1u << kCacheBits];
+		Block* s_cache_blk[1u << kCacheBits];
+		__fi u32 CacheIndex(u32 pc) { return (pc >> 2) & ((1u << kCacheBits) - 1); }
+		u32 CodeOff(const void* code)
+		{
+			const u8* const base = SysMemory::GetEE2Rec();
+			const u8* const p = static_cast<const u8*>(code);
+			if (!p || p <= base || p >= SysMemory::GetEE2RecEnd())
+				return 0; // not entered from the dispatcher: RunLoop takes it
+			return static_cast<u32>(p - base);
+		}
 		void UnlinkAll();
 		void ClearCache()
 		{
 			std::memset(s_cache, 0, sizeof(s_cache));
+			std::memset(s_cache8, 0, sizeof(s_cache8));
+			std::memset(s_cache_blk, 0, sizeof(s_cache_blk));
 			UnlinkAll(); // what the cache stood for (the cycle scale) is checked again at dispatch
 		}
 		u32 s_cache_eighths = 0; // the cycle scale the cache's entries were checked against
@@ -276,9 +328,16 @@ namespace ee2
 				return;
 			ClearRet();
 			Unlink(start);
+			HeatRecDrop(it->second.get());
 			CacheEntry& ce = CacheSlot(start);
 			if (ce.block == it->second.get())
 				ce = {};
+			const u32 ci = CacheIndex(start);
+			if (s_cache_blk[ci] == it->second.get())
+			{
+				s_cache_blk[ci] = nullptr;
+				s_cache8[ci] = {};
+			}
 			s_graveyard.push_back(std::move(it->second));
 			s_blocks.erase(it);
 		}
@@ -537,6 +596,8 @@ namespace ee2
 			std::fclose(f);
 			Console.WriteLn(fmt::format("EE2: {} branch verdicts, {} learned blocks from {}", s_hot.size(), s_learned.size(), s_hot_path));
 		}
+		u32 Off3();
+		bool SaveCopyAwayOn() { return !(Off3() & 1); }
 		void SaveHotSoon(u64 now, u64 freq)
 		{
 			if (!s_hot_unsaved || s_hot_path.empty() || now - s_hot_saved_at < freq * 5)
@@ -546,12 +607,23 @@ namespace ee2
 			// Here only a copy of the tables; the text and the disk on the other thread.
 			std::vector<std::pair<u32, u8>> hot;
 			std::vector<u32> learned;
+			// The copy on the writing thread too (SaveCopyAwayOn): walking the two
+			// hash tables here cost the EE thread 0.45k data TLB misses a frame
+			// (PC model, 2026-12-14). The lock keeps them still meanwhile.
+			const bool away = SaveCopyAwayOn();
+			if (!away)
 			{
 				std::lock_guard<std::mutex> lk(s_hot_mu);
 				hot.assign(s_hot.begin(), s_hot.end());
 				learned.assign(s_learned.begin(), s_learned.end());
 			}
-			std::thread([path = s_hot_path, hot = std::move(hot), learned = std::move(learned)] {
+			std::thread([path = s_hot_path, hot = std::move(hot), learned = std::move(learned), away]() mutable {
+				if (away)
+				{
+					std::lock_guard<std::mutex> lk(s_hot_mu);
+					hot.assign(s_hot.begin(), s_hot.end());
+					learned.assign(s_learned.begin(), s_learned.end());
+				}
 				std::string text;
 				text.reserve((hot.size() + learned.size()) * 16);
 				char line[32];
@@ -575,7 +647,13 @@ namespace ee2
 			return s_learned.count(start) != 0;
 		}
 		constexpr u32 kBCnt = 1u << 18;
-		u32 s_bcnt[kBCnt];
+		// The counters at the head of the code region (CountNearOn): the code
+		// counts with ADRP and the page offset, four instructions instead of a
+		// 64-bit address in four moves and three more (2026-12-14: every entry
+		// of a block outside the zone counts). Off: the static table.
+		u32 s_bcnt_static[kBCnt];
+		u32* s_bcnt = s_bcnt_static;
+		bool CountNearOn() { return !(Off2() & 262144); }
 		std::atomic<u32> s_bcnt_next{0};
 		u32 NewCounter()
 		{
@@ -822,6 +900,20 @@ namespace ee2
 
 		Block* Lookup(u32 pc)
 		{
+			if (CompactCacheOn())
+			{
+				const u32 ci = CacheIndex(pc);
+				Block* cb = s_cache_blk[ci];
+				if (cb && s_cache8[ci].pc == pc && !cb->manual && cb->eighths_per_cycle == EighthsPerCycle())
+					return cb;
+				Block* r = LookupSlow(pc);
+				if (r)
+				{
+					s_cache_blk[ci] = r;
+					s_cache8[ci] = {pc, r->manual ? 0u : CodeOff(r->code)};
+				}
+				return r;
+			}
 			CacheEntry& ce = CacheSlot(pc);
 			if (ce.block && ce.pc == pc)
 			{
@@ -873,6 +965,8 @@ namespace ee2
 			u8 kind; // 0 ahead, 1 portion of an asked block (urgent), 2 upgrade (whole superblock)
 		};
 		std::deque<Work> s_ahead;
+		std::vector<std::pair<u32, u32>> s_zone_job; // (start, budget), under s_q_mu
+		std::atomic<bool> s_zone_busy{false};        // a job handed out and not done
 		std::unordered_set<u32> s_seen;          // built or being built in s_seen_epoch
 		std::unordered_set<u32> s_upgraded;      // whole rebuilds done or queued in s_seen_epoch
 		std::unordered_set<u32> s_inflight;      // being built now
@@ -969,6 +1063,11 @@ namespace ee2
 				s_seen.clear();
 				s_upgraded.clear();
 				s_ahead.clear();
+				if (!s_zone_job.empty())
+				{
+					s_zone_job.clear(); // dropped with the queue: no job will clear the mark
+					s_zone_busy.store(false, std::memory_order_release);
+				}
 				s_seen_epoch = e;
 			}
 		}
@@ -1149,11 +1248,20 @@ namespace ee2
 			s_bg.state.store(2, std::memory_order_release);
 		}
 
+		// The zone built on the garland (ZoneAwayOn): ZoneTick's order handed to
+		// one builder as one job, built in that order (the layout is the order)
+		// and installed by the EE thread with the rest of what is ready
+		// (2026-12-14, PC model: some 5 zone builds a frame were still the EE
+		// thread's own, 0.43M instructions a frame).
+		bool ZoneAwayOn();
+		void ZoneJobRun(std::vector<std::pair<u32, u32>> job);
+
 		bool BuildAhead(int index)
 		{
 			u32 pc;
 			int depth;
 			Work w;
+			std::vector<std::pair<u32, u32>> zone_job;
 			{
 				std::lock_guard<std::mutex> lk(s_q_mu);
 				QueueEpoch();
@@ -1161,15 +1269,25 @@ namespace ee2
 					return false;
 				w = s_ahead.front();
 				s_ahead.pop_front();
+				if (w.kind == 3)
+					zone_job.swap(s_zone_job);
 				pc = w.pc;
 				depth = w.depth;
-				if (w.kind != 2)
+				if (w.kind < 2)
 				{
 					if (s_seen.count(pc))
 						return true;
 					s_seen.insert(pc);
 					s_inflight.insert(pc);
 				}
+			}
+			if (w.kind == 3)
+			{
+				s_busy.fetch_add(1, std::memory_order_relaxed);
+				OffBackCore();
+				ZoneJobRun(std::move(zone_job));
+				s_busy.fetch_sub(1, std::memory_order_relaxed);
+				return true;
 			}
 			s_busy.fetch_add(1, std::memory_order_relaxed);
 			OffBackCore();
@@ -1515,6 +1633,8 @@ namespace ee2
 		// it) and one at the start of every chunk, which that chunk's blocks
 		// use: their branches to them stay short (same 2 MB chunk).
 		constexpr size_t kStubBytes = 4096;
+		// Where the blocks' chunks start: past the stubs and, with CountNearOn, the counters.
+		u8* RegionStart() { return SysMemory::GetEE2Rec() + kStubBytes + (s_bcnt != s_bcnt_static ? kBCnt * sizeof(u32) : 0); }
 		const u8* s_enter = nullptr;
 		thread_local const u8* s_exit = nullptr;
 		thread_local const u8* s_exit_pinned = nullptr;
@@ -1859,6 +1979,15 @@ namespace ee2
 			static const u32 v = [] {
 				char b[PROP_VALUE_MAX] = {};
 				return Ee2Prop("debug.armsx2.ee2off2", b) > 0 ? static_cast<u32>(strtoul(b, nullptr, 0)) : 0u;
+			}();
+			return v;
+		}
+		// More off bits (ee2off2 is full).
+		u32 Off3()
+		{
+			static const u32 v = [] {
+				char b[PROP_VALUE_MAX] = {};
+				return Ee2Prop("debug.armsx2.ee2off3", b) > 0 ? static_cast<u32>(strtoul(b, nullptr, 0)) : 0u;
 			}();
 			return v;
 		}
@@ -2950,8 +3079,18 @@ namespace ee2
 		{
 			if (ci == ~0u)
 				return;
-			// Always four words (a trap's rebuild gets another counter: the same size).
 			const u64 a = reinterpret_cast<u64>(&s_bcnt[ci]);
+			if (s_bcnt != s_bcnt_static)
+			{
+				// The same size every time (a trap's rebuild gets another counter).
+				const s64 pages = (static_cast<s64>(a & ~u64{0xFFF}) - static_cast<s64>(reinterpret_cast<u64>(armGetCurrentCodePointer()) & ~u64{0xFFF})) / 4096;
+				armAsm->adrp(a64::x16, pages);
+				armAsm->ldr(a64::w17, a64::MemOperand(a64::x16, static_cast<s64>(a & 0xFFF)));
+				armAsm->add(a64::w17, a64::w17, 1);
+				armAsm->str(a64::w17, a64::MemOperand(a64::x16, static_cast<s64>(a & 0xFFF)));
+				return;
+			}
+			// Always four words (a trap's rebuild gets another counter: the same size).
 			armAsm->movz(a64::x16, a & 0xFFFF, 0);
 			armAsm->movk(a64::x16, (a >> 16) & 0xFFFF, 16);
 			armAsm->movk(a64::x16, (a >> 32) & 0xFFFF, 32);
@@ -2967,6 +3106,22 @@ namespace ee2
 			armAsm->Ldrb(a64::w0, Ctx(kCtxPending));
 			ECbnz(a64::w0, &out);
 			ELdr(a64::w0, a64::MemOperand(RSTATE, kOffPC));
+			if (CompactCacheOn())
+			{
+				// One word: the pc low, the entry's offset high.
+				armAsm->Ldp(a64::x2, a64::x4, Ctx(kCtxCache));
+				armAsm->Ubfx(a64::x1, a64::x0, 2, kCacheBits);
+				ELdr(a64::x3, a64::MemOperand(a64::x2, a64::x1, a64::LSL, 3));
+				ECmp(a64::w3, a64::w0);
+				EB(a64::ne, &out);
+				armAsm->Lsr(a64::x3, a64::x3, 32);
+				ECbz(a64::x3, &out);
+				EAdd(a64::x3, a64::x4, a64::x3);
+				armAsm->Br(a64::x3);
+				EBind(&out);
+				armEmitJmp(s_exit_pinned);
+				return;
+			}
 			ELdr(a64::x2, Ctx(kCtxCache));
 			armAsm->Ubfx(a64::x1, a64::x0, 2, kCacheBits);
 			EAdd(a64::x1, a64::x2, a64::Operand(a64::x1, a64::LSL, 5));
@@ -3027,9 +3182,12 @@ namespace ee2
 
 		// A pure handler: it reads guest registers from cpuRegs and may write
 		// rd or rt (MMI, MULT, MFSA: rd; MFC1, CFC1: rt).
+		bool SyncNoneOn() { return !(Off3() & 2); }
 		void EmitPureCall(u32 code, void (*fn)(), u32 pc)
 		{
 			CatScope cat_scope(kCatPure);
+			if (SyncNoneOn() && (code >> 26) == 0 && (code & 63) == 0x0F)
+				return; // SYNC: the handler is empty
 			const u32 cop1_rs = (code >> 21) & 31;
 			if ((code >> 26) == 0x11 && (cop1_rs == 0 || cop1_rs == 4) && !(code & 0x7FF) && !g_eeFprSlotsRelocated && !(Off() & 64))
 			{
@@ -4997,6 +5155,64 @@ namespace ee2
 			return true;
 		}
 
+		// SDL at a+7 and SDR at a (either order, the same rt and base): together
+		// they store rt's eight bytes at a, aligned or not, so one 64-bit store
+		// there (the host takes it unaligned) in place of two handler calls,
+		// each a read and a write of the aligned doubleword through the page
+		// table (2026-12-14, PC model: 780 such pairs a frame in GoW2, the old
+		// recompiler compiles them). A pair across a page boundary, or a page
+		// that is not plain memory (the access faults once, the site is patched
+		// there), takes both handlers as before.
+		bool PairStoreOn() { return !(Off3() & 4); }
+		bool EmitStorePair(const Inst& a, const Inst& b, u32 pc, a64::Label& exit)
+		{
+			const u32 oa = a.code >> 26, ob = b.code >> 26;
+			if (!PairStoreOn() || (Off() & 2) || !UseFastmem() || (!CHECK_EEREC && CHECK_CACHE))
+				return false;
+			if (!((oa == 0x2C && ob == 0x2D) || (oa == 0x2D && ob == 0x2C)))
+				return false;
+			const u32 rs = (a.code >> 21) & 31, rt = (a.code >> 16) & 31;
+			if (((b.code >> 21) & 31) != rs || ((b.code >> 16) & 31) != rt)
+				return false;
+			const s32 ia = static_cast<s16>(a.code & 0xFFFF), ib = static_cast<s16>(b.code & 0xFFFF);
+			const s32 left = oa == 0x2C ? ia : ib, right = oa == 0x2C ? ib : ia;
+			if (left != right + 7)
+				return false;
+			CatScope cat_scope(kCatMem);
+			s_hrun_rs = -1;
+			const a64::Register addr = a64::w2;
+			const a64::Register base = ReadW(rs, a64::x2);
+			const a64::Register val = Read(rt, a64::x0);
+			if (right != 0)
+				EAdd(addr, base.W(), static_cast<s64>(right));
+			else
+				armAsm->Mov(addr, base.W());
+			a64::Label* const slow = NewLabel();
+			a64::Label* const done = NewLabel();
+			EAnd(a64::w3, addr, 0xFFF);
+			ECmp(a64::w3, 0xFF8);
+			EB(a64::hi, slow);
+			const Alloc before = A;
+			Access acc{8, true, false, false, rt, val, a64::x0};
+			const ptrdiff_t site = EmitAccess(acc, a64::MemOperand(RFASTMEM, addr, a64::UXTW));
+			s_new_faults.push_back({site, slow});
+			const Alloc after = A;
+			const u32 defer = s_defer;
+			const Inst ca = a, cb = b;
+			ColdLazy(std::vector<a64::Label*>{slow}, [=, &exit] {
+				ColdEntry(slow);
+				SlowEnter(defer);
+				WriteBackOf(before);
+				EmitHandlerCallRaw(ca, pc, exit, false);
+				EmitHandlerCallRaw(cb, pc + 4, exit, false);
+				ReloadOf(after);
+				SlowLeave(defer);
+				EB(done);
+			}, false);
+			EBind(done);
+			return true;
+		}
+
 		// ADD ADDI SUB DADD DADDI DSUB: the interpreter's overflow test is a
 		// signed add of rs and (rt, imm or the negated rt) at 32 or 64 bits;
 		// ADDS's V flag is exactly that. Overflow goes to the handler, which
@@ -5170,6 +5386,7 @@ namespace ee2
 
 		// Is the idle-loop skip in intTakenBranchTail possible for this static
 		// target? Only for the BIOS idle loop or a short loop over unmapped words.
+		bool IdleNativeOn() { return !(Off3() & 8); }
 		bool WaitLoopMaySkip(u32 tar, u32 pc_after_slot)
 		{
 			if (tar == 0x81fc0)
@@ -5435,7 +5652,12 @@ namespace ee2
 			else if (keep_last)
 				EMovW(a64::w1, p.target);
 
-			if (!p.reg_jump && waitloop && WaitLoopMaySkip(p.target, pc_after))
+			// The BIOS idle loop in line (IdleNativeOn): its repeat skips the
+			// clock to the next event here instead of through the C tail
+			// (2026-12-14, PC model: 1.7k C tails a frame in GoW2, each a call
+			// with the pinned registers and the clock out and back).
+			const bool idle_native = IdleNativeOn() && !p.reg_jump && waitloop && p.target == 0x81fc0 && !(Off() & 0x8000);
+			if (!idle_native && !p.reg_jump && waitloop && WaitLoopMaySkip(p.target, pc_after))
 			{
 				StorePC(pc_after); // the idle-loop check measures from here
 				StorePinnedAll();
@@ -5484,6 +5706,28 @@ namespace ee2
 			if ((s_slot_handler && !BranchClearAtCall()) || (Off() & 8192))
 				EStr(a64::wzr, a64::MemOperand(RSTATE, kOffBranch));
 			EmitUpdateCycles(keep_last && waitloop && !late_repeat, late_repeat);
+			if (idle_native)
+			{
+				// intTakenBranchTail's skip on a repeat (w4 the last target, w1
+				// this one): the clock to the next event, or the next event to
+				// the clock if it is due already; the eighths kept. The event
+				// test below then finds it due.
+				a64::Label no;
+				ECmp(a64::w4, a64::w1);
+				EB(a64::ne, &no);
+				armAsm->Asr(a64::x16, RCYC, 3);
+				armAsm->Cmp(a64::x16, 0);
+				armAsm->Csel(a64::x16, a64::x16, a64::xzr, a64::gt);
+				ELdr(a64::x17, a64::MemOperand(RSTATE, kOffNextEvent));
+				EAdd(a64::x17, a64::x17, a64::x16);
+				EStr(a64::x17, a64::MemOperand(RSTATE, kOffNextEvent));
+				EAnd(RCYC, RCYC, 7);
+				armMoveAddressToReg(a64::x16, &eeFastForwardKind);
+				armAsm->Ldrb(a64::w17, a64::MemOperand(a64::x16));
+				armAsm->Orr(a64::w17, a64::w17, IopThread::FastForward::Interpreter);
+				armAsm->Strb(a64::w17, a64::MemOperand(a64::x16));
+				EBind(&no);
+			}
 			if (p.reg_jump)
 			{
 				// The event test out of line (the shared stub: pc in w0).
@@ -6030,7 +6274,8 @@ namespace ee2
 			armAsm->Stp(a64::x25, a64::x26, a64::MemOperand(a64::sp, 64));
 			armAsm->Stp(a64::x27, a64::x28, a64::MemOperand(a64::sp, 80));
 			armMoveAddressToReg(RSTATE, &cpuRegs);
-			g_ee2Ctx.cache = s_cache;
+			g_ee2Ctx.cache = CompactCacheOn() ? static_cast<void*>(s_cache8) : static_cast<void*>(s_cache);
+			g_ee2Ctx.code_base = SysMemory::GetEE2Rec();
 			g_ee2Ctx.fpu = &fpuRegs;
 			g_ee2Ctx.vu0 = &VU0;
 			for (int i = 0; i < 4; i++)
@@ -6298,6 +6543,15 @@ namespace ee2
 					pending = 0;
 				}
 				s_defer = pending;
+				if (ii + 1 < b.insts.size() && EmitStorePair(in, b.insts[ii + 1], pc, exit))
+				{
+					s_defer = 0;
+					ii++;
+					s_inst_seq++;
+					pending += b.insts[ii].eighths;
+					pc += 8;
+					continue;
+				}
 				const bool mem = EmitMemory(in, pc, exit);
 				s_defer = 0;
 				if (mem)
@@ -6916,6 +7170,13 @@ namespace ee2
 			b->blearn.clear();
 			Block* raw = b.get();
 			s_first_seq.try_emplace(start, static_cast<u32>(s_first_seq.size())); // the EE thread's
+			if (auto old = s_blocks.find(start); old != s_blocks.end() && old->second)
+				HeatRecDrop(old->second.get());
+			if (HeatListOn() && raw->heat != ~0u && !raw->zone && raw->code)
+			{
+				raw->heat_rec = static_cast<u32>(s_heat_recs.size());
+				s_heat_recs.push_back({start, raw->heat, raw->heat_seen, raw});
+			}
 			s_blocks[start] = std::move(b);
 			LinkIncoming(*raw);
 			{
@@ -6994,8 +7255,36 @@ namespace ee2
 			std::swap(z.vu_mat, s_vu_mat);
 		}
 		// Built into the zone, on the EE thread.
+		// The zone's place (s_zone_state) is one thread's at a time: the zone
+		// job's builder, or the EE thread's trap rebuild of a zone block.
+		std::mutex s_zone_mu;
+		bool ZoneAwayOn() { return !(Off3() & 16); }
+		void ZoneJobRun(std::vector<std::pair<u32, u32>> job)
+		{
+			for (const auto& [start, budget] : job)
+			{
+				std::unique_ptr<Block> blk;
+				{
+					std::lock_guard<std::mutex> zl(s_zone_mu);
+					SwapPlace(s_zone_state);
+					s_zone_build = true;
+					blk = BuildShared(start, nullptr, budget);
+					s_zone_build = false;
+					SwapPlace(s_zone_state);
+				}
+				if (!blk)
+					continue; // the region full (the EE thread starts over) or nothing there
+				blk->zone = true;
+				blk->upgrade = true; // in place of the counted one
+				std::lock_guard<std::mutex> lk(s_ready_mu);
+				s_ready.push_back(std::move(blk));
+				s_ready_any.store(true, std::memory_order_release);
+			}
+			s_zone_busy.store(false, std::memory_order_release);
+		}
 		Block* BuildZone(u32 start, u32 budget)
 		{
+			std::lock_guard<std::mutex> zl(s_zone_mu);
 			SwapPlace(s_zone_state);
 			s_zone_build = true;
 			Block* const nb = Build(start, budget);
@@ -7011,6 +7300,9 @@ namespace ee2
 		// (Detach) for the one run that needs its side path.
 		Block* RebuildFrozen(u32 pc, u32 budget, bool zone)
 		{
+			std::unique_lock<std::mutex> zl(s_zone_mu, std::defer_lock);
+			if (zone)
+				zl.lock();
 			if (zone)
 			{
 				SwapPlace(s_zone_state);
@@ -7064,6 +7356,38 @@ namespace ee2
 			}
 		}
 
+		// On the EE thread: the queue as one job for the garland.
+		bool ZoneHandOff()
+		{
+			if (!ZoneAwayOn() || !BgOn() || !s_bg_started || s_bg_count < 2)
+				return false;
+			std::vector<std::pair<u32, u32>> job;
+			job.reserve(s_zone_q.size() - s_zone_pos);
+			for (; s_zone_pos < s_zone_q.size(); s_zone_pos++)
+			{
+				const u32 start = s_zone_q[s_zone_pos];
+				auto it = s_blocks.find(start);
+				if (it == s_blocks.end() || it->second->zone || it->second->manual)
+					continue;
+				job.push_back({start, it->second->budget ? it->second->budget : kMaxSuperInsts});
+			}
+			s_zone_q.clear();
+			s_zone_pos = 0;
+			if (job.empty())
+				return true;
+			s_zone_busy.store(true, std::memory_order_relaxed);
+			{
+				std::lock_guard<std::mutex> lk(s_q_mu);
+				QueueEpoch();
+				s_zone_job = std::move(job);
+				s_ahead.push_back({0, 0, 0, 3});
+			}
+			s_bg.seq.fetch_add(1, std::memory_order_seq_cst);
+			WakeBuilders(true);
+			return true;
+		}
+
+
 		// Every 15 emulated frames (EE thread, from LearnTickWork: the same on
 		// every host, however fast it runs): the blocks outside
 		// the zone that ran most since the last look go into it, chained so a
@@ -7071,7 +7395,7 @@ namespace ee2
 		void ZoneTick()
 		{
 			const uint now = g_FrameCount;
-			if (!ZoneOn() || !s_zone_q.empty() || (now - s_zone_at < 15 && now >= s_zone_at))
+			if (!ZoneOn() || !s_zone_q.empty() || s_zone_busy.load(std::memory_order_acquire) || (now - s_zone_at < 15 && now >= s_zone_at))
 				return;
 			s_zone_at = now;
 			std::unordered_set<u32> learning;
@@ -7084,6 +7408,18 @@ namespace ee2
 			};
 			std::vector<Cand> c;
 			u64 total = 0;
+			if (HeatListOn())
+				for (HeatRec& h : s_heat_recs)
+				{
+					const u32 v = s_bcnt[h.heat];
+					const u32 d = v - h.seen;
+					h.seen = v;
+					if (!d || learning.count(h.start))
+						continue;
+					total += d;
+					c.push_back({h.start, d, h.b});
+				}
+			else
 			for (auto& kv : s_blocks)
 			{
 				Block* const b = kv.second.get();
@@ -7179,6 +7515,7 @@ namespace ee2
 			for (auto& kv : s_blocks)
 				s_graveyard.push_back(std::move(kv.second));
 			s_blocks.clear();
+			s_heat_recs.clear();
 			s_links.clear(); // the code they patch is gone
 			ClearRet();
 			{
@@ -7190,7 +7527,7 @@ namespace ee2
 			ClearCache();
 			s_by_vpage.clear();
 			s_by_ppage.clear();
-			s_region_next = SysMemory::GetEE2Rec() + kStubBytes;
+			s_region_next = RegionStart();
 			s_epoch++;
 		}
 	} // namespace
@@ -7199,11 +7536,14 @@ namespace ee2
 	{
 		std::unique_lock<std::shared_mutex> lk(s_code_mu);
 		EmitStubs();
-		s_region_next = SysMemory::GetEE2Rec() + kStubBytes;
+		if (CountNearOn() && s_bcnt == s_bcnt_static)
+			s_bcnt = reinterpret_cast<u32*>(SysMemory::GetEE2Rec() + kStubBytes); // before any build: the code holds its address
+		s_region_next = RegionStart();
 		s_epoch++;
 		for (auto& kv : s_blocks)
 			s_graveyard.push_back(std::move(kv.second));
 		s_blocks.clear();
+		s_heat_recs.clear();
 		s_links.clear(); // the code is gone: nothing may be patched there again
 		ClearRet();
 		s_blearning.clear();
@@ -7388,7 +7728,8 @@ namespace ee2
 			}
 			if (!s_zone_q.empty())
 			{
-				ZoneBuildSome();
+				if (!ZoneHandOff())
+					ZoneBuildSome();
 			}
 			FlushOpenPath();
 			const u32 cfg = (EmuConfig.Speedhacks.WaitLoop ? 1u : 0u) | (EmuConfig.Gamefixes.GoemonTlbHack ? 2u : 0u);
@@ -7416,6 +7757,17 @@ namespace ee2
 				__android_log_print(ANDROID_LOG_INFO, "EE2", "loops=%llu builds=%llu stale=%llu fallback=%llu manual=%llu clears=%llu flush=%llu blocks=%zu",
 					(unsigned long long)st_loops, (unsigned long long)st_builds, (unsigned long long)st_stale, (unsigned long long)st_fallback,
 					(unsigned long long)st_manual, (unsigned long long)st_clears, (unsigned long long)st_flush, s_blocks.size());
+			if (CompactCacheOn())
+			{
+				// The dispatcher's word first: no Block read (the cache holds only
+				// entries good for the scale in force: ClearCache above).
+				const CacheEntry8 e = s_cache8[CacheIndex(cpuRegs.pc)];
+				if (e.pc == cpuRegs.pc && e.off)
+				{
+					reinterpret_cast<void (*)(const void*)>(const_cast<u8*>(s_enter))(SysMemory::GetEE2Rec() + e.off);
+					continue;
+				}
+			}
 			if (const Block* b = Lookup(cpuRegs.pc))
 				reinterpret_cast<void (*)(const void*)>(const_cast<u8*>(s_enter))(b->code);
 			else

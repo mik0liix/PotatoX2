@@ -45,6 +45,7 @@ struct Ee2Ctx
 	std::atomic<bool> pending; // EE2: clears queued, leave to RunLoop
 	u8 pad[6];
 	void* cache;              // EE2's dispatch cache
+	void* code_base;          // its code region: the compact cache's entries are offsets in it (loaded with cache by one LDP)
 	void* fpu;                // &fpuRegs
 	void* vu0;                // &VU0
 	void* vmapp;              // &vtlbdata.vmap
