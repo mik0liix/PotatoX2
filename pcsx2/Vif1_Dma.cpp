@@ -398,96 +398,143 @@ static __fi bool vif1WalkOnStep(u32 walked, u32 next, s64 room)
 		gifRegs.stat.APATH != 2;
 }
 
+// dmaGetAddr for a read, its main memory case in line.
+static __fi tDMA_TAG* vif1MemRead(u32 addr)
+{
+	const u32 a = addr & 0x1ffffff0;
+	if (!(addr >> 31) && a < Ps2MemSize::ExposedRam)
+		return reinterpret_cast<tDMA_TAG*>(&eeMem->Main[a]);
+	return dmaGetAddr(addr, false);
+}
+
 static bool vif1ChainFast(Vif1Walk& walk)
 {
 	if (g_vifoff & 1024)
 		return false;
+	vifStruct& vif = vif1;
+	DMACh& ch = vif1ch;
+	VIFregisters& regs = vif1Regs;
 	// cycles to the counter event, and vif1WalkOn's cap on a walk
 	const s64 room = std::min<s64>(static_cast<s64>(nextStartCounter + nextDeltaCounter - cpuRegs.cycle), 0x100000);
 	for (;;)
 	{
-		if ((vif1.cmd & 0x7e) == 0x50 || vif1.irqoffset.enabled)
+		if ((vif1.cmd & 0x7e) == 0x50 || vif.irqoffset.enabled)
 			return false;
-		tDMA_TAG* ptag = nullptr;
-		if (!(vif1.inprogress & 0x1))
+		if (!(vif.inprogress & 0x1))
 		{
-			if (vif1.done)
+			if (vif.done)
 				return false;
-			ptag = dmaGetAddr(vif1ch.tadr, false);
+			tDMA_TAG* const ptag = vif1MemRead(ch.tadr);
 			if (!ptag)
 				return false;
-			if (vif1ch.chcr.TTE)
+			const u32 tag = ptag[0]._u32;
+			const bool tte = ch.chcr.TTE;
+			u32 w2 = 0, w3 = 0;
+			if (tte)
 			{
-				const bool mii = vif1Regs.err.MII;
-				if (!vif1TteSimple(ptag[2]._u32, mii) || !vif1TteSimple(ptag[3]._u32, mii))
+				const bool mii = regs.err.MII;
+				w2 = ptag[2]._u32;
+				w3 = ptag[3]._u32;
+				if (!vif1TteSimple(w2, mii) || !vif1TteSimple(w3, mii))
 					return false;
 			}
-		}
-		else if (vif1ch.qwc == 0 || vif1.dmamode == VIF_NORMAL_TO_MEM_MODE)
-			return false;
 
-		// vif1Interrupt's step, as it goes for this case (vif1WalkOn holds, so
-		// VGW and the stall are already clear; FQC is set again at its end)
-		g_vif1Early = walk.walked != 0;
-		g_vif1Cycles = 0;
-		if (vif1.cmd)
-		{
-			if (vif1.done && (vif1ch.qwc == 0))
-				vif1Regs.stat.VPS = VPS_WAITING;
-		}
-		else
-			vif1Regs.stat.VPS = VPS_IDLE;
+			// vif1Interrupt's step, as it goes for this case (vif1WalkOn holds, so
+			// VGW and the stall are already clear; FQC is set again at its end)
+			g_vif1Early = walk.walked != 0;
+			g_vif1Cycles = 1; // vif1SetupTransfer: the tag's quadword
+			if (vif.cmd)
+			{
+				if (vif.done && (ch.qwc == 0))
+					regs.stat.VPS = VPS_WAITING;
+			}
+			else
+				regs.stat.VPS = VPS_IDLE;
 
-		if (!ptag)
-			_VIF1chain();
-		else
-		{
 			// vif1SetupTransfer
-			vif1ch.chcrTransfer(ptag);
-			vif1ch.qwcTransfer(ptag);
-			vif1ch.madr = ptag[1]._u32;
-			g_vif1Cycles += 1;
-			vif1.inprogress &= ~1;
-			if (vif1ch.chcr.TTE)
+			ch.chcr.TAG = static_cast<u16>(tag >> 16);
+			ch.qwc = tag & 0xffff;
+			ch.madr = ptag[1]._u32;
+			vif.inprogress &= ~1;
+			if (tte)
 			{
 				// VIF1transfer of the tag's upper two words: 2 words after an offset of 2
-				vif1Regs.stat.VPS |= VPS_TRANSFERRING;
-				vif1Regs.stat.ER1 = false;
-				const u32 w2 = ptag[2]._u32, w3 = ptag[3]._u32;
-				vif1.vifpacketsize = 2;
+				regs.stat.VPS |= VPS_TRANSFERRING;
+				regs.stat.ER1 = false;
+				vif.vifpacketsize = 2;
 				vif1TteDo(w2, false, w3);
-				if (!vif1.vifstalled.enabled)
+				if (!vif.vifstalled.enabled)
 				{
 					vif1TteDo(w3, true, 0);
-					vif1.vifpacketsize = 0;
+					vif.vifpacketsize = 0;
 				}
 				else
-					vif1.vifpacketsize = 1;
-				const int transferred = 2 + (2 - static_cast<int>(vif1.vifpacketsize));
+					vif.vifpacketsize = 1;
+				const int transferred = 2 + (2 - static_cast<int>(vif.vifpacketsize));
 				g_vif1Cycles += std::max(1, (int)((transferred * BIAS) >> 2));
-				vif1.irqoffset.value = transferred % 4;
-				vif1.irqoffset.enabled = vif1.irqoffset.value != 0;
-				vifExecQueue(1);
-				if (vif1.vifstalled.enabled && vif1.irqoffset.enabled)
+				vif.irqoffset.value = transferred % 4;
+				vif.irqoffset.enabled = vif.irqoffset.value != 0;
+				if (vif.queued_program)
+					vifExecQueue(1);
+				if (vif.vifstalled.enabled && vif.irqoffset.enabled)
 				{
-					vif1.inprogress &= ~1;
-					vif1ch.qwc = 0;
+					vif.inprogress &= ~1;
+					ch.qwc = 0;
 					goto tail; // a NOP before MSKPATH3 stalled the tag: as vif1SetupTransfer leaves it
 				}
 			}
-			vif1.irqoffset.value = 0;
-			vif1.irqoffset.enabled = false;
-			vif1.done |= hwDmacSrcChainWithStack(vif1ch, ptag->ID);
-			if (vif1ch.qwc > 0)
-				vif1.inprogress |= 1;
-			if (vif1ch.chcr.TIE && ptag->IRQ)
-				vif1.done = true;
+			vif.irqoffset.value = 0;
+			vif.irqoffset.enabled = false;
+			switch ((tag >> 28) & 0x7) // hwDmacSrcChainWithStack, its usual tags in line
+			{
+				case TAG_CNT:
+					ch.tadr += 16;
+					ch.madr = ch.tadr;
+					break;
+				case TAG_NEXT:
+				{
+					const u32 next = ch.madr;
+					ch.madr = ch.tadr + 16;
+					ch.tadr = next;
+					break;
+				}
+				case TAG_REF:
+				case TAG_REFS:
+					ch.tadr += 16;
+					break;
+				default:
+					vif.done |= hwDmacSrcChainWithStack(ch, (tag >> 28) & 0x7);
+					break;
+			}
+			if (ch.qwc > 0)
+				vif.inprogress |= 1;
+			if (ch.chcr.TIE && (tag >> 31))
+				vif.done = true;
+		}
+		else
+		{
+			if (ch.qwc == 0 || vif.dmamode == VIF_NORMAL_TO_MEM_MODE)
+				return false;
+			u32* const pMem = reinterpret_cast<u32*>(vif1MemRead(ch.madr));
+			if (!pMem)
+				return false;
+			g_vif1Early = walk.walked != 0;
+			g_vif1Cycles = 0;
+			if (vif.cmd)
+			{
+				if (vif.done && (ch.qwc == 0))
+					regs.stat.VPS = VPS_WAITING;
+			}
+			else
+				regs.stat.VPS = VPS_IDLE;
+			// _VIF1chain: data from memory, no offset into it
+			VIF1transfer(pMem, ch.qwc * 4, false);
 		}
 	tail:
-		vif1Regs.stat.FQC = std::min(vif1ch.qwc, (u32)16);
-		if (vif1Regs.stat.VGW && gifUnit.gifPath[GIF_PATH_3].state != GIF_PATH_IDLE)
+		regs.stat.FQC = std::min(ch.qwc, (u32)16);
+		if (regs.stat.VGW && gifUnit.gifPath[GIF_PATH_3].state != GIF_PATH_IDLE)
 			return true;
-		if (vif1.waitforvu)
+		if (vif.waitforvu)
 		{
 			CPU_INT(DMAC_VIF1, std::max(static_cast<int>(g_vif1Cycles), cpuGetCycles(VU_MTVU_BUSY)));
 			return true;
