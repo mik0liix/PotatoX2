@@ -476,6 +476,16 @@ namespace ee2
 		// instructions; device: iTLB refills 2.56 -> 1.62 (old EE 1.57), IPC 0.585 ->
 		// 0.632 (old EE 0.613)).
 		bool FirstBuildOrderOn() { return !(Off2() & 0x80000000); }
+		// The zone's order key: the guest address's first install ever, kept over
+		// rebuilds (a relearned block keeps its place among the blocks it runs
+		// with; its heat counter's index is new). Off: ee2off2 0x2000000.
+		bool FirstSeqOn() { return !(Off2() & 0x2000000); }
+		std::unordered_map<u32, u32> s_first_seq; // guest start -> order of first install (EE thread)
+		u32 FirstSeq(u32 start)
+		{
+			auto it = s_first_seq.find(start);
+			return it == s_first_seq.end() ? ~0u : it->second;
+		}
 		u8 HotOf(u32 bpc)
 		{
 			if (!HotOn())
@@ -6905,6 +6915,7 @@ namespace ee2
 				s_blearning.push_back({b->start, b->code, 0, std::move(b->blearn)});
 			b->blearn.clear();
 			Block* raw = b.get();
+			s_first_seq.try_emplace(start, static_cast<u32>(s_first_seq.size())); // the EE thread's
 			s_blocks[start] = std::move(b);
 			LinkIncoming(*raw);
 			{
@@ -7140,7 +7151,7 @@ namespace ee2
 				// missed 1.6x more than the old EE on the device (2026-12-14).
 				std::unordered_map<u32, u32> heat_of;
 				for (const Cand& x : c)
-					heat_of[x.start] = x.b->heat;
+					heat_of[x.start] = FirstSeqOn() ? FirstSeq(x.start) : x.b->heat;
 				std::vector<u32> chain_key(chains + 1, ~0u);
 				for (size_t i = 0; i < s_zone_q.size(); i++)
 					chain_key[chain_of[i]] = std::min(chain_key[chain_of[i]], heat_of[s_zone_q[i]]);
