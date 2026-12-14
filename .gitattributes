@@ -6,3 +6,5 @@
 *.props text eol=crlf
 *.vcxproj text eol=crlf
 *.vcxproj.filters text eol=crlf
+pcsx2/ee2/hotorder.txt text eol=lf
+pcsx2/ee2/hotorder.sh text eol=lf
