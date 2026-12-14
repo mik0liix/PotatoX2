@@ -19,7 +19,9 @@
 // 32 a VU1 program start not held back to the end of the transfer, 128 an
 // UNPACK whose data is all in the packet in one step (vif1UnpackWhole),
 // 256 the express decoder (vif1Express), 512 a DMA chain walked on in one
-// event (vif1Interrupt, Vif1_Dma.cpp).
+// event (vif1Interrupt, Vif1_Dma.cpp), 1024 its plain steps on a short path
+// (vif1ChainFast), 2048 the express decoder's unpack packet written in line
+// (VU_Thread::VifUnpackHeld).
 #include <cstdio>
 #include <cstdlib>
 #ifdef __ANDROID__
@@ -313,7 +315,7 @@ static __ri bool vif1Express(u32*& data_ref, u32& size_ref)
 				vif.tag.cmd = vif.cmd;
 				vif.pass = 1;
 				vif.start_aligned = 4 - ((n - 1) & 0x3);
-				vu1Thread.VifUnpack(vif, regs, reinterpret_cast<const u8*>(p + 1), size * 4);
+				vu1Thread.VifUnpackHeld(vif, regs, reinterpret_cast<const u8*>(p + 1), size * 4);
 				vif.pass = 0;
 				vif.tag.size = 0;
 				vif.cmd = 0;

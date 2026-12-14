@@ -329,6 +329,180 @@ struct Vif1Walk
 	}
 };
 
+// A code in a tag's upper half (TTE) that only sets registers or is a NOP, which
+// the fast chain step does in place. False: the usual way.
+static __fi bool vif1TteSimple(u32 w, bool mii)
+{
+	if (!mii && (w >> 31))
+		return false;
+	const u32 c = (w >> 24) & 0x7f;
+	return c <= 0x05 || c == 0x07;
+}
+
+// What vif1Interrupt's step does to the VIF registers for such a code (the
+// general loop's code fetch and its one-word handler).
+static __fi void vif1TteDo(u32 w, bool last, u32 next)
+{
+	VIFregisters& regs = vif1Regs;
+	regs.code = w;
+	switch ((w >> 24) & 0x7f)
+	{
+		case 0x00:
+			vifExecQueue(1);
+			if (!last && ((next >> 24) & 0x7f) == 0x6 && (next & 0x1))
+			{
+				vif1.vifstalled.enabled = VifStallEnable(vif1ch);
+				vif1.vifstalled.value = VIF_TIMING_BREAK;
+			}
+			break;
+		case 0x01:
+			regs.cycle.cl = static_cast<u8>(w);
+			regs.cycle.wl = static_cast<u8>(w >> 8);
+			break;
+		case 0x02:
+			regs.stat.DBF = false;
+			regs.ofst = w & 0x3ff;
+			regs.tops = regs.base;
+			break;
+		case 0x03:
+			regs.base = w & 0x3ff;
+			break;
+		case 0x04:
+			regs.itops = w & 0x3ff;
+			break;
+		case 0x05:
+			regs.mode = w & 0x3;
+			break;
+		case 0x07:
+			regs.mark = static_cast<u16>(w);
+			regs.stat.MRK = true;
+			break;
+	}
+}
+
+// vifoff bit 1024 off: the steps of a chain walk (vif1WalkOn true) taken on a
+// short path of their own while they are plain ones: a tag (its TTE half only
+// register codes or NOPs) or its data. Each does what vif1Interrupt's step
+// does in that case, in the same order, with the same cycles. True: the walk
+// ended here (scheduled, or stopped as vif1Interrupt stops). False: the next
+// step is not a plain one; vif1Interrupt takes it.
+// vif1WalkOn for the next fast step: the walk's caller has just found all of
+// it true, and of it a step can only change what is tested here (the rest is
+// the EE's or the DMA start's: modes, enables, the counter event).
+static __fi bool vif1WalkOnStep(u32 walked, u32 next, s64 room)
+{
+	return static_cast<s64>(walked + next) < room && cpuRegs.interrupt == 0 &&
+		!(cpuRegs.dmastall & (1 << DMAC_VIF1)) && ((vif1.inprogress & 1) || !vif1.done) &&
+		!vif1.waitforvu && !vif1.irq && !vif1.vifstalled.enabled &&
+		!(vif1Regs.stat._u32 & (VIF1_STAT_VGW | VIF1_STAT_VSS | VIF1_STAT_VIS | VIF1_STAT_VFS)) &&
+		gifRegs.stat.APATH != 2;
+}
+
+static bool vif1ChainFast(Vif1Walk& walk)
+{
+	if (g_vifoff & 1024)
+		return false;
+	// cycles to the counter event, and vif1WalkOn's cap on a walk
+	const s64 room = std::min<s64>(static_cast<s64>(nextStartCounter + nextDeltaCounter - cpuRegs.cycle), 0x100000);
+	for (;;)
+	{
+		if ((vif1.cmd & 0x7e) == 0x50 || vif1.irqoffset.enabled)
+			return false;
+		tDMA_TAG* ptag = nullptr;
+		if (!(vif1.inprogress & 0x1))
+		{
+			if (vif1.done)
+				return false;
+			ptag = dmaGetAddr(vif1ch.tadr, false);
+			if (!ptag)
+				return false;
+			if (vif1ch.chcr.TTE)
+			{
+				const bool mii = vif1Regs.err.MII;
+				if (!vif1TteSimple(ptag[2]._u32, mii) || !vif1TteSimple(ptag[3]._u32, mii))
+					return false;
+			}
+		}
+		else if (vif1ch.qwc == 0 || vif1.dmamode == VIF_NORMAL_TO_MEM_MODE)
+			return false;
+
+		// vif1Interrupt's step, as it goes for this case (vif1WalkOn holds, so
+		// VGW and the stall are already clear; FQC is set again at its end)
+		g_vif1Early = walk.walked != 0;
+		g_vif1Cycles = 0;
+		if (vif1.cmd)
+		{
+			if (vif1.done && (vif1ch.qwc == 0))
+				vif1Regs.stat.VPS = VPS_WAITING;
+		}
+		else
+			vif1Regs.stat.VPS = VPS_IDLE;
+
+		if (!ptag)
+			_VIF1chain();
+		else
+		{
+			// vif1SetupTransfer
+			vif1ch.chcrTransfer(ptag);
+			vif1ch.qwcTransfer(ptag);
+			vif1ch.madr = ptag[1]._u32;
+			g_vif1Cycles += 1;
+			vif1.inprogress &= ~1;
+			if (vif1ch.chcr.TTE)
+			{
+				// VIF1transfer of the tag's upper two words: 2 words after an offset of 2
+				vif1Regs.stat.VPS |= VPS_TRANSFERRING;
+				vif1Regs.stat.ER1 = false;
+				const u32 w2 = ptag[2]._u32, w3 = ptag[3]._u32;
+				vif1.vifpacketsize = 2;
+				vif1TteDo(w2, false, w3);
+				if (!vif1.vifstalled.enabled)
+				{
+					vif1TteDo(w3, true, 0);
+					vif1.vifpacketsize = 0;
+				}
+				else
+					vif1.vifpacketsize = 1;
+				const int transferred = 2 + (2 - static_cast<int>(vif1.vifpacketsize));
+				g_vif1Cycles += std::max(1, (int)((transferred * BIAS) >> 2));
+				vif1.irqoffset.value = transferred % 4;
+				vif1.irqoffset.enabled = vif1.irqoffset.value != 0;
+				vifExecQueue(1);
+				if (vif1.vifstalled.enabled && vif1.irqoffset.enabled)
+				{
+					vif1.inprogress &= ~1;
+					vif1ch.qwc = 0;
+					goto tail; // a NOP before MSKPATH3 stalled the tag: as vif1SetupTransfer leaves it
+				}
+			}
+			vif1.irqoffset.value = 0;
+			vif1.irqoffset.enabled = false;
+			vif1.done |= hwDmacSrcChainWithStack(vif1ch, ptag->ID);
+			if (vif1ch.qwc > 0)
+				vif1.inprogress |= 1;
+			if (vif1ch.chcr.TIE && ptag->IRQ)
+				vif1.done = true;
+		}
+	tail:
+		vif1Regs.stat.FQC = std::min(vif1ch.qwc, (u32)16);
+		if (vif1Regs.stat.VGW && gifUnit.gifPath[GIF_PATH_3].state != GIF_PATH_IDLE)
+			return true;
+		if (vif1.waitforvu)
+		{
+			CPU_INT(DMAC_VIF1, std::max(static_cast<int>(g_vif1Cycles), cpuGetCycles(VU_MTVU_BUSY)));
+			return true;
+		}
+		if (!walk.walked && vif1StepAgain())
+			return false;
+		if (!vif1WalkOnStep(walk.walked, g_vif1Cycles, room))
+		{
+			CPU_INT(DMAC_VIF1, g_vif1Cycles);
+			return true;
+		}
+		walk.walked += g_vif1Cycles >= 4 ? g_vif1Cycles : 0;
+	}
+}
+
 __fi void vif1Interrupt()
 {
 	Vif1Walk walk;
@@ -466,6 +640,8 @@ again:
 			else if (vif1WalkOn(walk.walked, g_vif1Cycles))
 			{
 				walk.walked += g_vif1Cycles >= 4 ? g_vif1Cycles : 0; // under 4, dropped as vif1StepAgain does
+				if (vif1ChainFast(walk))
+					return;
 				goto again;
 			}
 			else
@@ -501,6 +677,8 @@ again:
 			else if (vif1WalkOn(walk.walked, g_vif1Cycles))
 			{
 				walk.walked += g_vif1Cycles >= 4 ? g_vif1Cycles : 0; // under 4, dropped as vif1StepAgain does
+				if (vif1ChainFast(walk))
+					return;
 				goto again;
 			}
 			else

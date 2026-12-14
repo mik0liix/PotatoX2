@@ -30,6 +30,7 @@ enum MTVU_EVENT
 	MTVU_NULL_PACKET,    // Go back to beginning of buffer
 	MTVU_RESET
 };
+static_assert(MTVU_VIF_UNPACK == VU_Thread::kUnpackPacket);
 
 // Calls the vif unpack functions from the MTVU thread
 static void MTVU_Unpack(void* data, VIFregisters& vifRegs)
