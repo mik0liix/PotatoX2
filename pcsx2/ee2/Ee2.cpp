@@ -5656,7 +5656,10 @@ namespace ee2
 			// clock to the next event here instead of through the C tail
 			// (2026-12-14, PC model: 1.7k C tails a frame in GoW2, each a call
 			// with the pinned registers and the clock out and back).
-			const bool idle_native = IdleNativeOn() && !p.reg_jump && waitloop && p.target == 0x81fc0 && !(Off() & 0x8000);
+			// Also a branch to just past its delay slot: the interpreter's check
+			// looks at no words there, so a repeat of it always skips (2026-12-14,
+			// PC model: those were GoW2's 1.7k C tails a frame).
+			const bool idle_native = IdleNativeOn() && !p.reg_jump && waitloop && (p.target == 0x81fc0 || p.target == pc_after) && !(Off() & 0x8000);
 			if (!idle_native && !p.reg_jump && waitloop && WaitLoopMaySkip(p.target, pc_after))
 			{
 				StorePC(pc_after); // the idle-loop check measures from here
