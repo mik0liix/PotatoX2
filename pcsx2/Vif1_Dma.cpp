@@ -8,8 +8,10 @@
 #include "VUmicro.h"
 #include "Vif_Dma.h"
 #include "Vif_Dynarec.h"
+#include "Counters.h"
 
 u32 g_vif1Cycles = 0;
+extern bool g_vif1Early; // Vif_Transfer.cpp: vif1Interrupt walks a chain on ahead of its time
 
 __fi void vif1FLUSH()
 {
@@ -281,13 +283,57 @@ __fi void vif1VUFinish()
 extern EE_intProcessStatus eeRunInterruptScan; // R5900.cpp
 static __fi bool vif1StepAgain()
 {
-	return !(g_vifoff & 8) && g_vif1Cycles < 4 && eeRunInterruptScan != INT_NOT_RUNNING &&
+	return !(g_vifoff & 8) && !g_vif1Early && g_vif1Cycles < 4 && eeRunInterruptScan != INT_NOT_RUNNING &&
 		!(cpuRegs.dmastall & (1 << DMAC_VIF1)) && !(cpuRegs.interrupt & ~(1u << DMAC_VIF1)) && !CHECK_EETIMINGHACK;
 }
 
+// vifoff bit 512 off: a VIF1 DMA chain walked on in one event. Where a step
+// would ask for the next one some cycles later, the next one is done now
+// instead, as long as the EE could not tell: nothing else is due before it (no
+// other EE event pending, no counter event), and it can raise nothing the EE
+// sees (it is not the end of the DMA, no IRQ or stall is pending; a code in
+// it that reaches the GIF or is unknown stops it there, g_vif1Early in
+// Vif_Transfer.cpp, so that code comes at its own time). Its time is kept:
+// what it schedules is moved on by the cycles walked (Vif1Walk), so the
+// events after the walk fall where they would have.
+static __fi bool vif1WalkOn(u32 walked, u32 next)
+{
+	return !(g_vifoff & 512) && THREAD_VU1 && walked + next < 0x100000 &&
+		eeRunInterruptScan != INT_NOT_RUNNING && !CHECK_EETIMINGHACK && cpuRegs.interrupt == 0 &&
+		!(cpuRegs.dmastall & (1 << DMAC_VIF1)) &&
+		static_cast<s64>(nextStartCounter + nextDeltaCounter - (cpuRegs.cycle + walked + next)) > 0 &&
+		((vif1.inprogress & 1) || !vif1.done) && vif1ch.chcr.STR && vif1ch.chcr.DIR &&
+		vif1.dmamode != VIF_NORMAL_TO_MEM_MODE && !vif1.waitforvu && !vif1.irq && !vif1.vifstalled.enabled &&
+		!vif1Regs.stat.VGW && !vif1Regs.stat.test(VIF1_STAT_VSS | VIF1_STAT_VIS | VIF1_STAT_VFS) &&
+		gifRegs.stat.APATH != 2 && dmacRegs.ctrl.MFD != MFD_VIF1 && dmacRegs.ctrl.STD != STD_VIF1 &&
+		dmacRegs.ctrl.DMAE;
+}
+
+// The cycles walked on in this vif1Interrupt call. At the end, what the last
+// step scheduled (the walk only goes on with nothing else pending, so every
+// pending event is its) is moved on by them.
+struct Vif1Walk
+{
+	u32 walked = 0;
+	~Vif1Walk()
+	{
+		g_vif1Early = false;
+		if (!walked)
+			return;
+		for (u32 pend = cpuRegs.interrupt; pend; pend &= pend - 1)
+		{
+			const int i = std::countr_zero(pend);
+			cpuRegs.sCycle[i] += walked;
+			cpuSetNextEvent(cpuRegs.sCycle[i], cpuRegs.eCycle[i]);
+		}
+	}
+};
+
 __fi void vif1Interrupt()
 {
+	Vif1Walk walk;
 again:
+	g_vif1Early = walk.walked != 0;
 	VIF_LOG("vif1Interrupt: %8.8llx chcr %x, done %x, qwc %x", cpuRegs.cycle, vif1ch.chcr._u32, vif1.done, vif1ch.qwc);
 
 	g_vif1Cycles = 0;
@@ -417,6 +463,11 @@ again:
 			}
 			else if (vif1StepAgain())
 				goto again;
+			else if (vif1WalkOn(walk.walked, g_vif1Cycles))
+			{
+				walk.walked += g_vif1Cycles >= 4 ? g_vif1Cycles : 0; // under 4, dropped as vif1StepAgain does
+				goto again;
+			}
 			else
 				CPU_INT(DMAC_VIF1, g_vif1Cycles);
 		}
@@ -447,6 +498,11 @@ again:
 			}
 			else if (vif1StepAgain())
 				goto again;
+			else if (vif1WalkOn(walk.walked, g_vif1Cycles))
+			{
+				walk.walked += g_vif1Cycles >= 4 ? g_vif1Cycles : 0; // under 4, dropped as vif1StepAgain does
+				goto again;
+			}
 			else
 				CPU_INT(DMAC_VIF1, g_vif1Cycles);
 		}

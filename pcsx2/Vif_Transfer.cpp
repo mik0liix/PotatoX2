@@ -17,7 +17,9 @@
 // 8 a DMA chain's next step in the same vif1Interrupt call when nothing else
 // is pending, 16 the unpack packet written to the MTVU queue in one go,
 // 32 a VU1 program start not held back to the end of the transfer, 128 an
-// UNPACK whose data is all in the packet in one step (vif1UnpackWhole).
+// UNPACK whose data is all in the packet in one step (vif1UnpackWhole),
+// 256 the express decoder (vif1Express), 512 a DMA chain walked on in one
+// event (vif1Interrupt, Vif1_Dma.cpp).
 #include <cstdio>
 #include <cstdlib>
 #ifdef __ANDROID__
@@ -140,6 +142,196 @@ static __fi bool vif1UnpackWhole(u32*& data, u32& pSize)
 	return true;
 }
 
+// Set while vif1Interrupt walks a DMA chain on ahead of its time (vifoff bit
+// 512): a code the EE could see the effect of then (one that reaches the GIF,
+// or an unknown one) stops the transfer before it, as a VIF stall would, so it
+// is done when the next step comes at its own time.
+bool g_vif1Early = false;
+static __fi bool vif1EarlyUnsafe(u32 w)
+{
+	const u32 c = (w >> 24) & 0x7f;
+	if (c >= 0x60)
+		return vifCmdHandler[1][c] != vifCmdHandler[1][0x6c];
+	switch (c)
+	{
+		case 0x00: case 0x01: case 0x02: case 0x03: case 0x04: case 0x05: case 0x07: // register codes
+		case 0x10: case 0x11: case 0x13: // FLUSHE, FLUSH, FLUSHA: they read the GIF, which waits on events
+		case 0x14: case 0x17: // MSCAL, MSCNT
+		case 0x20: case 0x30: case 0x31: // STMASK, STROW, STCOL
+		case 0x4a: // MPG
+			return false;
+		default: // MSKPATH3, MSCALF, DIRECT, DIRECTHL, unknown codes
+			return true;
+	}
+}
+
+// vifoff bit 256 off: the VIF1 express decoder. Under MTVU, it does the codes
+// of a packet that only set registers, start VU1 programs, set ROW/COL or
+// unpack data that is all in the packet, with what it works on held in locals
+// (the general loop reads its data pointer and state from memory again after
+// every store). Each code has the effect its handler's passes have in that
+// case, in the same order with the VU thread; it stops at the first code it
+// does not take (an interrupt bit, a code that can wait or stall, data that
+// goes on in the next packet), which the general loop then does.
+// True: it took at least one code.
+static __ri bool vif1Express(u32*& data_ref, u32& size_ref)
+{
+	vifStruct& vif = vif1;
+	VIFregisters& regs = vif1Regs;
+	const bool mii = regs.err.MII;
+	if (!mii && vif.irq && !CHECK_VIF1STALLHACK)
+		return false; // the general loop ends the transfer here
+	const u32* p = data_ref;
+	u32 n = size_ref;
+	const u32* const start = p;
+	while (n)
+	{
+		const u32 w = p[0];
+		if (!mii && (w >> 31))
+			break; // interrupt bit: the general loop
+		const u32 c = (w >> 24) & 0x7f;
+		switch (c)
+		{
+			case 0x00: // NOP
+				if (n > 1 && ((p[1] >> 24) & 0x7f) == 0x6 && (p[1] & 0x1))
+					goto out; // MSKPATH3 next: the NOP stalls the transfer
+				regs.code = w;
+				if (vif.queued_program)
+					vifExecQueue(1);
+				break;
+			case 0x01: // STCYCL
+				regs.code = w;
+				regs.cycle.cl = static_cast<u8>(w);
+				regs.cycle.wl = static_cast<u8>(w >> 8);
+				break;
+			case 0x02: // OFFSET
+				regs.code = w;
+				regs.stat.DBF = false;
+				regs.ofst = w & 0x3ff;
+				regs.tops = regs.base;
+				break;
+			case 0x03: // BASE
+				regs.code = w;
+				regs.base = w & 0x3ff;
+				break;
+			case 0x04: // ITOP
+				regs.code = w;
+				regs.itops = w & 0x3ff;
+				break;
+			case 0x05: // STMOD
+				regs.code = w;
+				regs.mode = w & 0x3;
+				break;
+			case 0x07: // MARK
+				regs.code = w;
+				regs.mark = static_cast<u16>(w);
+				regs.stat.MRK = true;
+				break;
+			case 0x14: // MSCAL
+			case 0x17: // MSCNT
+			{
+				if (vif.waitforvu || regs.itops > 0x3ffu)
+					goto out;
+				regs.code = w;
+				// vifFlush: a queued program first, then VU1 must be idle
+				if (vif.queued_program)
+					vifExecQueue(1);
+				if (VU0.VI[REG_VPU_STAT].UL & 0x500)
+					goto out; // the general handler waits for VU1 (its flush finds nothing left to start)
+				// vuExecMicro under MTVU: queued, started later
+				regs.itop = regs.itops;
+				regs.top = regs.tops & 0x3ff;
+				if (regs.stat.DBF)
+				{
+					regs.tops = regs.base;
+					regs.stat.DBF = false;
+				}
+				else
+				{
+					regs.tops = regs.base + regs.ofst;
+					regs.stat.DBF = true;
+				}
+				vif.queued_program = true;
+				vif.queued_pc = (c == 0x17) ? ~0u : (w & 0x7ffu);
+				vif.unpackcalls = 0;
+				vif.queued_gif_wait = false;
+				if (n > 1 && ((p[1] >> 24) & 0x60) == 0x60) // an UNPACK right after
+					vifExecQueue(1);
+				break;
+			}
+			case 0x30: // STROW
+			case 0x31: // STCOL
+			{
+				if (n < 5)
+					goto out;
+				regs.code = w;
+				u128& dst = (c == 0x30) ? vif.MaskRow : vif.MaskCol;
+				std::memcpy(&dst, p + 1, 16);
+				vif.tag.addr = 4;
+				vif.tag.size = 0;
+				if (c == 0x30)
+					vu1Thread.WriteRow(vif);
+				else
+					vu1Thread.WriteCol(vif);
+				p += 5;
+				n -= 5;
+				continue;
+			}
+			default:
+			{
+				if (c < 0x60 || vifCmdHandler[1][c] != vifCmdHandler[1][0x6c] || nVif[1].bSize)
+					goto out;
+				// UNPACK whose data is all here: vifUnpackSetup, nVifUnpack, VU_Thread::VifUnpack
+				u32 num = (w >> 16) & 0xff;
+				if (num == 0)
+					num = 256;
+				const u32 gsize = nVifT[c & 0x0f];
+				const u32 cl = regs.cycle.cl;
+				const u32 wl = regs.cycle.wl ? regs.cycle.wl : 256;
+				u32 size;
+				if (wl <= cl)
+					size = (num * gsize + 3) / 4;
+				else
+				{
+					const u32 k = cl * (num / wl) + std::min(num % wl, cl);
+					size = (k * gsize + 3) >> 2;
+				}
+				if (size == 0 || size + 1 > n)
+					goto out;
+				regs.code = w;
+				if (++vif.unpackcalls > 3 && vif.queued_program)
+					vifExecQueue(1);
+				vif.usn = (w >> 14) & 0x01;
+				regs.num = num;
+				vif.tag.size = size;
+				u32 addr = w;
+				if ((addr >> 15) & 1)
+					addr += regs.tops;
+				vif.tag.addr = (addr << 4) & 0x3ff0;
+				vif.cl = 0;
+				vif.cmd = w >> 24;
+				vif.tag.cmd = vif.cmd;
+				vif.pass = 1;
+				vif.start_aligned = 4 - ((n - 1) & 0x3);
+				vu1Thread.VifUnpack(vif, regs, reinterpret_cast<const u8*>(p + 1), size * 4);
+				vif.pass = 0;
+				vif.tag.size = 0;
+				vif.cmd = 0;
+				regs.num = 0;
+				p += 1 + size;
+				n -= 1 + size;
+				continue;
+			}
+		}
+		p++;
+		n--;
+	}
+out:
+	data_ref = const_cast<u32*>(p);
+	size_ref = n;
+	return p != start;
+}
+
 // Interprets packet
 _vifT void vifTransferLoop(u32* &data) {
 	vifStruct& vifX = GetVifX;
@@ -151,7 +343,18 @@ _vifT void vifTransferLoop(u32* &data) {
 	vifXRegs.stat.VPS |= VPS_TRANSFERRING;
 	vifXRegs.stat.ER1  = false;
 	//VIF_LOG("Starting VIF%d loop, pSize = %x, stalled = %x", idx, pSize, vifX.vifstalled.enabled );
+	const bool express = idx && THREAD_VU1 && !(g_vifoff & 256);
 	while (pSize > 0 && !vifX.vifstalled.enabled) {
+
+		if (express && !vifX.cmd && vif1Express(data, pSize))
+			continue;
+
+		if (idx && g_vif1Early && vif1EarlyUnsafe(vifX.cmd ? (static_cast<u32>(vifX.cmd) << 24) : data[0]))
+		{
+			vifX.vifstalled.enabled = VifStallEnable(vif1ch);
+			vifX.vifstalled.value = VIF_TIMING_BREAK;
+			break;
+		}
 
 		if(!vifX.cmd) { // Get new VifCode
 
@@ -198,7 +401,9 @@ _vifT void vifTransferLoop(u32* &data) {
 			continue;
 		}
 		if (idx)
+		{
 			vu1Thread.FlushDeferred(); // the other codes may wait on the GS or the VU thread: what is queued goes first
+		}
 		ret = vifCmdHandler[idx][vifX.cmd & 0x7f](vifX.pass, data);
 		data   += ret;
 		pSize  -= ret;
