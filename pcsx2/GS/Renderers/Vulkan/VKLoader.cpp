@@ -222,6 +222,38 @@ bool Vulkan::LoadVulkanLibrary(Error* error)
 		return false;
 	}
 #else
+	// PC polygon (qemu-user): ARMSX2_VK_ICD=<path to an ICD .so> opens that driver
+	// directly, with no Vulkan loader: the global entry points come from its
+	// vk_icdGetInstanceProcAddr. Never set on a device.
+	if (const char* icd = getenv("ARMSX2_VK_ICD"); icd && *icd)
+	{
+		if (!s_vulkan_library.Open(icd, error))
+			return false;
+		PFN_vkGetInstanceProcAddr icd_gipa = nullptr;
+		if (!s_vulkan_library.GetSymbol("vk_icdGetInstanceProcAddr", &icd_gipa))
+		{
+			Error::SetStringView(error, "ARMSX2_VK_ICD: no vk_icdGetInstanceProcAddr");
+			s_vulkan_library.Close();
+			return false;
+		}
+		bool icd_missing = false;
+#define VULKAN_MODULE_ENTRY_POINT(name, required) \
+	name = reinterpret_cast<decltype(name)>(icd_gipa(VK_NULL_HANDLE, #name)); \
+	if (!name && required && std::strcmp(#name, "vkDestroyInstance") != 0) \
+		icd_missing = true;
+#include "VKEntryPoints.inl"
+#undef VULKAN_MODULE_ENTRY_POINT
+		vkGetInstanceProcAddr = icd_gipa;
+		if (icd_missing)
+		{
+			Error::SetStringView(error, "ARMSX2_VK_ICD: a required global entry point is missing");
+			ResetVulkanLibraryFunctionPointers();
+			s_vulkan_library.Close();
+			return false;
+		}
+		Console.WriteLn("VKLoader: ICD %s opened directly (polygon)", icd);
+		return true;
+	}
 #if defined(ARMSX2_USE_ADRENOTOOLS)
 	// User-picked custom driver (e.g. Mesa Turnip from K11MCH1/AdrenoToolsDrivers)
 	// takes priority.
@@ -325,6 +357,9 @@ void Vulkan::UnloadVulkanLibrary()
 bool Vulkan::LoadVulkanInstanceFunctions(VkInstance instance, WindowInfo::Type wsi)
 {
 	bool required_functions_missing = false;
+	// ARMSX2_VK_ICD: an ICD answers vkDestroyInstance only for an instance.
+	if (!vkDestroyInstance)
+		vkDestroyInstance = reinterpret_cast<PFN_vkDestroyInstance>(vkGetInstanceProcAddr(instance, "vkDestroyInstance"));
 	auto LoadFunction = [&required_functions_missing, instance](PFN_vkVoidFunction* func_ptr, const char* name, bool is_required) {
 		*func_ptr = vkGetInstanceProcAddr(instance, name);
 		if (!(*func_ptr) && is_required)

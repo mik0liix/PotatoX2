@@ -6408,7 +6408,24 @@ void GSDeviceVK::IASetVertexBuffer(const void* vertex, size_t stride, size_t cou
 	// copy uses two ldp/stp pairs -- which looked like the reason writing 800 KiB of vertices costs
 	// a third of the MQ65's GS thread. It is not: swapping it for memcpy moved nothing on any title
 	// on either device, base or cached (rung T1, 2026-09-03). The memory type was the whole story.
-	GSVector4i::storent(m_vertex_stream_buffer.GetCurrentHostPointer(), vertex, count * stride);
+	// Work, though: the pair stores move 8 bytes each, fifteen instructions per 64 bytes, where the library copy
+	// moves 64 bytes in about six. Same bytes, same memory; DEBUG_ARMSX2_VTXCOPY=0 / debug.armsx2.vtxcopy 0 puts
+	// the old loop back.
+	static const bool s_plain_copy = [] {
+		const char* e = std::getenv("DEBUG_ARMSX2_VTXCOPY");
+		if (e)
+			return std::atoi(e) != 0;
+#ifdef __ANDROID__
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.vtxcopy", v) > 0)
+			return std::atoi(v) != 0;
+#endif
+		return true;
+	}();
+	if (s_plain_copy)
+		std::memcpy(m_vertex_stream_buffer.GetCurrentHostPointer(), vertex, count * stride);
+	else
+		GSVector4i::storent(m_vertex_stream_buffer.GetCurrentHostPointer(), vertex, count * stride);
 	m_vertex_stream_buffer.CommitMemory(size);
 }
 

@@ -6,6 +6,10 @@
 #include "GSRendererHW.h"
 #include "GS/GSState.h"
 #include "GS/GSGL.h"
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
+#include <cstdlib>
 #include "GS/GSPerfMon.h"
 #include "GS/GSUtil.h"
 #include "GS/GSBlockId.h"
@@ -202,7 +206,7 @@ GSTextureCache::BlockHashCache& GSTextureCache::SyncBlockHashCache(GSLocalMemory
 
 u64 GSTextureCache::BlockHash(GSLocalMemory& mem, u32 block)
 {
-	if (!m_held.empty() && &mem == &g_gs_renderer->m_mem)
+	if (HasHeldPages() && &mem == &g_gs_renderer->m_mem)
 		MaterialiseHeldBlocks(&block, 1);
 	BlockHashCache& cache = SyncBlockHashCache(mem);
 	block %= GS_MAX_BLOCKS;
@@ -213,7 +217,7 @@ u64 GSTextureCache::BlockHash(GSLocalMemory& mem, u32 block)
 
 bool GSTextureCache::BlockHashesMatch(GSLocalMemory& mem, const u32* blocks, const u64* hashes, u32 count)
 {
-	if (!m_held.empty() && &mem == &g_gs_renderer->m_mem)
+	if (HasHeldPages() && &mem == &g_gs_renderer->m_mem)
 		MaterialiseHeldBlocks(blocks, count);
 	BlockHashCache& cache = SyncBlockHashCache(mem);
 	u64* const hash = cache.hash.get();
@@ -425,6 +429,23 @@ bool GSTextureCache::FullRectDirty(Target* target)
 	return FullRectDirty(target, GSUtil::GetChannelMask(target->m_TEX0.PSM));
 }
 
+// Off bits of the GS Back small cuts: DEBUG_ARMSX2_GSBOFF=<bits> / debug.armsx2.gsboff <bits>. 1: the source walks of
+// unused; 2: ReindexTarget walks the whole old and new ranges.
+static u32 GsbOff()
+{
+	static const u32 bits = [] {
+		if (const char* e = std::getenv("DEBUG_ARMSX2_GSBOFF"))
+			return static_cast<u32>(std::strtoul(e, nullptr, 0));
+#ifdef __ANDROID__
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.gsboff", v) > 0)
+			return static_cast<u32>(std::strtoul(v, nullptr, 0));
+#endif
+		return 0u;
+	}();
+	return bits;
+}
+
 namespace
 {
 	constexpr u32 INDEX_PAGES = 2 * GS_MAX_PAGES;
@@ -457,6 +478,25 @@ void GSTextureCache::ReindexTarget(Target* t)
 	// Pages the old range had and the new one has not lose one; pages the new one has and the old had not gain one.
 	const bool was = t->m_indexed;
 	const u32 olo = t->m_index_lo, ohi = t->m_index_hi;
+	if (was && !(GsbOff() & 2))
+	{
+		// Only the pages in one range and not the other: a range that grows or shrinks by a page costs a page.
+		const auto step = [](u32 a, u32 b, int d) {
+			for (u32 p = a; p <= b; p++)
+				IndexStep(p, d);
+		};
+		if (olo < lo)
+			step(olo, std::min(ohi, lo - 1), -1);
+		if (ohi > hi)
+			step(std::max(olo, hi + 1), ohi, -1);
+		if (lo < olo)
+			step(lo, std::min(hi, olo - 1), +1);
+		if (hi > ohi)
+			step(std::max(lo, ohi + 1), hi, +1);
+		t->m_index_lo = static_cast<u16>(lo);
+		t->m_index_hi = static_cast<u16>(hi);
+		return;
+	}
 	if (was)
 	{
 		for (u32 p = olo; p <= ohi; p++)
@@ -6394,6 +6434,25 @@ void GSTextureCache::HoldPages(Target* t, GSTexture* words, u32 bp, u32 bw, cons
 	m_held_stats.held++;
 }
 
+// The block range a rectangle's pages span, for the quick test that a rectangle misses every held page. Taken from
+// the base rounded down to a page: then the top-left pixel lies in the lowest page the rectangle touches and the
+// bottom-right one in the highest, whatever the format orders blocks inside a page (PSMCT16S and the depth formats
+// do it another way, so neither pixel's block is the lowest or highest one). The base's own offset into its page
+// moves every block up by less than a page. GetStartBlockAddress / GetEndBlockAddress do not give this: with a base
+// off a page boundary the top-left pixel can lie a page past the rectangle's first page, and a page-aligned
+// rectangle's end is rounded to a page boundary that the offset has moved.
+static u32 HeldRangeLo(u32 bp, u32 bw, u32 psm, const GSVector4i& r)
+{
+	const u32 base = bp & ~(GS_BLOCKS_PER_PAGE - 1);
+	return GSOffset(GSLocalMemory::m_psm[psm].info, base, bw, psm).bnNoWrap(r.x, r.y) & ~(GS_BLOCKS_PER_PAGE - 1);
+}
+static u32 HeldRangeHi(u32 bp, u32 bw, u32 psm, const GSVector4i& r)
+{
+	const u32 base = bp & ~(GS_BLOCKS_PER_PAGE - 1);
+	const u32 end = GSOffset(GSLocalMemory::m_psm[psm].info, base, bw, psm).bnNoWrap(r.z - 1, r.w - 1); // may pass the end of memory
+	return (end | (GS_BLOCKS_PER_PAGE - 1)) + ((bp & (GS_BLOCKS_PER_PAGE - 1)) ? GS_BLOCKS_PER_PAGE : 0);
+}
+
 void GSTextureCache::RebuildHeldPages()
 {
 	m_held_pages = {};
@@ -6402,8 +6461,20 @@ void GSTextureCache::RebuildHeldPages()
 	for (const HeldWords& h : m_held)
 	{
 		AddPages(m_held_pages, h.bp, h.bw, PSMZ24, h.rect);
-		m_held_block_lo = std::min(m_held_block_lo, GSLocalMemory::GetStartBlockAddress(h.bp, h.bw, PSMZ24, h.rect));
-		m_held_block_hi = std::max(m_held_block_hi, GSLocalMemory::GetUnwrappedEndBlockAddress(h.bp, h.bw, PSMZ24, h.rect));
+		m_held_block_lo = std::min(m_held_block_lo, HeldRangeLo(h.bp, h.bw, PSMZ24, h.rect));
+		m_held_block_hi = std::max(m_held_block_hi, HeldRangeHi(h.bp, h.bw, PSMZ24, h.rect));
+	}
+	m_fills_pending = 0;
+	for (const FillOp& f : m_fill)
+	{
+		if (!f.valid)
+			continue;
+		m_fills_pending++;
+		for (size_t i = 0; i < m_held_pages.size(); i++)
+			m_held_pages[i] |= f.pages[i];
+		const u32 last = f.first_page + (f.rows - 1) * f.stride + f.pages_wide; // unwrapped
+		m_held_block_lo = std::min(m_held_block_lo, f.first_page * GS_BLOCKS_PER_PAGE);
+		m_held_block_hi = std::max(m_held_block_hi, last * GS_BLOCKS_PER_PAGE - 1);
 	}
 }
 
@@ -6438,6 +6509,8 @@ void GSTextureCache::DropHold(size_t i)
 
 void GSTextureCache::DropAllHeld()
 {
+	// A fill is local memory's own bytes, not a device object: it goes in, whatever happens to the device.
+	MaterialiseAllFills();
 	while (!m_held.empty())
 		DropHold(m_held.size() - 1);
 }
@@ -6492,8 +6565,8 @@ bool GSTextureCache::AnyHeldPage(u32 bp, u32 bw, u32 psm, const GSVector4i& r) c
 	// Every block of a held page is held, so a block range that misses the held ones misses their pages too.
 	// This is what most callers get (a texture lookup per draw while a hold lasts); a range that wraps the
 	// end of memory goes on to the page walk.
-	const u32 lo = GSLocalMemory::GetStartBlockAddress(bp, bw, psm, r);
-	const u32 hi = GSLocalMemory::GetUnwrappedEndBlockAddress(bp, bw, psm, r);
+	const u32 lo = HeldRangeLo(bp, bw, psm, r);
+	const u32 hi = HeldRangeHi(bp, bw, psm, r);
 	if (hi < GS_MAX_BLOCKS && m_held_block_hi < GS_MAX_BLOCKS && (hi < m_held_block_lo || lo > m_held_block_hi))
 		return false;
 	bool hit = false;
@@ -6507,11 +6580,12 @@ bool GSTextureCache::AnyHeldPage(u32 bp, u32 bw, u32 psm, const GSVector4i& r) c
 
 void GSTextureCache::MaterialiseHeldPages(u32 bp, u32 bw, u32 psm, const GSVector4i& r)
 {
-	if (m_held.empty() || !AnyHeldPage(bp, bw, psm, r))
+	if (!HasHeldPages() || !AnyHeldPage(bp, bw, psm, r))
 		return;
 
 	PageBits asked = {};
 	AddPages(asked, bp, bw, psm, r);
+	MaterialiseFillsMeeting(asked);
 	for (size_t i = 0; i < m_held.size();)
 	{
 		PageBits held = {};
@@ -6525,7 +6599,7 @@ void GSTextureCache::MaterialiseHeldPages(u32 bp, u32 bw, u32 psm, const GSVecto
 
 void GSTextureCache::MaterialiseHeldBlocks(const u32* blocks, u32 count)
 {
-	if (m_held.empty())
+	if (!HasHeldPages())
 		return;
 
 	PageBits asked = {};
@@ -6542,6 +6616,7 @@ void GSTextureCache::MaterialiseHeldBlocks(const u32* blocks, u32 count)
 	if (!any)
 		return;
 
+	MaterialiseFillsMeeting(asked);
 	for (size_t i = 0; i < m_held.size();)
 	{
 		PageBits held = {};
@@ -6555,7 +6630,7 @@ void GSTextureCache::MaterialiseHeldBlocks(const u32* blocks, u32 count)
 
 void GSTextureCache::MaterialiseHeldTexture(const GIFRegTEX0& TEX0, const GSVector2i* lod)
 {
-	if (m_held.empty())
+	if (!HasHeldPages())
 		return;
 
 	const auto level = [this](const GIFRegTEX0& L) {
@@ -6564,20 +6639,204 @@ void GSTextureCache::MaterialiseHeldTexture(const GIFRegTEX0& TEX0, const GSVect
 	level(TEX0);
 	if (lod)
 	{
-		for (int i = lod->x + 1; i <= lod->y && !m_held.empty(); i++)
+		for (int i = lod->x + 1; i <= lod->y && HasHeldPages(); i++)
 			level(g_gs_renderer->GetTex0Layer(i));
 	}
 }
 
+void GSTextureCache::DeferFill(u32 first_page, u32 rows, u32 pages_wide, u32 stride, u32 mask, u32 color)
+{
+	FillOp f;
+	f.valid = true;
+	f.first_page = first_page % GS_MAX_PAGES;
+	f.rows = rows;
+	f.pages_wide = pages_wide;
+	f.stride = stride;
+	f.mask = mask;
+	f.color = color; // bits under the mask too: a 16-bit clear from the origin ORs them in
+	for (u32 row = 0; row < rows; row++)
+	{
+		const u32 page = f.first_page + row * stride;
+		for (u32 i = 0; i < pages_wide; i++)
+		{
+			const u32 p = (page + i) % GS_MAX_PAGES;
+			f.pages[p >> 6] |= u64(1) << (p & 63);
+		}
+	}
+	m_fill_stats.deferred++;
+	for (FillOp& p : m_fill)
+	{
+		if (p.valid && p.SameRows(f))
+		{
+			p.color = (p.color & f.mask) | f.color;
+			p.mask &= f.mask;
+			m_fill_stats.composed++;
+			return;
+		}
+	}
+	// A pending fill sharing a page with this one goes in first, which keeps the two in order.
+	MaterialiseFillsMeeting(f.pages);
+	u32 slot = FILL_SLOTS;
+	for (u32 i = 0; i < FILL_SLOTS && slot == FILL_SLOTS; i++)
+	{
+		if (!m_fill[i].valid)
+			slot = i;
+	}
+	if (slot == FILL_SLOTS)
+	{
+		slot = m_fill_next;
+		m_fill_next = (m_fill_next + 1) % FILL_SLOTS;
+		MaterialiseFill(slot);
+	}
+	m_fill[slot] = f;
+	RebuildHeldPages();
+}
+
+u64 GSTextureCache::LogicalMemoryHash(const GSLocalMemory& mem) const
+{
+	const size_t size = static_cast<size_t>(GS_MAX_PAGES) * GS_PAGE_SIZE;
+	std::vector<u32> c(size / 4);
+	std::memcpy(c.data(), mem.vm8(), size);
+	for (const FillOp& f : m_fill)
+	{
+		if (!f.valid)
+			continue;
+		for (u32 row = 0; row < f.rows; row++)
+		{
+			const size_t start = static_cast<size_t>((f.first_page + row * f.stride) % GS_MAX_PAGES) * GS_PAGE_SIZE / 4;
+			for (size_t k = 0; k < static_cast<size_t>(f.pages_wide) * GS_PAGE_SIZE / 4; k++)
+			{
+				u32& w = c[(start + k) % (size / 4)];
+				w = (w & f.mask) | f.color;
+			}
+		}
+	}
+	return GSXXH3_64bits(c.data(), size);
+}
+
+void GSTextureCache::MaterialiseFillsMeeting(const std::array<u64, GS_MAX_PAGES / 64>& pages)
+{
+	if (!m_fills_pending)
+		return;
+	for (u32 i = 0; i < FILL_SLOTS; i++)
+	{
+		if (m_fill[i].valid && PagesMeet(pages, m_fill[i].pages))
+			MaterialiseFill(i);
+	}
+}
+
+void GSTextureCache::MaterialiseAllFills()
+{
+	for (u32 i = 0; i < FILL_SLOTS && m_fills_pending; i++)
+		MaterialiseFill(i);
+}
+
+void GSTextureCache::MaterialiseFill(u32 slot)
+{
+	if (!m_fill[slot].valid)
+		return;
+	const FillOp f = m_fill[slot];
+	m_fill[slot].valid = false;
+	RebuildHeldPages();
+
+	GSLocalMemory& mem = g_gs_renderer->m_mem;
+	// The pages hold what the same fill left there, and nothing stored to them since: (w & m) | c is idempotent.
+	for (const FillDone& d : m_fill_done)
+	{
+		if (!d.op.valid || !d.op.SameRows(f) || d.op.mask != f.mask || d.op.color != f.color || d.mem != mem.Id())
+			continue;
+		bool untouched = true;
+		for (u32 p = 0; p < GS_MAX_PAGES && untouched; p++)
+			untouched = !((f.pages[p >> 6] >> (p & 63)) & 1) || mem.PageStamp(p) <= d.seq;
+		if (untouched)
+		{
+			m_fill_stats.unchanged++;
+			return;
+		}
+	}
+
+	const GSVector4i vmask(f.mask);
+	const GSVector4i vcolor(f.color);
+	const u32 vectors = f.pages_wide * GS_PAGE_SIZE / sizeof(GSVector4i);
+	for (u32 row = 0; row < f.rows; row++)
+	{
+		const u32 page = (f.first_page + row * f.stride) % GS_MAX_PAGES;
+		mem.MarkPageRangeWritten(page, f.pages_wide);
+		// Through the wrapped mapping, like the clear it stands for: a row may run past the last page.
+		GSVector4i* ptr = reinterpret_cast<GSVector4i*>(mem.vm8() + page * GS_PAGE_SIZE);
+		GSVector4i* const end = ptr + vectors;
+		if (!f.mask)
+		{
+			while (ptr != end)
+				*(ptr++) = vcolor;
+		}
+		else if (f.color & f.mask)
+		{
+			while (ptr != end)
+			{
+				*ptr = (*ptr & vmask) | vcolor;
+				ptr++;
+			}
+		}
+		else
+		{
+#if defined(__clang__)
+#pragma clang loop unroll_count(4)
+#endif
+			while (ptr != end)
+			{
+#if (defined(__clang__) || defined(__GNUC__)) && defined(__aarch64__)
+				int32x4_t v = ptr->v4s;
+				__asm__("bif %0.16b, %1.16b, %2.16b" : "+w"(v) : "w"(vcolor.v4s), "w"(vmask.v4s));
+				*(ptr++) = GSVector4i(v);
+#else
+				*ptr = (*ptr & vmask) | vcolor;
+				ptr++;
+#endif
+			}
+		}
+	}
+	if (!f.mask)
+	{
+		for (u32 row = 0; row < f.rows; row++)
+			NoteBlocksFilled(mem, (f.first_page + row * f.stride) % GS_MAX_PAGES, f.pages_wide, f.color);
+	}
+	// The same rows' older record is stale now; this one takes its place, or the oldest's.
+	u32 done = FILL_SLOTS;
+	for (u32 i = 0; i < FILL_SLOTS && done == FILL_SLOTS; i++)
+	{
+		if (m_fill_done[i].op.valid && m_fill_done[i].op.SameRows(f))
+			done = i;
+	}
+	if (done == FILL_SLOTS)
+	{
+		done = m_fill_done_next;
+		m_fill_done_next = (m_fill_done_next + 1) % FILL_SLOTS;
+	}
+	m_fill_done[done].op = f;
+	m_fill_done[done].seq = mem.WriteSeq();
+	m_fill_done[done].mem = mem.Id();
+	m_fill_stats.materialised++;
+}
+
 void GSTextureCache::MaterialiseAllHeld()
 {
+	MaterialiseAllFills();
 	while (!m_held.empty())
 		MaterialiseHold(m_held.size() - 1);
 }
 
-void GSTextureCache::BeforeLocalMemoryWrite(const GSOffset& off, const GSVector4i& r, bool all_low_24)
+void GSTextureCache::BeforeLocalMemoryWrite(const GSOffset& off, const GSVector4i& r, bool all_low_24, bool keep_fill)
 {
-	if (m_held.empty() || !AnyHeldPage(off.bp(), off.bw(), off.psm(), r))
+	if (!HasHeldPages() || !AnyHeldPage(off.bp(), off.bw(), off.psm(), r))
+		return;
+	if (m_fills_pending && !keep_fill)
+	{
+		PageBits written = {};
+		AddPages(written, off.bp(), off.bw(), off.psm(), r);
+		MaterialiseFillsMeeting(written);
+	}
+	if (m_held.empty())
 		return;
 
 	// Every 32-bit format has the same 64x32 page, so a rectangle of one that contains a whole-page held

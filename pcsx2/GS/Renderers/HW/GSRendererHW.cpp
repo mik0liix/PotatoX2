@@ -23,6 +23,7 @@
 #include "GS/Renderers/Common/GSStencilCounter.h"
 #include "GS/GSGL.h"
 #include "GS/GSPerfMon.h"
+#include "GS/GSXXH.h"
 #include "GS/GSUtil.h"
 #include "Host.h"
 #include "common/Console.h"
@@ -180,9 +181,28 @@ void GSRendererHW::UpdateSettings(const Pcsx2Config::GSOptions& old_config)
 
 void GSRendererHW::VSync(u32 field, bool registers_written, bool idle_frame)
 {
+	{
+		static const char* const s_filltest = std::getenv("DEBUG_ARMSX2_FILLTEST");
+		if (s_filltest) [[unlikely]]
+			FillSelfTest(std::atoi(s_filltest)); // does not return
+	}
 	m_row_run.open = false;
 	CopyRunDisarm();
 	BurstMemoEndFrame(idle_frame);
+	{
+		static const bool s_fillstat = std::getenv("DEBUG_ARMSX2_FILLSTAT") != nullptr;
+		static u32 s_fillstat_frames = 0;
+		const bool every = s_fillstat && std::getenv("DEBUG_ARMSX2_FILLSTAT")[0] == '2';
+		if (s_fillstat && g_texture_cache && (++s_fillstat_frames % 50 == 0 || every))
+		{
+			const GSTextureCache::FillStats& fs = g_texture_cache->GetFillStats();
+			if (std::getenv("DEBUG_ARMSX2_FILLSTAT")[0] == '2')
+				Console.WriteLn("MEMHASH frame=%u %016llx", s_fillstat_frames, (unsigned long long)g_texture_cache->LogicalMemoryHash(m_mem));
+			Console.WriteLn("FILLSTAT frames=%u deferred=%llu composed=%llu materialised=%llu unchanged=%llu", s_fillstat_frames,
+				(unsigned long long)fs.deferred, (unsigned long long)fs.composed, (unsigned long long)fs.materialised,
+				(unsigned long long)fs.unchanged);
+		}
+	}
 	m_blend_carry.valid = false;
 
 	if (GSTextureCache::IsHashMemoVerify()) [[unlikely]]
@@ -14456,6 +14476,29 @@ static __fi GSVector4i KeepMaskedBits(const GSVector4i& old, const GSVector4i& m
 #endif
 }
 
+
+// The deferred clear's off bit: DEBUG_ARMSX2_FILLDEFER=0 / debug.armsx2.filldefer 0. -1 until read; FillSelfTest
+// sets it.
+static int s_fill_defer = -1;
+static bool FillDeferOn()
+{
+	if (s_fill_defer < 0)
+	{
+		s_fill_defer = 1;
+		if (const char* e = std::getenv("DEBUG_ARMSX2_FILLDEFER"))
+			s_fill_defer = std::atoi(e) != 0;
+#ifdef __ANDROID__
+		else
+		{
+			char v[PROP_VALUE_MAX] = {};
+			if (__system_property_get("debug.armsx2.filldefer", v) > 0)
+				s_fill_defer = std::atoi(v) != 0;
+		}
+#endif
+	}
+	return s_fill_defer != 0;
+}
+
 // ClearGSLocalMemory: skipped, rerun (pages written since), new
 std::atomic<u64> g_bench_clear_memo[3] = {};
 
@@ -14467,10 +14510,68 @@ void GSRendererHW::ClearGSLocalMemory(const GSOffset& off, const GSVector4i& r, 
 	const u32 psm = (off.psm() == PSMCT32 && m_cached_ctx.FRAME.FBMSK == 0xFF000000u) ? PSMCT24 : off.psm();
 	const int format = GSLocalMemory::m_psm[psm].fmt;
 
+	// Rows of whole pages are held back as a pending fill (GSTextureCache::DeferFill), which composes with the next
+	// fill of the same rows and goes into local memory only when something reads or writes part of those pages.
+	// After a clear every word of such a page is (old & mask) | colour, whatever the format's layout inside the
+	// page, so one 32-bit word operation stands for any 32-, 24- or 16-bit clear: the rectangle may start anywhere
+	// on a page corner; a last row of partial pages goes in at once below. Any game's clears of whole pages qualify;
+	// the rest take the path below, as before.
+	if (FillDeferOn() && g_texture_cache &&
+		(format == GSLocalMemory::PSM_FMT_32 || format == GSLocalMemory::PSM_FMT_24 || format == GSLocalMemory::PSM_FMT_16))
+	{
+		const u32 fbw = m_cached_ctx.FRAME.FBW;
+		const GSVector2i& pgs = GSLocalMemory::m_psm[psm].pgs;
+		const int whole_h = (r.w > r.y) ? ((r.w - r.y) & ~(pgs.y - 1)) : 0;
+		if (r.x >= 0 && r.y >= 0 && r.z > r.x && whole_h > 0 && (r.x & (pgs.x - 1)) == 0 && (r.z & (pgs.x - 1)) == 0 &&
+			(r.y & (pgs.y - 1)) == 0 && static_cast<u32>(r.z / pgs.x) <= fbw && off.bw() == fbw &&
+			(off.bp() & (GS_BLOCKS_PER_PAGE - 1)) == 0)
+		{
+			const u32 drawing_mask = GSLocalMemory::m_psm[psm].depth ? 0x0 : m_cached_ctx.FRAME.FBMSK;
+			u32 mask, color;
+			if (format == GSLocalMemory::PSM_FMT_16)
+			{
+				const auto to16 = [](u32 c) {
+					return ((c >> 16) & 0x8000u) | ((c >> 9) & 0x7C00u) | ((c >> 6) & 0x7E0u) | ((c >> 3) & 0x1Fu);
+				};
+				const u32 m16 = to16(drawing_mask);
+				// What the path below stores: from the origin its page loop ORs the colour in whole, bits under
+				// the mask included; anywhere else its pixel loop leaves those bits out.
+				const u32 c16 = (r.x == 0 && r.y == 0) ? to16(vert_color) : (to16(vert_color) & ~m16);
+				mask = m16 | (m16 << 16);
+				color = c16 | (c16 << 16);
+			}
+			else
+			{
+				mask = (format == GSLocalMemory::PSM_FMT_24) ? (0xff000000u | drawing_mask) : drawing_mask;
+				color = ((format == GSLocalMemory::PSM_FMT_24) ? (vert_color & 0x00ffffffu) : vert_color) & ~mask;
+			}
+			const GSVector4i whole(r.x, r.y, r.z, r.y + whole_h);
+			g_texture_cache->BeforeLocalMemoryWrite(off, whole,
+				GSLocalMemory::m_psm[off.psm()].depth || (m_cached_ctx.FRAME.FBMSK & 0x00FFFFFFu) == 0, true);
+			g_texture_cache->DeferFill(off.bp() / GS_BLOCKS_PER_PAGE + static_cast<u32>(r.y / pgs.y) * fbw +
+			                               static_cast<u32>(r.x / pgs.x),
+				static_cast<u32>(whole_h / pgs.y), static_cast<u32>((r.z - r.x) / pgs.x), fbw, mask, color);
+			if (whole.w < r.w)
+				ClearGSLocalMemoryNow(off, GSVector4i(r.x, whole.w, r.z, r.w), vert_color);
+			return;
+		}
+	}
+	ClearGSLocalMemoryNow(off, r, vert_color);
+}
+
+void GSRendererHW::ClearGSLocalMemoryNow(const GSOffset& off, const GSVector4i& r, u32 vert_color)
+{
+	const u32 psm = (off.psm() == PSMCT32 && m_cached_ctx.FRAME.FBMSK == 0xFF000000u) ? PSMCT24 : off.psm();
+	const int format = GSLocalMemory::m_psm[psm].fmt;
+
 	// Words a moved depth target holds for local memory there (GSTextureCache::MoveColourPagesIntoDepthTarget)
-	// go in first, unless this clear replaces them all.
+	// go in first, unless this clear replaces them all; so does a pending fill on these pages.
 	g_texture_cache->BeforeLocalMemoryWrite(off, r,
 		GSLocalMemory::m_psm[off.psm()].depth || (m_cached_ctx.FRAME.FBMSK & 0x00FFFFFFu) == 0);
+	// The page loop below steps its rows by the cached FRAME.FBW, which can differ from off's width after a width
+	// change: what is held on the pages it stores to goes in first as well.
+	if (m_cached_ctx.FRAME.FBW != off.bw() && m_cached_ctx.FRAME.FBW != 0)
+		g_texture_cache->MaterialiseHeldPages(off.bp(), m_cached_ctx.FRAME.FBW, off.psm(), r);
 
 	// A clear repeated with the same parameters onto pages nobody has written since it last ran stores exactly
 	// what they already hold: every path below writes (old & mask) | fill with no fill bit under the mask, which
@@ -14732,6 +14833,298 @@ void GSRendererHW::ClearGSLocalMemory(const GSOffset& off, const GSVector4i& r, 
 		m.seq = m_mem.WriteSeq();
 		m.valid = true;
 	}
+}
+
+// Self-test of the deferred clear: DEBUG_ARMSX2_FILLTEST=<rounds> runs it at the first VSync, then the process exits
+// (local memory is left random). A round makes a random sequence of clears - every 32-, 24- and 16-bit colour and
+// depth format, masks, colours, rectangles from the origin, on page corners, with a partial last row, unaligned,
+// wider than the buffer, a width other than FBW, a base off a page, buffers that overlap and wrap past the end of
+// memory, more buffers than fill slots, repeats - with reads by pages and by blocks, partial writes and whole flushes
+// between them, and runs it twice from the same random memory: deferral off, then on. After every step local memory
+// as readers see it, and every read, must match byte for byte. DEBUG_ARMSX2_FILLTEST_BREAK=1 leaves the doors out
+// of the reads of the second run, to see the test fail. Exit code 0 when every round matched.
+void GSRendererHW::FillSelfTest(int rounds)
+{
+	struct Rng
+	{
+		u64 s;
+		u32 Next()
+		{
+			s ^= s << 13;
+			s ^= s >> 7;
+			s ^= s << 17;
+			return static_cast<u32>(s >> 16);
+		}
+		u32 Below(u32 n) { return n ? Next() % n : 0; }
+	};
+	enum : u8
+	{
+		OpClear,
+		OpReadPages,
+		OpReadBlocks,
+		OpWrite,
+		OpFlush
+	};
+	struct Op
+	{
+		u8 kind = OpClear;
+		u32 bp = 0, bw = 1, psm = PSMCT32, fbw = 1, fbmsk = 0, color = 0, seed = 0, shape = 0;
+		GSVector4i r = GSVector4i::zero();
+	};
+	static constexpr u32 psms[] = {PSMCT32, PSMCT24, PSMCT16, PSMCT16S, PSMZ32, PSMZ24, PSMZ16, PSMZ16S};
+	static constexpr u32 masks[] = {0u, 0u, 0u, 0xff000000u, 0x00ffffffu, 0xffff00ffu, 0xffffff00u, 0x80000000u,
+		0xffffffffu, 0x7fff7fffu};
+	static const char* const shape_names[] = {"origin", "corner", "partial-row", "unaligned", "wider"};
+	const bool breaks = std::getenv("DEBUG_ARMSX2_FILLTEST_BREAK") != nullptr;
+	const size_t mem_size = static_cast<size_t>(GS_MAX_PAGES) * GS_PAGE_SIZE;
+	const GSTextureCache::FillStats start = g_texture_cache->GetFillStats();
+	u32 failed = 0;
+	u64 n_ops = 0, n_shape[5] = {}, n_16 = 0, n_masked = 0, n_bw = 0, n_offbp = 0;
+	const char* const only = std::getenv("DEBUG_ARMSX2_FILLTEST_ROUND");
+	for (int round = only ? std::atoi(only) : 0; round < (only ? std::atoi(only) + 1 : rounds); round++)
+	{
+		Rng g{0x9E3779B97F4A7C15ull ^ (static_cast<u64>(round + 1) * 0xD1B54A32D192ED03ull)};
+		struct Buffer
+		{
+			u32 page, fbw;
+		};
+		Buffer bufs[6];
+		for (Buffer& b : bufs)
+			b = {g.Below(GS_MAX_PAGES), 1 + g.Below(10)};
+		const u32 colors[4] = {0u, 0x62000000u, 0x00007f00u, g.Next()};
+		std::vector<Op> ops(100 + g.Below(100));
+		std::vector<u32> recent; // the last clears made
+		for (Op& op : ops)
+		{
+			const u32 k = g.Below(20);
+			const Buffer& b = bufs[g.Below(6)];
+			op.seed = g.Next() | 1;
+			op.psm = psms[g.Below(static_cast<u32>(std::size(psms)))];
+			if (k < 12)
+			{
+				const GSVector2i& pgs = GSLocalMemory::m_psm[op.psm].pgs;
+				op.kind = OpClear;
+				op.fbw = b.fbw;
+				op.bw = g.Below(10) ? b.fbw : 1 + g.Below(10);
+				op.bp = b.page * GS_BLOCKS_PER_PAGE + (g.Below(12) ? 0 : 1 + g.Below(GS_BLOCKS_PER_PAGE - 1));
+				op.fbmsk = g.Below(5) ? masks[g.Below(static_cast<u32>(std::size(masks)))] : g.Next();
+				op.color = g.Below(4) ? colors[g.Below(4)] : g.Next();
+				const u32 shape = g.Below(8);
+				const int wp = 1 + static_cast<int>(g.Below(b.fbw));
+				const int hp = 1 + static_cast<int>(g.Below(6));
+				if (shape < 3)
+				{
+					op.shape = 0;
+					op.r = GSVector4i(0, 0, wp * pgs.x, hp * pgs.y);
+				}
+				else if (shape < 5)
+				{
+					op.shape = 1;
+					const int x0 = static_cast<int>(g.Below(b.fbw - wp + 1));
+					const int y0 = static_cast<int>(g.Below(3));
+					op.r = GSVector4i(x0 * pgs.x, y0 * pgs.y, (x0 + wp) * pgs.x, (y0 + hp) * pgs.y);
+				}
+				else if (shape < 6)
+				{
+					op.shape = 2;
+					const int y0 = static_cast<int>(g.Below(2));
+					op.r = GSVector4i(0, y0 * pgs.y, wp * pgs.x, (y0 + hp) * pgs.y + 1 + static_cast<int>(g.Below(pgs.y - 1)));
+				}
+				else if (shape < 7)
+				{
+					op.shape = 3;
+					const int x0 = static_cast<int>(g.Below(70)), y0 = static_cast<int>(g.Below(40));
+					op.r = GSVector4i(x0, y0, x0 + 1 + static_cast<int>(g.Below(b.fbw * 64)), y0 + 1 + static_cast<int>(g.Below(150)));
+				}
+				else
+				{
+					op.shape = 4;
+					op.r = GSVector4i(0, 0, static_cast<int>(b.fbw + 1 + g.Below(2)) * pgs.x, hp * pgs.y);
+				}
+				// Half the clears repeat a recent one's buffer and rectangle (what games do every frame), with a new
+				// mask or colour or as they were, so fills compose and find themselves in place.
+				if (!recent.empty() && g.Below(2))
+				{
+					const Op& prev = ops[recent[g.Below(static_cast<u32>(recent.size()))]];
+					const u32 fbmsk = op.fbmsk, color = op.color;
+					op = prev;
+					op.seed = g.Next() | 1;
+					const u32 change = g.Below(3);
+					if (change == 1)
+						op.fbmsk = fbmsk;
+					else if (change == 2)
+						op.color = color;
+				}
+				recent.push_back(static_cast<u32>(&op - ops.data()));
+				if (recent.size() > 8)
+					recent.erase(recent.begin());
+				n_shape[op.shape]++;
+				n_16 += GSLocalMemory::m_psm[op.psm].fmt == GSLocalMemory::PSM_FMT_16;
+				n_masked += !GSLocalMemory::m_psm[op.psm].depth && op.fbmsk != 0;
+				n_bw += op.bw != op.fbw;
+				n_offbp += (op.bp & (GS_BLOCKS_PER_PAGE - 1)) != 0;
+			}
+			else
+			{
+				op.kind = (k < 14) ? OpReadPages : (k < 15) ? OpReadBlocks : (k < 19) ? OpWrite : OpFlush;
+				op.bp = (b.page * GS_BLOCKS_PER_PAGE + g.Below(64)) % GS_MAX_BLOCKS;
+				op.bw = 1 + g.Below(10);
+				const int x0 = static_cast<int>(g.Below(128)), y0 = static_cast<int>(g.Below(64));
+				op.r = GSVector4i(x0, y0, x0 + 1 + static_cast<int>(g.Below(256)), y0 + 1 + static_cast<int>(g.Below(128)));
+			}
+		}
+		n_ops += ops.size();
+
+		// Every step's check, and the op it belongs to.
+		const auto run = [&](bool defer, std::vector<std::pair<u64, u32>>& out, u32 stop = ~0u, std::vector<u8>* snap = nullptr) {
+			g_texture_cache->MaterialiseAllHeld();
+			s_fill_defer = defer ? 1 : 0;
+			Rng m{0x243F6A8885A308D3ull + static_cast<u64>(round) * 0x13198A2E03707344ull};
+			u32* const vm = m_mem.vm32();
+			for (size_t i = 0; i < mem_size / 4; i++)
+				vm[i] = m.Next();
+			m_mem.MarkPageRangeWritten(0, GS_MAX_PAGES);
+			for (u32 i = 0; i < ops.size(); i++)
+			{
+				const Op& op = ops[i];
+				const GSOffset off = m_mem.GetOffset(op.bp, op.bw, op.psm);
+				const bool door = !(breaks && defer);
+				const u64 memo0[3] = {g_bench_clear_memo[0].load(), g_bench_clear_memo[1].load(), g_bench_clear_memo[2].load()};
+				const GSTextureCache::FillStats fs0 = g_texture_cache->GetFillStats();
+				switch (op.kind)
+				{
+					case OpClear:
+						m_cached_ctx.FRAME.FBW = op.fbw;
+						m_cached_ctx.FRAME.FBMSK = op.fbmsk;
+						ClearGSLocalMemory(off, op.r, op.color);
+						break;
+					case OpReadPages:
+					{
+						if (door)
+							g_texture_cache->MaterialiseHeldPages(op.bp, op.bw, op.psm, op.r);
+						u64 h = 0;
+						off.loopPages(op.r, [&](u32 page) {
+							h = h * 31 + GSXXH3_64bits(m_mem.vm8() + (page % GS_MAX_PAGES) * GS_PAGE_SIZE, GS_PAGE_SIZE);
+						});
+						out.emplace_back(h, i);
+						break;
+					}
+					case OpReadBlocks:
+					{
+						Rng q{op.seed};
+						u32 blocks[16];
+						const u32 n = 1 + q.Below(16);
+						for (u32 j = 0; j < n; j++)
+							blocks[j] = (op.bp + q.Below(GS_BLOCKS_PER_PAGE * 20)) % GS_MAX_BLOCKS;
+						if (door)
+							g_texture_cache->MaterialiseHeldBlocks(blocks, n);
+						u64 h = 0;
+						for (u32 j = 0; j < n; j++)
+							h = h * 31 + GSXXH3_64bits(m_mem.vm8() + blocks[j] * GS_BLOCK_SIZE, GS_BLOCK_SIZE);
+						out.emplace_back(h, i);
+						break;
+					}
+					case OpWrite:
+					{
+						g_texture_cache->BeforeLocalMemoryWrite(off, op.r, false);
+						Rng q{op.seed};
+						off.loopPages(op.r, [&](u32 page) {
+							page %= GS_MAX_PAGES;
+							u32* const p = vm + page * (GS_PAGE_SIZE / 4);
+							for (u32 j = 0, n = 1 + q.Below(64); j < n; j++)
+								p[q.Below(GS_PAGE_SIZE / 4)] = q.Next();
+							m_mem.MarkPageRangeWritten(page, 1);
+						});
+						break;
+					}
+					default:
+						g_texture_cache->MaterialiseAllHeld();
+						break;
+				}
+				out.emplace_back(g_texture_cache->LogicalMemoryHash(m_mem), i);
+				if (i == stop)
+				{
+					const GSTextureCache::FillStats& fs1 = g_texture_cache->GetFillStats();
+					Console.WriteLn("FILLTEST   at op=%u defer=%d clear-memo skip=%llu rerun=%llu new=%llu | fills deferred=%llu composed=%llu materialised=%llu unchanged=%llu",
+						i, defer, (unsigned long long)(g_bench_clear_memo[0].load() - memo0[0]),
+						(unsigned long long)(g_bench_clear_memo[1].load() - memo0[1]), (unsigned long long)(g_bench_clear_memo[2].load() - memo0[2]),
+						(unsigned long long)(fs1.deferred - fs0.deferred), (unsigned long long)(fs1.composed - fs0.composed),
+						(unsigned long long)(fs1.materialised - fs0.materialised), (unsigned long long)(fs1.unchanged - fs0.unchanged));
+					g_texture_cache->MaterialiseAllHeld();
+					snap->assign(m_mem.vm8(), m_mem.vm8() + mem_size);
+					return;
+				}
+			}
+			g_texture_cache->MaterialiseAllHeld();
+			out.emplace_back(GSXXH3_64bits(m_mem.vm8(), mem_size), static_cast<u32>(ops.size()));
+		};
+		std::vector<std::pair<u64, u32>> want, got;
+		run(false, want);
+		run(true, got);
+		size_t bad = 0;
+		while (bad < want.size() && bad < got.size() && want[bad] == got[bad])
+			bad++;
+		if (bad == want.size() && want.size() == got.size())
+			continue;
+		failed++;
+		const u32 at = bad < want.size() ? want[bad].second : static_cast<u32>(ops.size());
+		if (at < ops.size())
+		{
+			// Which pages differ after the op, and whether the doors' page set of the op holds them.
+			std::vector<u8> a, b;
+			std::vector<std::pair<u64, u32>> scratch;
+			run(false, scratch, at, &a);
+			scratch.clear();
+			run(true, scratch, at, &b);
+			const Op& f = ops[at];
+			std::bitset<GS_MAX_PAGES> asked;
+			m_mem.GetOffset(f.bp, f.bw, f.psm).loopPages(f.r, [&](u32 page) { asked.set(page % GS_MAX_PAGES); });
+			std::string pages;
+			for (u32 p = 0; p < GS_MAX_PAGES; p++)
+			{
+				if (std::memcmp(a.data() + p * GS_PAGE_SIZE, b.data() + p * GS_PAGE_SIZE, GS_PAGE_SIZE) == 0)
+					continue;
+				u32 words = 0, first = ~0u;
+				for (u32 w = 0; w < GS_PAGE_SIZE / 4; w++)
+				{
+					u32 x, y;
+					std::memcpy(&x, a.data() + p * GS_PAGE_SIZE + w * 4, 4);
+					std::memcpy(&y, b.data() + p * GS_PAGE_SIZE + w * 4, 4);
+					if (x != y)
+						words++, first = std::min(first, w);
+				}
+				pages += fmt::format(" {}{}:{}w@{}", p, asked[p] ? "" : "(not-asked)", words, first);
+			}
+			Console.WriteLn("FILLTEST DIFF round=%d op=%u pages:%s", round, at, pages.c_str());
+			for (u32 j = at > 40 ? at - 40 : 0; j < at; j++)
+			{
+				const Op& o = ops[j];
+				if (o.kind == OpClear)
+					Console.WriteLn("FILLTEST   before op=%u clear psm=%x bp=%x bw=%u fbw=%u fbmsk=%08x color=%08x rect=%d,%d,%d,%d", j, o.psm,
+						o.bp, o.bw, o.fbw, o.fbmsk, o.color, o.r.x, o.r.y, o.r.z, o.r.w);
+				else
+					Console.WriteLn("FILLTEST   before op=%u kind=%u psm=%x bp=%x bw=%u rect=%d,%d,%d,%d", j, o.kind, o.psm, o.bp, o.bw,
+						o.r.x, o.r.y, o.r.z, o.r.w);
+			}
+			const Op& op = ops[at];
+			Console.WriteLn("FILLTEST FAIL round=%d op=%u/%zu kind=%u psm=%x bp=%x bw=%u fbw=%u fbmsk=%08x color=%08x rect=%d,%d,%d,%d shape=%s",
+				round, at, ops.size(), op.kind, op.psm, op.bp, op.bw, op.fbw, op.fbmsk, op.color, op.r.x, op.r.y, op.r.z, op.r.w,
+				op.kind == OpClear ? shape_names[op.shape] : "-");
+		}
+		else
+			Console.WriteLn("FILLTEST FAIL round=%d at the end", round);
+	}
+	const GSTextureCache::FillStats& end = g_texture_cache->GetFillStats();
+	Console.WriteLn("FILLTEST rounds=%d failed=%u ops=%llu clears: origin=%llu corner=%llu partial-row=%llu unaligned=%llu wider=%llu "
+	                "16bit=%llu masked=%llu bw!=fbw=%llu bp-off-page=%llu | fills deferred=%llu composed=%llu materialised=%llu unchanged=%llu%s",
+		rounds, failed, (unsigned long long)n_ops, (unsigned long long)n_shape[0], (unsigned long long)n_shape[1],
+		(unsigned long long)n_shape[2], (unsigned long long)n_shape[3], (unsigned long long)n_shape[4], (unsigned long long)n_16,
+		(unsigned long long)n_masked, (unsigned long long)n_bw, (unsigned long long)n_offbp,
+		(unsigned long long)(end.deferred - start.deferred), (unsigned long long)(end.composed - start.composed),
+		(unsigned long long)(end.materialised - start.materialised), (unsigned long long)(end.unchanged - start.unchanged),
+		breaks ? " (doors left out of the second run's reads)" : "");
+	std::fflush(nullptr);
+	std::_Exit(failed ? 1 : 0);
 }
 
 bool GSRendererHW::OI_BlitFMV(GSTextureCache::Target* _rt, GSTextureCache::Source* tex, const GSVector4i& r_draw)

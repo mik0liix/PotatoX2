@@ -60,6 +60,15 @@ public:
 		u32 bw = 0;
 	};
 
+	/// Pending fills (DeferFill): made, folded into the pending one, stored, and found already in place.
+	struct FillStats
+	{
+		u64 deferred = 0;
+		u64 composed = 0;
+		u64 materialised = 0;
+		u64 unchanged = 0;
+	};
+
 	/// Held pages made, materialised and dropped (MaterialiseHeldPages), for tests.
 	struct HeldStats
 	{
@@ -803,6 +812,36 @@ protected:
 	void RebuildHeldPages();
 	bool AnyHeldPage(u32 bp, u32 bw, u32 psm, const GSVector4i& r) const;
 
+	struct FillOp
+	{
+		bool valid = false;
+		u32 first_page = 0, rows = 0, pages_wide = 0, stride = 0, mask = 0, color = 0;
+		std::array<u64, GS_MAX_PAGES / 64> pages = {};
+		bool SameRows(const FillOp& o) const
+		{
+			return first_page == o.first_page && rows == o.rows && pages_wide == o.pages_wide && stride == o.stride;
+		}
+	};
+	/// Pending fills (DeferFill), one per buffer a frame clears; no two share a page, so their order is free.
+	static constexpr u32 FILL_SLOTS = 4;
+	std::array<FillOp, FILL_SLOTS> m_fill = {};
+	u32 m_fills_pending = 0;
+	u32 m_fill_next = 0; ///< the slot a new fill takes when all are pending
+	/// Fills stored lately, and the step of local memory after each one's stores.
+	struct FillDone
+	{
+		FillOp op;
+		u64 seq = 0;
+		u32 mem = 0;
+	};
+	std::array<FillDone, FILL_SLOTS> m_fill_done = {};
+	u32 m_fill_done_next = 0;
+	FillStats m_fill_stats;
+	void MaterialiseFill(u32 slot);
+	void MaterialiseAllFills();
+	/// Pending fills with a page in `pages`.
+	void MaterialiseFillsMeeting(const std::array<u64, GS_MAX_PAGES / 64>& pages);
+
 	/// A GPU->CPU copy issued under GSHardwareDownloadMode::Asynchronous, waiting on its fence.
 	struct PendingDownload
 	{
@@ -1138,7 +1177,7 @@ public:
 	/// one of these first; they write the words into local memory (a synchronous download) and drop the hold.
 	/// Everything else about the target -- its texture, its drawn-since-read area -- is what the CPU move
 	/// would have left, so the rest of the readback bookkeeping needs nothing new.
-	bool HasHeldPages() const { return !m_held.empty(); }
+	bool HasHeldPages() const { return !m_held.empty() || m_fills_pending != 0; }
 	/// The words `t` holds, if it holds any.
 	const HeldWords* HeldBy(const Target* t) const;
 	/// A target going away: words it holds stay held, without it.
@@ -1155,7 +1194,20 @@ public:
 	/// Before local memory under (off, r) is written: a hold the write replaces in full is dropped without
 	/// a download, since nothing would read the words; one it touches in part is materialised first.
 	/// `all_low_24` says the write sets the low 24 bits of every word it touches (no masked bits).
-	void BeforeLocalMemoryWrite(const GSOffset& off, const GSVector4i& r, bool all_low_24);
+	/// `keep_fill`: leave a pending fill alone (the writer is a fill that composes with it, DeferFill).
+	void BeforeLocalMemoryWrite(const GSOffset& off, const GSVector4i& r, bool all_low_24, bool keep_fill = false);
+
+	/// A fill of whole pages of 32-bit words held back from local memory: every word w of the rows becomes
+	/// (w & mask) | color (color bits under the mask are ORed in too, as a 16-bit clear from the origin does). It goes in through the same doors as the held words
+	/// above: whatever reads or writes part of its pages, or takes local memory as it stands, materialises
+	/// it first. A fill onto the same pages composes with it: (w & m1 | c1) & m2 | c2 = w & (m1 & m2) |
+	/// ((c1 & m2) | c2), so a run of clears of one buffer (zero it, then set one channel, then another)
+	/// becomes one fill, and one that leaves the pages holding what its last materialisation left there, with
+	/// no store to them since, stores nothing.
+	void DeferFill(u32 first_page, u32 rows, u32 pages_wide, u32 stride, u32 mask, u32 color);
+	const FillStats& GetFillStats() const { return m_fill_stats; }
+	/// Check: a hash of local memory as readers would find it (with the pending fill applied to a copy).
+	u64 LogicalMemoryHash(const GSLocalMemory& mem) const;
 	const HeldStats& GetHeldStats() const { return m_held_stats; }
 
 	bool ShuffleMove(u32 BP, u32 BW, u32 PSM, int sx, int sy, int dx, int dy, int w, int h);
