@@ -148,6 +148,8 @@ static a64::VRegister cop2VfSlotReg(int slot)
 //   2  status Z/S per op through the lane pack + the denormStatusFlag read-modify-write again, not
 //      collected in q21/q22 over the chain (cop2FlagsMaterialize).
 //   4  every clamp emitted again, not skipped for clean operands (cop2IsClean).
+//   8  a status chain denormalizes at its start and normalizes at its end again, its FMACs RMW the
+//      denormalized word, instead of the lanes going straight into VI[STATUS] (cop2FlagsMaterializeVI).
 u32 cop2OffBits()
 {
 	static const u32 s_bits = [] {
@@ -207,11 +209,56 @@ u32 cop2VfCacheLiveMask()
 	return m;
 }
 
+// EE2's pending flags: a status chain whose FMACs all fit the lanes never builds the denormalized
+// word. Its start does not denormalize (chainVI), the lanes pile up over the chain, and the
+// chain's end (or any flush inside it) puts them straight into VI[STATUS], the same word the
+// old denormalize -> per-op RMW -> normalize round trip leaves there: current Z/S = the last
+// op's, sticky ZS/SS |= every op's, current U/O cleared (each FMAC clears them), the rest kept.
+// An op that does not fit the lanes inside such a chain (MAC live, a U/O model, an empty dest
+// mask, the divides) first puts the lanes into VI and denormalizes there (cop2StatusEnsureDenorm),
+// and the chain goes on the old way.
+static bool cop2FlagsViOn()
+{
+	return cop2FlagLanes() && !(cop2OffBits() & 8);
+}
+
+static void cop2FlagsMaterializeVI()
+{
+	const a64::VRegister sticky(kCop2FlagStickyQ, 128), last(kCop2FlagLastQ, 128);
+	const a64::VRegister t(kCop2FlagTmpQ, 128), u(kCop2FlagTmpQ + 1, 128);
+	// A lane is [3:0] all-ones where zero, [31:4] where negative: its low byte is the lane's Z
+	// (bits 0-3) and S (bits 4-7). Bytes 0-3 the sticky lanes, 4-7 the last op's.
+	armAsm->Xtn(t.V4H(), sticky.V4S());
+	armAsm->Xtn2(t.V8H(), last.V4S());
+	armAsm->Xtn(t.V8B(), t.V8H());
+	// OR the four bytes of each half into its byte 0 (bytes 0 and 4).
+	armAsm->Ushr(u.D(), t.D(), 16);
+	armAsm->Orr(t.V8B(), t.V8B(), u.V8B());
+	armAsm->Ushr(u.D(), t.D(), 8);
+	armAsm->Orr(t.V8B(), t.V8B(), u.V8B());
+	// Z, S of the sticky half at bits 3, 4 -> 6, 7 (ZS, SS); of the last op's -> 0, 1 (Z, S).
+	alignas(16) static const u32 s_shiftMask[4] = {3, static_cast<u32>(-3), 0xC0, 0x3};
+	armLoadConstant128(u, s_shiftMask);
+	armAsm->Ushl(t.V2S(), t.V2S(), u.V2S());
+	armAsm->Ext(u.V16B(), u.V16B(), u.V16B(), 8);
+	armAsm->And(t.V8B(), t.V8B(), u.V8B());
+	armAsm->Addp(t.V2S(), t.V2S(), t.V2S());
+	armAsm->Ldr(u.S(), armVU0Mem(&VU0.VI[REG_STATUS_FLAG]));
+	armAsm->Bic(u.V2S(), 0x0F, 0); // current Z/S/U/O go, current I/D and the stickies stay
+	armAsm->Orr(u.V8B(), u.V8B(), t.V8B());
+	armAsm->Str(u.S(), armVU0Mem(&VU0.VI[REG_STATUS_FLAG]));
+}
+
 static void cop2FlagsMaterialize()
 {
 	if (!s_cop2VfCache.flagsPending)
 		return;
 	s_cop2VfCache.flagsPending = false;
+	if (s_cop2VfCache.chainVI)
+	{
+		cop2FlagsMaterializeVI();
+		return;
+	}
 
 	const a64::VRegister sticky(kCop2FlagStickyQ, 128), last(kCop2FlagLastQ, 128);
 	const a64::VRegister word(kCop2FlagTmpQ, 128), w(kCop2FlagTmpQ + 1, 128);
@@ -248,6 +295,7 @@ void cop2VfCacheReset()
 	}
 	s_cop2VfCache.tick = 0;
 	s_cop2VfCache.flagsPending = false;
+	s_cop2VfCache.chainVI = false;
 	s_cop2VfCache.cleanMask = 1; // VF0 = (0, 0, 0, 1)
 }
 
@@ -1250,6 +1298,17 @@ static void cop2EmitDenormalizeStatusFlag()
 	armAsm->Str(RWSCRATCH, armCpuRegMem(&_cpuRegistersPack.cop2Rec.denormStatusFlag));
 }
 
+// Inside a chainVI chain, an op that needs the denormalized word: the lanes go into VI, VI is
+// denormalized, and the chain goes on the old way (its end normalizes). Clobbers w1-w3, w8.
+static void cop2StatusEnsureDenorm()
+{
+	if (!s_cop2VfCache.chainVI)
+		return;
+	cop2FlagsMaterialize();
+	s_cop2VfCache.chainVI = false;
+	cop2EmitDenormalizeStatusFlag();
+}
+
 // Emit code to normalize status flag from the cop2Rec.denormStatusFlag
 // scratch back to VU0.VI[REG_STATUS_FLAG] — a full port of x86
 // mVUallocSFLAGc, and a FULL REPLACE of VI: every normalized field derives
@@ -1368,10 +1427,21 @@ static void cop2EmitFlagUpdate(int xyzw, const a64::VRegister& result = RQSCRATC
 
 	// Mid-chain, status only: into the NEON lanes (see cop2FlagsMaterialize). The chain end (its
 	// normalize reads the word next) and every other shape go the old way below, after the lanes.
-	if (cop2FlagLanes() && statusLive && !macLive && xyzw != 0 && !doUnderflow && !doOverflow &&
-		!cop2StatusNormAtEnd())
+	if (cop2FlagLanes() && statusLive && xyzw != 0 && !doUnderflow && !doOverflow &&
+		(s_cop2VfCache.chainVI || (!macLive && !cop2StatusNormAtEnd())))
 	{
 		const a64::VRegister sticky(kCop2FlagStickyQ, 128), last(kCop2FlagLastQ, 128);
+		if (macLive)
+		{
+			// chainVI with MAC live (the segment end's MAC commit): MAC by the plain pack, the
+			// status still in the lanes.
+			u128 weights;
+			for (int lane = 0; lane < 4; lane++)
+				weights._u32[lane] = armPackLaneWeight(lane, static_cast<u32>(xyzw), /*reverse=*/true, 0);
+			armEmitPackSignZeroBits(a64::w3, result, RQSCRATCH2, RQSCRATCH3, RQSCRATCH2,
+				[&](const a64::VRegister& w) { armLoadConstant128(w, &weights); }, a64::NoVReg, a64::NoVReg);
+			armAsm->Str(a64::w3, armVU0Mem(&VU0.VI[REG_MAC_FLAG]));
+		}
 		pxAssert(result.GetCode() != last.GetCode() && result.GetCode() != RQSCRATCH3.GetCode());
 		armAsm->Cmlt(RQSCRATCH3.V4S(), result.V4S(), 0);  // all-1s where negative
 		armAsm->Fcmeq(last.V4S(), result.V4S(), 0.0);     // all-1s where zero
@@ -1388,7 +1458,17 @@ static void cop2EmitFlagUpdate(int xyzw, const a64::VRegister& result = RQSCRATC
 		s_cop2VfCache.flagsPending = true;
 		return;
 	}
-	cop2FlagsMaterialize();
+	if (s_cop2VfCache.chainVI)
+	{
+		if (!statusLive)
+		{
+			// MAC only: the status word is untouched, the chain stays as it is.
+		}
+		else
+			cop2StatusEnsureDenorm();
+	}
+	else
+		cop2FlagsMaterialize();
 
 	// An empty dest mask is NOT a silent op. Every lane takes VU_MACx_CLEAR, so
 	// MAC reads back 0 and the STATUS cause nibble empties while the stickies
@@ -1577,9 +1657,20 @@ void setupMacroOp_arm64(int mode)
 		// endMacroOp_arm64; see cop2StatusDenormAtSetup for the seam list.
 		if (cop2StatusDenormAtSetup())
 		{
-			// The whole word is reloaded from VI: lanes still pending would land on nothing.
-			s_cop2VfCache.flagsPending = false;
-			cop2EmitDenormalizeStatusFlag();
+			if (cop2FlagsViOn())
+			{
+				// chainVI: no denormalize; VI + the lanes are the status until the chain's end.
+				// Lanes still pending land in VI first (the chain before ended without a flush).
+				if (!s_cop2VfCache.chainVI)
+					cop2FlagsMaterialize();
+				s_cop2VfCache.chainVI = true;
+			}
+			else
+			{
+				// The whole word is reloaded from VI: lanes still pending would land on nothing.
+				s_cop2VfCache.flagsPending = false;
+				cop2EmitDenormalizeStatusFlag();
+			}
 		}
 	}
 
@@ -1616,8 +1707,16 @@ void endMacroOp_arm64(int mode)
 		// pre-EP-4 shape.
 		if (cop2StatusNormAtEnd())
 		{
-			cop2FlagsMaterialize();
-			cop2EmitNormalizeStatusFlag();
+			if (s_cop2VfCache.chainVI)
+			{
+				cop2FlagsMaterialize(); // straight into VI
+				s_cop2VfCache.chainVI = false;
+			}
+			else
+			{
+				cop2FlagsMaterialize();
+				cop2EmitNormalizeStatusFlag();
+			}
 		}
 	}
 
@@ -3348,7 +3447,9 @@ static void cop2EmitSyncFDiv()
 
 	// Chain start on this op: seed the scratch from VI (leaves the value in
 	// RWSCRATCH). Mid-chain: reload the persistent scratch.
-	if (cop2StatusDenormAtSetup())
+	if (s_cop2VfCache.chainVI)
+		cop2StatusEnsureDenorm(); // leaves the denormalized word in RWSCRATCH
+	else if (cop2StatusDenormAtSetup())
 	{
 		s_cop2VfCache.flagsPending = false;
 		cop2EmitDenormalizeStatusFlag();

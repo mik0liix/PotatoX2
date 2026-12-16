@@ -930,6 +930,7 @@ struct Cop2VfCacheState
 	} slot[5];
 	u32 tick;
 	bool flagsPending; // q21/q22 hold Z/S lanes not yet in cop2Rec.denormStatusFlag (cop2off & 2 off)
+	bool chainVI;      // a status chain open with no denormalize: VU0.VI[STATUS] + the lanes are the status (cop2off & 8 off)
 	u64 cleanMask;     // bit vf (32 = ACC): no lane has exponent 255 (cop2off & 4 off)
 };
 void cop2VfCacheReset();                              // block start: clear state (no emission)
