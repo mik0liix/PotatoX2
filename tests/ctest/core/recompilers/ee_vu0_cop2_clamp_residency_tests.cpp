@@ -42,6 +42,7 @@ int cop2TestGetModelStubCount();           // iCOP2-arm64.cpp
 const u8* cop2TestGetModelStub(int kind);  // iCOP2-arm64.cpp
 bool mVUTestProbe_NeonPoolUsable(int hostreg, bool cop2mode); // microVU-arm64.cpp
 bool eeTestNeonRegIsReserved(int hostreg); // iCore-arm64.cpp
+bool cop2IsVfCacheReg(int hostreg);        // iCOP2-arm64.cpp: q16-q24 held by the VF cache / flag lanes
 
 namespace recompiler_tests {
 
@@ -319,8 +320,12 @@ TEST(EeVu0Cop2ClampResidency, EeAllocatorReservesClampRegs)
 {
 	for (int reserved : {8, 9, 11, 25, 26})
 		EXPECT_TRUE(eeTestNeonRegIsReserved(reserved)) << "q" << reserved;
-	for (int usable : {0, 7, 10, 12, 15, 16, 24, 27, 28})
+	for (int usable : {0, 7, 10, 12, 15, 27, 28})
 		EXPECT_FALSE(eeTestNeonRegIsReserved(usable)) << "q" << usable;
+	// q16-q24 belong to the COP2 VF cache (q16-q20) and flag lanes (q21-q24) while they are on
+	// (debug.armsx2.cop2off bits 1 and 2), the allocator's otherwise.
+	for (int r = 16; r <= 24; r++)
+		EXPECT_EQ(eeTestNeonRegIsReserved(r), cop2IsVfCacheReg(r)) << "q" << r;
 }
 
 // Both modes keep q25/q26 out of the mVU NEON pool, for the same reason in

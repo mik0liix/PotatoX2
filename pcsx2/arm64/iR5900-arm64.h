@@ -925,12 +925,20 @@ struct Cop2VfCacheState
 		u32 lastUse;
 	} slot[5];
 	u32 tick;
+	bool flagsPending; // q21/q22 hold Z/S lanes not yet in cop2Rec.denormStatusFlag (cop2off & 2 off)
+	u64 cleanMask;     // bit vf (32 = ACC): no lane has exponent 255 (cop2off & 4 off)
 };
 void cop2VfCacheReset();                              // block start: clear state (no emission)
 void cop2VfCacheFlush();                              // emit dirty writebacks + invalidate
 Cop2VfCacheState cop2VfCacheGetState();               // fork-tail peek support
 void cop2VfCacheSetState(const Cop2VfCacheState&);
 bool cop2OpPreservesVfCache(u32 code);                // classifier for recompileNextInstruction
+u32 cop2OffBits();                                    // debug.armsx2.cop2off / DEBUG_ARMSX2_COP2OFF
+bool cop2WideCache();                                 // the cache rides through plain EE ops (cop2off & 1 off)
+bool cop2IsVfCacheReg(int hostreg);                   // q16-q20 under the wide cache, q21-q24 under the flag lanes (the NEON allocator skips them)
+u32 cop2VfCacheLiveMask();                            // occupied slots as a NEON mask (fastmem fault thunks keep them)
+int cop2VfCacheClaimForWrite(int vf);                 // LQC2: the host q register a whole new VF goes in (dirty)
+int cop2VfCacheFind(int vf);                          // SQC2: the host q register VF sits in, or -1
 
 // SL-13: compile-time validity of the q25/q26 clamp-constant broadcasts
 // (defined in iCOP2-arm64.cpp — see cop2EnsureClampConsts for the full

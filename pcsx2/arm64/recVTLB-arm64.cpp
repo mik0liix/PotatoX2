@@ -232,6 +232,10 @@ static void vtlbGetLiveRegisterMasks(u32& gpr_bitmask, u32& fpr_bitmask)
 	// were compiled without re-materialization.
 	if (cop2ClampConstsValid())
 		fpr_bitmask |= (1u << NEON_RESERVED_COP2_CLAMPMAX) | (1u << NEON_RESERVED_COP2_CLAMPMIN);
+
+	// The wide COP2 VF cache rides through fastmem accesses: its occupied slots too.
+	if (cop2WideCache())
+		fpr_bitmask |= cop2VfCacheLiveMask();
 }
 
 // Emit a single fastmem load instruction and register backpatch info.
@@ -1713,6 +1717,14 @@ void recLQC2()
 	if (useFastmem)
 	{
 		recComputeAddrMasked(~0xFu);
+		if (_Rt_ && cop2WideCache())
+		{
+			// Straight into VF[rt]'s cache slot (dirty): no round trip through VU0 memory. The
+			// claim's eviction writeback only stores off x24 (w9 survives); a fault's thunk lands
+			// the slow-path quad in the slot and keeps the other occupied slots.
+			vtlbFastmemRead128(9, cop2VfCacheClaimForWrite(_Rt_));
+			return;
+		}
 		vtlbFastmemRead128(9, RQSCRATCH.GetCode());
 		if (_Rt_)
 			armAsm->Str(RQSCRATCH, armVU0Mem(&VU0.VF[_Rt_]));
@@ -1744,6 +1756,17 @@ void recSQC2()
 	if (useFastmem)
 	{
 		recComputeAddrMasked(~0xFu);
+		if (cop2WideCache())
+		{
+			// A cached VF is stored from its slot (its memory may be stale); otherwise memory is
+			// current (the cache only ever holds the newest copy).
+			const int slot_q = cop2VfCacheFind(_Rt_);
+			if (slot_q >= 0)
+			{
+				vtlbFastmemWrite128(9, slot_q);
+				return;
+			}
+		}
 		armAsm->Ldr(RQSCRATCH, armVU0Mem(&VU0.VF[_Rt_]));
 		vtlbFastmemWrite128(9, RQSCRATCH.GetCode());
 		return;

@@ -14,6 +14,7 @@
 #include "VuMulBand.h"
 
 #include "common/Assertions.h"
+#include <cstdlib>
 #if defined(__ANDROID__)
 #include <android/log.h>
 #include <sys/system_properties.h>
@@ -139,6 +140,98 @@ static a64::VRegister cop2VfSlotReg(int slot)
 	return a64::VRegister(kCop2VfCacheFirstQ + slot, 128);
 }
 
+// Off bits for the COP2 macro path's register-resident work (debug.armsx2.cop2off, or the env
+// DEBUG_ARMSX2_COP2OFF for the headless runner under qemu, where there are no properties):
+//   1  the VF cache dies at every non-COP2 op again (the old seam policy), and LQC2/SQC2/QMFC2/QMTC2
+//      go through VU0 memory again.
+//   2  status Z/S per op through the lane pack + the denormStatusFlag read-modify-write again, not
+//      collected in q21/q22 over the chain (cop2FlagsMaterialize).
+//   4  every clamp emitted again, not skipped for clean operands (cop2IsClean).
+u32 cop2OffBits()
+{
+	static const u32 s_bits = [] {
+		if (const char* e = std::getenv("DEBUG_ARMSX2_COP2OFF"))
+			return static_cast<u32>(std::strtoul(e, nullptr, 0));
+#if defined(__ANDROID__)
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.cop2off", v) > 0)
+			return static_cast<u32>(std::strtoul(v, nullptr, 0));
+#endif
+		return 0u;
+	}();
+	return s_bits;
+}
+
+// The VF cache rides through the EE ops that cannot reach it (cop2OpPreservesVfCache): it then
+// owns q16-q20 for the whole block (the NEON allocator skips them) and a fastmem fault thunk keeps
+// the occupied slots (vtlbGetLiveRegisterMasks).
+bool cop2WideCache()
+{
+	return !(cop2OffBits() & 1);
+}
+
+// Status Z/S in NEON lanes across a chain of FMACs (cop2off & 2 switches it off). A mid-chain op
+// whose status is live and whose MAC is not pays cmlt/fcmeq/sli/orr instead of the lane pack + the
+// denormStatusFlag read-modify-write: q22 keeps the last op's sign:zero lanes (the dest mask
+// already applied), q21 their OR over the chain. cop2FlagsMaterialize folds both into the memory
+// word exactly as the per-op RMWs would have (clear current Z/S and U/O, OR the stickies, current =
+// the last op) before anything reads the word: the old-shape flag ops, the chain end's normalize,
+// and every cache flush (seams, C calls, block and fork tails). It runs in q21-q24 alone, no GPR,
+// so it can sit wherever the cache flush sits. Ops modelling U or O keep the old shape.
+static constexpr int kCop2FlagStickyQ = 21;
+static constexpr int kCop2FlagLastQ = 22;
+static constexpr int kCop2FlagTmpQ = 23; // and 24
+
+static bool cop2FlagLanes()
+{
+	return !(cop2OffBits() & 2);
+}
+
+bool cop2IsVfCacheReg(int hostreg)
+{
+	if (cop2WideCache() && hostreg >= kCop2VfCacheFirstQ && hostreg < kCop2VfCacheFirstQ + kCop2VfCacheSlots)
+		return true;
+	return cop2FlagLanes() && hostreg >= kCop2FlagStickyQ && hostreg <= kCop2FlagTmpQ + 1;
+}
+
+// The occupied slots as a NEON register mask, for a fastmem fault thunk to save around its call.
+u32 cop2VfCacheLiveMask()
+{
+	u32 m = 0;
+	for (int i = 0; i < kCop2VfCacheSlots; i++)
+		if (s_cop2VfCache.slot[i].vf >= 0)
+			m |= 1u << (kCop2VfCacheFirstQ + i);
+	if (s_cop2VfCache.flagsPending)
+		m |= (1u << kCop2FlagStickyQ) | (1u << kCop2FlagLastQ);
+	return m;
+}
+
+static void cop2FlagsMaterialize()
+{
+	if (!s_cop2VfCache.flagsPending)
+		return;
+	s_cop2VfCache.flagsPending = false;
+
+	const a64::VRegister sticky(kCop2FlagStickyQ, 128), last(kCop2FlagLastQ, 128);
+	const a64::VRegister word(kCop2FlagTmpQ, 128), w(kCop2FlagTmpQ + 1, 128);
+	u128 weights;
+	for (int lane = 0; lane < 4; lane++)
+		weights._u32[lane] = armPackLaneWeight(lane, 0xF, /*reverse=*/true, 0);
+
+	armAsm->Ldr(word.S(), armCpuRegMem(&_cpuRegistersPack.cop2Rec.denormStatusFlag));
+	armLoadConstant128(w, &weights);
+	armAsm->And(sticky.V16B(), sticky.V16B(), w.V16B());
+	armAsm->Addv(sticky.S(), sticky.V4S()); // the sticky byte (lane sums are disjoint bits: an OR)
+	armAsm->And(last.V16B(), last.V16B(), w.V16B());
+	armAsm->Addv(last.S(), last.V4S());     // the current byte
+	armAsm->Shl(last.V2S(), last.V2S(), 8);
+	armAsm->Orr(sticky.V8B(), sticky.V8B(), last.V8B());
+	armAsm->Bic(word.V2S(), 0xff, 8);       // the per-op clear, AND 0xfffc00ff
+	armAsm->Bic(word.V2S(), 0x03, 16);
+	armAsm->Orr(word.V8B(), word.V8B(), sticky.V8B());
+	armAsm->Str(word.S(), armCpuRegMem(&_cpuRegistersPack.cop2Rec.denormStatusFlag));
+}
+
 static a64::MemOperand cop2VfHome(int vf)
 {
 	return (vf == kCop2VfCacheACC) ? armVU0Mem(&VU0.ACC) : armVU0Mem(&VU0.VF[vf]);
@@ -153,6 +246,8 @@ void cop2VfCacheReset()
 		s.lastUse = 0;
 	}
 	s_cop2VfCache.tick = 0;
+	s_cop2VfCache.flagsPending = false;
+	s_cop2VfCache.cleanMask = 1; // VF0 = (0, 0, 0, 1)
 }
 
 Cop2VfCacheState cop2VfCacheGetState()
@@ -179,12 +274,15 @@ static void cop2VfCacheEmitWritebacks()
 
 void cop2VfCacheFlush()
 {
+	cop2FlagsMaterialize();
 	cop2VfCacheEmitWritebacks();
 	for (auto& s : s_cop2VfCache.slot)
 	{
 		s.vf = -1;
 		s.dirty = false;
 	}
+	// Past a seam anything may have written the VFs (VU0 micro, the mVU-reuse ops, C code).
+	s_cop2VfCache.cleanMask = 1;
 }
 
 static int cop2VfCacheLookup(int vf)
@@ -237,6 +335,8 @@ static int cop2VfCacheClaimSlot(int vf, bool fill)
 		if (fill)
 			armAsm->Ldr(cop2VfSlotReg(slot), cop2VfHome(vf));
 	}
+	if (!fill && vf != 0)
+		s_cop2VfCache.cleanMask &= ~(1ull << vf); // about to be written: unknown until a body says
 	return slot;
 }
 
@@ -269,6 +369,34 @@ static void cop2LoadVFViaCache(const a64::VRegister& qreg, int vf)
 	}
 	else
 		armAsm->Ldr(qreg, cop2VfHome(vf));
+}
+
+// For the transfers outside this file (LQC2/SQC2): the host register a whole new VF[vf] goes in
+// (slot claimed without a fill, marked dirty), and the host register VF[vf] already sits in (-1:
+// not cached, its memory is current).
+int cop2VfCacheClaimForWrite(int vf)
+{
+	const int slot = cop2VfCacheClaimSlot(vf, false);
+	s_cop2VfCache.slot[slot].dirty = true;
+	return kCop2VfCacheFirstQ + slot;
+}
+
+int cop2VfCacheFind(int vf)
+{
+	const int slot = cop2VfCacheLookup(vf);
+	return slot < 0 ? -1 : kCop2VfCacheFirstQ + slot;
+}
+
+// VF[vf]'s memory is about to be written whole: its slot, if any, goes without a writeback.
+static void cop2VfCacheDiscard(int vf)
+{
+	s_cop2VfCache.cleanMask &= ~(1ull << vf);
+	for (auto& s : s_cop2VfCache.slot)
+		if (s.vf == vf)
+		{
+			s.vf = -1;
+			s.dirty = false;
+		}
 }
 
 // ========================================================================
@@ -343,6 +471,7 @@ static void cop2ApplyDestMaskExplicit(int fdReg, int xyzw,
 {
 	if (xyzw == 0 || fdReg == 0)
 		return; // VF0 is hardware read-only; all dest-mask writes drop
+	s_cop2VfCache.cleanMask &= ~(1ull << fdReg); // a clean result says so after (cop2ApplyClean)
 
 	if (xyzw == 0xF)
 	{
@@ -397,6 +526,7 @@ static void cop2ApplyDestMaskACCExplicit(const a64::VRegister& result, int xyzw)
 {
 	if (xyzw == 0)
 		return;
+	s_cop2VfCache.cleanMask &= ~(1ull << kCop2VfCacheACC);
 
 	if (xyzw == 0xF)
 	{
@@ -440,6 +570,53 @@ static void cop2ApplyDestMaskACCExplicit(const a64::VRegister& result, int xyzw)
 static void cop2ApplyDestMaskACC(const a64::VRegister& result)
 {
 	cop2ApplyDestMaskACCExplicit(result, _XYZW_cop2);
+}
+
+// ========================================================================
+//  Clean lanes (cop2off & 4 switches it off)
+// ========================================================================
+// A VF (or ACC) is "clean" at compile time when no lane can hold a word with
+// exponent 255 — the host's inf/NaN, an ordinary number to the VU. VF0 is clean;
+// so is every result that went through the result clamp, and every result of
+// clean operands. For a clean operand both clamps are the identity: SMIN/UMIN
+// only move words beyond +-FLT_MAX, and under the macro path's round-toward-zero
+// (FPUFPCR ChopZero, the default) an add, sub or multiply of finite operands
+// never rounds to infinity, so FMINNM/FMAXNM against +-FLT_MAX change nothing.
+// Skipping them is bit-exact. Writers clear the bit (dest-mask apply, slot claims
+// for write, LQC2, QMTC2); only the FMAC bodies below set it, after their apply.
+// Every seam drops the set back to VF0 (cop2VfCacheFlush).
+static bool cop2CleanTrack()
+{
+	return !(cop2OffBits() & 4) && !CHECK_VU_EXACT(0);
+}
+
+static bool cop2IsClean(int vf)
+{
+	return cop2CleanTrack() && ((s_cop2VfCache.cleanMask >> vf) & 1);
+}
+
+// The result clamp may go when every operand of the arithmetic was clean (and RZ is the rounding).
+static bool cop2ResultClampSkippable(bool operandsClean)
+{
+	return operandsClean && cop2CleanTrack() &&
+	       EmuConfig.Cpu.FPUFPCR.GetRoundMode() == FPRoundMode::ChopZero;
+}
+
+// Apply under the dest mask, then mark fd clean: its written lanes are (clamped, or from clean
+// operands) and so are the others when the whole vector was clean before the op. `wasClean` is
+// read at the op's start, before any claim cleared it.
+static void cop2ApplyClean(int fd, int xyzw, const a64::VRegister& rd, bool wasClean)
+{
+	cop2ApplyDestMaskExplicit(fd, xyzw, rd);
+	if (cop2CleanTrack() && xyzw != 0 && fd != 0 && (xyzw == 0xF || wasClean))
+		s_cop2VfCache.cleanMask |= 1ull << fd;
+}
+
+static void cop2ApplyCleanACC(int xyzw, const a64::VRegister& rd, bool wasClean)
+{
+	cop2ApplyDestMaskACCExplicit(rd, xyzw);
+	if (cop2CleanTrack() && xyzw != 0 && (xyzw == 0xF || wasClean))
+		s_cop2VfCache.cleanMask |= 1ull << kCop2VfCacheACC;
 }
 
 // NOTE: MAC/status flag updates are deferred — VU0.macflag/statusflag are not
@@ -618,13 +795,32 @@ static bool cop2ClampProducts()
 	return CHECK_VU_EXTRA_OVERFLOW(0);
 }
 
-// `src` bounded into `dst` when cop2ClampProducts() asks for it, else `src`.
-static a64::VRegister cop2ProductOperand(const a64::VRegister& dst, const a64::VRegister& src)
+// `src` bounded into `dst` when cop2ClampProducts() asks for it, else `src`. A clean `src`
+// (cop2IsClean) needs no bound.
+static a64::VRegister cop2ProductOperand(const a64::VRegister& dst, const a64::VRegister& src,
+	bool clean = false)
 {
-	if (!cop2ClampProducts())
+	if (!cop2ClampProducts() || (clean && cop2CleanTrack()))
 		return src;
 	cop2ClampOperandInto(dst, src);
 	return dst;
+}
+
+// cop2ClampOperandInto unless `src` is clean; the register the operand is then in.
+static a64::VRegister cop2ClampOperandOr(const a64::VRegister& dst, const a64::VRegister& src, bool clean)
+{
+	if (clean && cop2CleanTrack())
+		return src;
+	cop2ClampOperandInto(dst, src);
+	return dst;
+}
+
+// The result clamp unless every operand of the arithmetic was clean.
+static void cop2ClampResultRegIf(const a64::VRegister& result, bool operandsClean)
+{
+	if (cop2ResultClampSkippable(operandsClean))
+		return;
+	cop2ClampResultReg(result);
 }
 
 static void cop2ClampResult()
@@ -1166,6 +1362,33 @@ static void cop2EmitFlagUpdate(int xyzw, const a64::VRegister& result = RQSCRATC
 	if (!statusLive && !macLive)
 		return;
 
+	const bool doUnderflow = exactZero.IsValid();
+	const bool doOverflow = overflow.IsValid();
+
+	// Mid-chain, status only: into the NEON lanes (see cop2FlagsMaterialize). The chain end (its
+	// normalize reads the word next) and every other shape go the old way below, after the lanes.
+	if (cop2FlagLanes() && statusLive && !macLive && xyzw != 0 && !doUnderflow && !doOverflow &&
+		!cop2StatusNormAtEnd())
+	{
+		const a64::VRegister sticky(kCop2FlagStickyQ, 128), last(kCop2FlagLastQ, 128);
+		pxAssert(result.GetCode() != last.GetCode() && result.GetCode() != RQSCRATCH3.GetCode());
+		armAsm->Cmlt(RQSCRATCH3.V4S(), result.V4S(), 0);  // all-1s where negative
+		armAsm->Fcmeq(last.V4S(), result.V4S(), 0.0);     // all-1s where zero
+		armAsm->Sli(last.V4S(), RQSCRATCH3.V4S(), 4);     // [31:4] sign, [3:0] zero
+		if (xyzw != 0xF)
+		{
+			armAsm->Ldr(RQSCRATCH3, armCpuRegMem(&_cpuRegistersPack.cop2Rec.destMasks[xyzw]));
+			armAsm->And(last.V16B(), last.V16B(), RQSCRATCH3.V16B());
+		}
+		if (s_cop2VfCache.flagsPending)
+			armAsm->Orr(sticky.V16B(), sticky.V16B(), last.V16B());
+		else
+			armAsm->Mov(sticky.V16B(), last.V16B());
+		s_cop2VfCache.flagsPending = true;
+		return;
+	}
+	cop2FlagsMaterialize();
+
 	// An empty dest mask is NOT a silent op. Every lane takes VU_MACx_CLEAR, so
 	// MAC reads back 0 and the STATUS cause nibble empties while the stickies
 	// stand — console case VUSTICKY_EMPTY_DEST_MASK_SILENT, which the
@@ -1199,8 +1422,6 @@ static void cop2EmitFlagUpdate(int xyzw, const a64::VRegister& result = RQSCRATC
 	// instruction. Only q29/q31 are touched — q27 as well when the caller
 	// brought a U predicate, and it owns that one — so a result parked in
 	// RQSCRATCH (q30) survives for the caller's cop2ApplyDestMask.
-	const bool doUnderflow = exactZero.IsValid();
-	const bool doOverflow = overflow.IsValid();
 	u128 weights;
 	for (int lane = 0; lane < 4; lane++)
 		weights._u32[lane] = armPackLaneWeight(lane, static_cast<u32>(xyzw), /*reverse=*/true, 0,
@@ -1354,7 +1575,11 @@ void setupMacroOp_arm64(int mode)
 		// matching normalize is gated on the chain-END mark in
 		// endMacroOp_arm64; see cop2StatusDenormAtSetup for the seam list.
 		if (cop2StatusDenormAtSetup())
+		{
+			// The whole word is reloaded from VI: lanes still pending would land on nothing.
+			s_cop2VfCache.flagsPending = false;
 			cop2EmitDenormalizeStatusFlag();
+		}
 	}
 
 	if (mode & 0x01) // Q register will be read — load into RQSCRATCH3
@@ -1389,7 +1614,10 @@ void endMacroOp_arm64(int mode)
 		// vuFlagHack off both gates are always-true — per-op lockstep, the
 		// pre-EP-4 shape.
 		if (cop2StatusNormAtEnd())
+		{
+			cop2FlagsMaterialize();
 			cop2EmitNormalizeStatusFlag();
+		}
 	}
 
 	// microVU0 state teardown — flushPartialForCOP2 + cop2=0 + regAlloc reset.
@@ -1773,14 +2001,20 @@ void recCOP2_QMFC2()
 		// bits are overwritten) and load VF straight into it. The value
 		// stays q-resident for following MMI/QMTC2 consumers.
 		const int qd = _allocGPRtoNEONreg(_Rt_, MODE_WRITE);
-		armAsm->Ldr(armQRegister(qd), armVU0Mem(&VU0.VF[_Rd_]));
+		if (cop2WideCache())
+			cop2LoadVFViaCache(armQRegister(qd), _Rd_); // a cached VF: a Mov (its memory may be stale)
+		else
+			armAsm->Ldr(armQRegister(qd), armVU0Mem(&VU0.VF[_Rd_]));
 	}
 	else
 	{
 		// Dead-after dest: store straight to the canonical image instead of
 		// occupying a quad slot (mirrors x86 _allocIfUsedGPRtoXMM's miss path).
 		_deleteEEreg128(_Rt_);
-		armAsm->Ldr(RQSCRATCH, armVU0Mem(&VU0.VF[_Rd_]));
+		if (cop2WideCache())
+			cop2LoadVFViaCache(RQSCRATCH, _Rd_);
+		else
+			armAsm->Ldr(RQSCRATCH, armVU0Mem(&VU0.VF[_Rd_]));
 		armStoreEEGPRQuad(RQSCRATCH, _Rt_);
 	}
 }
@@ -1801,6 +2035,10 @@ void recCOP2_QMTC2()
 	cop2EmitConditionalSync(cpuRegs.code & 1, _vu0WaitMicro);
 
 	if (_Rd_ == 0) return; // VF[0] is read-only
+
+	// VF[rd]'s memory is written whole below: a cached copy is dropped without its writeback.
+	if (cop2WideCache())
+		cop2VfCacheDiscard(_Rd_);
 
 	int qs;
 	if (GPR_IS_DIRTY_CONST(_Rt_) || _hasArm64GPR(ARM64TYPE_GPR, _Rt_, MODE_WRITE))
@@ -2149,15 +2387,17 @@ void recCOP2_VADD()
 	if (_Fd_cop2 == 0 && _XYZW_cop2 == 0) return;
 	setupMacroOp_arm64(0x110);
 
+	const bool fdClean = cop2IsClean(_Fd_cop2);
+	const bool inClean = cop2IsClean(_Fs_cop2) && cop2IsClean(_Ft_cop2);
 	const a64::VRegister fs = cop2GetVF(_Fs_cop2);
 	const a64::VRegister ft = cop2GetVF(_Ft_cop2);
 	const a64::VRegister rd = cop2ResultReg(_Fd_cop2, _XYZW_cop2);
 	a64::VRegister ov = a64::NoVReg, sgn = a64::NoVReg;
 	cop2EmitAdd(rd, fs, ft, &ov, &sgn);
-	cop2ClampResultReg(rd);
+	cop2ClampResultRegIf(rd, inClean);
 	cop2EmitSaturateAtMax(rd, ov, sgn);
 	cop2EmitFlagUpdate(_XYZW_cop2, rd, a64::NoVReg, ov);
-	cop2ApplyDestMaskExplicit(_Fd_cop2, _XYZW_cop2, rd);
+	cop2ApplyClean(_Fd_cop2, _XYZW_cop2, rd, fdClean);
 
 	endMacroOp_arm64(0x110);
 }
@@ -2182,6 +2422,8 @@ void recCOP2_VSUB()
 	// at their real magnitude.
 	a64::VRegister rd;
 	a64::VRegister ov = a64::NoVReg, sgn = a64::NoVReg;
+	const bool fdClean = cop2IsClean(_Fd_cop2);
+	const bool inClean = cop2IsClean(_Fs_cop2) && cop2IsClean(_Ft_cop2);
 	if (_Fs_cop2 == _Ft_cop2)
 	{
 		// PS2 x - x is exactly +0 in every lane: VU floats have no inf/NaN,
@@ -2199,11 +2441,11 @@ void recCOP2_VSUB()
 		const a64::VRegister ft = cop2GetVF(_Ft_cop2);
 		rd = cop2ResultReg(_Fd_cop2, _XYZW_cop2);
 		cop2EmitSub(rd, fs, ft, &ov, &sgn);
-		cop2ClampResultReg(rd);
+		cop2ClampResultRegIf(rd, inClean);
 	}
 	cop2EmitSaturateAtMax(rd, ov, sgn);
 	cop2EmitFlagUpdate(_XYZW_cop2, rd, a64::NoVReg, ov);
-	cop2ApplyDestMaskExplicit(_Fd_cop2, _XYZW_cop2, rd);
+	cop2ApplyClean(_Fd_cop2, _XYZW_cop2, rd, fdClean);
 
 	endMacroOp_arm64(0x110);
 }
@@ -2213,6 +2455,8 @@ void recCOP2_VMUL()
 	if (_Fd_cop2 == 0 && _XYZW_cop2 == 0) return;
 	setupMacroOp_arm64(0x110);
 
+	const bool fdClean = cop2IsClean(_Fd_cop2);
+	const bool fsClean = cop2IsClean(_Fs_cop2), ftClean = cop2IsClean(_Ft_cop2);
 	const a64::VRegister fs = cop2GetVF(_Fs_cop2);
 	const a64::VRegister ft = cop2GetVF(_Ft_cop2);
 	const a64::VRegister ov = cop2EmitMulOverflow(_XYZW_cop2, fs, ft);
@@ -2222,16 +2466,15 @@ void recCOP2_VMUL()
 	// zero. mVU_MUL's table row is (_XYZW_PS) ? (cFs | cFt) : cFs, and a partial
 	// dest field leaving Ft alone is where Jak and Daxter walks off a wild jalr
 	// from `0 * q` with a Q of 0x7FFFFFFF at dest 0xE.
-	cop2ClampOperandInto(RQSCRATCH, fs);
-	cop2ClampOperandInto(RQSCRATCH2, ft);
-	const a64::VRegister mulB = RQSCRATCH2;
-	const a64::VRegister uz = cop2EmitMulExactZero(_XYZW_cop2, RQSCRATCH, mulB);
+	const a64::VRegister mulA = cop2ClampOperandOr(RQSCRATCH, fs, fsClean);
+	const a64::VRegister mulB = cop2ClampOperandOr(RQSCRATCH2, ft, ftClean);
+	const a64::VRegister uz = cop2EmitMulExactZero(_XYZW_cop2, mulA, mulB);
 	const a64::VRegister rd = cop2ResultReg(_Fd_cop2, _XYZW_cop2);
-	cop2EmitDefectiveMul(rd, RQSCRATCH, mulB, a64::VRegister(28, 128), ov.IsValid());
-	cop2ClampResultReg(rd);
+	cop2EmitDefectiveMul(rd, mulA, mulB, a64::VRegister(28, 128), ov.IsValid());
+	cop2ClampResultRegIf(rd, fsClean && ftClean);
 	cop2EmitSaturateAtMax(rd, ov, rd);
 	cop2EmitFlagUpdate(_XYZW_cop2, rd, uz, ov);
-	cop2ApplyDestMaskExplicit(_Fd_cop2, _XYZW_cop2, rd);
+	cop2ApplyClean(_Fd_cop2, _XYZW_cop2, rd, fdClean);
 
 	endMacroOp_arm64(0x110);
 }
@@ -2282,6 +2525,8 @@ static void cop2LoadBroadcast(const a64::VRegister& qreg, int vfReg, int bc)
 	{ \
 		if (_Fd_cop2 == 0 && _XYZW_cop2 == 0) return; \
 		setupMacroOp_arm64(0x110); \
+		const bool fdClean = cop2IsClean(_Fd_cop2); \
+		const bool fsClean = cop2IsClean(_Fs_cop2), ftClean = cop2IsClean(_Ft_cop2); \
 		const a64::VRegister fs = cop2GetVF(_Fs_cop2); \
 		cop2LoadBroadcast(RQSCRATCH2, _Ft_cop2, bc); \
 		a64::VRegister ov = mulClamp \
@@ -2289,19 +2534,18 @@ static void cop2LoadBroadcast(const a64::VRegister& qreg, int vfReg, int bc)
 		a64::VRegister mulA = fs; \
 		if (mulClamp) \
 		{ \
-			cop2ClampOperandInto(RQSCRATCH, fs); \
-			mulA = RQSCRATCH; \
-			cop2ClampOperandInto(RQSCRATCH2, RQSCRATCH2); /* in place */ \
+			mulA = cop2ClampOperandOr(RQSCRATCH, fs, fsClean); \
+			cop2ClampOperandOr(RQSCRATCH2, RQSCRATCH2, ftClean); /* in place */ \
 		} \
 		const a64::VRegister uz = mulClamp \
 			? cop2EmitMulExactZero(_XYZW_cop2, mulA, RQSCRATCH2) : a64::NoVReg; \
 		const a64::VRegister rd = cop2ResultReg(_Fd_cop2, _XYZW_cop2); \
 		a64::VRegister sgn = a64::NoVReg; \
 		emitOp(rd, mulA, RQSCRATCH2, &ov, &sgn); \
-		cop2ClampResultReg(rd); \
+		cop2ClampResultRegIf(rd, fsClean && ftClean); \
 		cop2EmitSaturateAtMax(rd, ov, sgn); \
 		cop2EmitFlagUpdate(_XYZW_cop2, rd, uz, ov); \
-		cop2ApplyDestMaskExplicit(_Fd_cop2, _XYZW_cop2, rd); \
+		cop2ApplyClean(_Fd_cop2, _XYZW_cop2, rd, fdClean); \
 		endMacroOp_arm64(0x110); \
 	}
 
@@ -2389,6 +2633,9 @@ void recCOP2_VMINIi()
 	{ \
 		if (_Fd_cop2 == 0 && _XYZW_cop2 == 0) return; \
 		setupMacroOp_arm64(0x111); \
+		[[maybe_unused]] const bool fdClean = cop2IsClean(_Fd_cop2); \
+		[[maybe_unused]] const bool fsClean = cop2IsClean(_Fs_cop2), ftClean = cop2IsClean(_Ft_cop2); \
+		[[maybe_unused]] const bool accClean = cop2IsClean(kCop2VfCacheACC); \
 		const a64::VRegister fs = cop2GetVF(_Fs_cop2); \
 		armLd1rVU0(RQSCRATCH2.V4S(), &VU0.VI[REG_Q]); \
 		a64::VRegister ov = mulClamp \
@@ -2396,8 +2643,7 @@ void recCOP2_VMINIi()
 		a64::VRegister mulA = fs; \
 		if (mulClamp) \
 		{ \
-			cop2ClampOperandInto(RQSCRATCH, fs); \
-			mulA = RQSCRATCH; \
+			mulA = cop2ClampOperandOr(RQSCRATCH, fs, fsClean); \
 			cop2ClampOperandInto(RQSCRATCH2, RQSCRATCH2); /* in place */ \
 		} \
 		const a64::VRegister uz = mulClamp \
@@ -2408,7 +2654,7 @@ void recCOP2_VMINIi()
 		cop2ClampResultReg(rd); \
 		cop2EmitSaturateAtMax(rd, ov, sgn); \
 		cop2EmitFlagUpdate(_XYZW_cop2, rd, uz, ov); \
-		cop2ApplyDestMaskExplicit(_Fd_cop2, _XYZW_cop2, rd); \
+		cop2ApplyClean(_Fd_cop2, _XYZW_cop2, rd, fdClean); \
 		endMacroOp_arm64(0x111); \
 	}
 
@@ -2422,6 +2668,9 @@ COP2_Q_OP(MULq, cop2EmitMul, true)
 	{ \
 		if (_Fd_cop2 == 0 && _XYZW_cop2 == 0) return; \
 		setupMacroOp_arm64(0x110); \
+		[[maybe_unused]] const bool fdClean = cop2IsClean(_Fd_cop2); \
+		[[maybe_unused]] const bool fsClean = cop2IsClean(_Fs_cop2), ftClean = cop2IsClean(_Ft_cop2); \
+		[[maybe_unused]] const bool accClean = cop2IsClean(kCop2VfCacheACC); \
 		const a64::VRegister fs = cop2GetVF(_Fs_cop2); \
 		armLd1rVU0(RQSCRATCH2.V4S(), &VU0.VI[REG_I]); \
 		a64::VRegister ov = mulClamp \
@@ -2429,8 +2678,7 @@ COP2_Q_OP(MULq, cop2EmitMul, true)
 		a64::VRegister mulA = fs; \
 		if (mulClamp) \
 		{ \
-			cop2ClampOperandInto(RQSCRATCH, fs); \
-			mulA = RQSCRATCH; \
+			mulA = cop2ClampOperandOr(RQSCRATCH, fs, fsClean); \
 			cop2ClampOperandInto(RQSCRATCH2, RQSCRATCH2); /* in place */ \
 		} \
 		const a64::VRegister uz = mulClamp \
@@ -2441,7 +2689,7 @@ COP2_Q_OP(MULq, cop2EmitMul, true)
 		cop2ClampResultReg(rd); \
 		cop2EmitSaturateAtMax(rd, ov, sgn); \
 		cop2EmitFlagUpdate(_XYZW_cop2, rd, uz, ov); \
-		cop2ApplyDestMaskExplicit(_Fd_cop2, _XYZW_cop2, rd); \
+		cop2ApplyClean(_Fd_cop2, _XYZW_cop2, rd, fdClean); \
 		endMacroOp_arm64(0x110); \
 	}
 
@@ -2461,15 +2709,18 @@ void recCOP2_VMADD()
 	if (_Fd_cop2 == 0 && _XYZW_cop2 == 0) return;
 	setupMacroOp_arm64(0x110);
 
-	const a64::VRegister fs = cop2ProductOperand(RQSCRATCH, cop2GetVF(_Fs_cop2));
-	const a64::VRegister ft = cop2ProductOperand(RQSCRATCH2, cop2GetVF(_Ft_cop2));
+	const bool fdClean = cop2IsClean(_Fd_cop2);
+	const bool fsClean = cop2IsClean(_Fs_cop2), ftClean = cop2IsClean(_Ft_cop2);
+	const bool accClean = cop2IsClean(kCop2VfCacheACC);
+	const a64::VRegister fs = cop2ProductOperand(RQSCRATCH, cop2GetVF(_Fs_cop2), fsClean);
+	const a64::VRegister ft = cop2ProductOperand(RQSCRATCH2, cop2GetVF(_Ft_cop2), ftClean);
 	const a64::VRegister rd = cop2ResultReg(_Fd_cop2, _XYZW_cop2);
 	cop2EmitDefectiveMul(rd, fs, ft, kCop2MulDeficitScratch, false);
 	const a64::VRegister acc = cop2GetACC();
 	cop2EmitAccAdd(rd, acc, rd);
-	cop2ClampResultReg(rd);
+	cop2ClampResultRegIf(rd, fsClean && ftClean && accClean);
 	cop2EmitFlagUpdate(_XYZW_cop2, rd);
-	cop2ApplyDestMaskExplicit(_Fd_cop2, _XYZW_cop2, rd);
+	cop2ApplyClean(_Fd_cop2, _XYZW_cop2, rd, fdClean);
 
 	endMacroOp_arm64(0x110);
 }
@@ -2480,16 +2731,19 @@ void recCOP2_VMSUB()
 	if (_Fd_cop2 == 0 && _XYZW_cop2 == 0) return;
 	setupMacroOp_arm64(0x110);
 
+	const bool fdClean = cop2IsClean(_Fd_cop2);
+	const bool fsClean = cop2IsClean(_Fs_cop2), ftClean = cop2IsClean(_Ft_cop2);
+	const bool accClean = cop2IsClean(kCop2VfCacheACC);
 	const a64::VRegister fs = cop2GetVF(_Fs_cop2);
-	const a64::VRegister ft = cop2ProductOperand(RQSCRATCH, cop2GetVF(_Ft_cop2));
-	cop2ClampOperandInto(RQSCRATCH2, fs);
+	const a64::VRegister ft = cop2ProductOperand(RQSCRATCH, cop2GetVF(_Ft_cop2), ftClean);
+	const a64::VRegister mulA = cop2ClampOperandOr(RQSCRATCH2, fs, fsClean);
 	const a64::VRegister rd = cop2ResultReg(_Fd_cop2, _XYZW_cop2);
-	cop2EmitDefectiveMul(rd, RQSCRATCH2, ft, kCop2MulDeficitScratch, false);
+	cop2EmitDefectiveMul(rd, mulA, ft, kCop2MulDeficitScratch, false);
 	const a64::VRegister acc = cop2GetACC();
 	cop2EmitAccSub(rd, acc, rd);
-	cop2ClampResultReg(rd);
+	cop2ClampResultRegIf(rd, fsClean && ftClean && accClean);
 	cop2EmitFlagUpdate(_XYZW_cop2, rd);
-	cop2ApplyDestMaskExplicit(_Fd_cop2, _XYZW_cop2, rd);
+	cop2ApplyClean(_Fd_cop2, _XYZW_cop2, rd, fdClean);
 
 	endMacroOp_arm64(0x110);
 }
@@ -2507,29 +2761,26 @@ void recCOP2_VMSUB()
 	{ \
 		if (_Fd_cop2 == 0 && _XYZW_cop2 == 0) return; \
 		setupMacroOp_arm64(0x110); \
+		const bool fdClean = cop2IsClean(_Fd_cop2); \
+		const bool fsClean = cop2IsClean(_Fs_cop2), ftClean = cop2IsClean(_Ft_cop2); \
+		const bool accClean = cop2IsClean(kCop2VfCacheACC); \
 		const a64::VRegister fs = cop2GetVF(_Fs_cop2); \
 		a64::VRegister mulA = fs; \
 		if (clampFs || cop2ClampProducts()) \
-		{ \
-			cop2ClampOperandInto(RQSCRATCH, fs); \
-			mulA = RQSCRATCH; \
-		} \
+			mulA = cop2ClampOperandOr(RQSCRATCH, fs, fsClean); \
 		cop2LoadBroadcast(RQSCRATCH2, _Ft_cop2, bc); \
 		if (clampFtAcc || cop2ClampProducts()) \
-			cop2ClampOperandInto(RQSCRATCH2, RQSCRATCH2); /* in place */ \
+			cop2ClampOperandOr(RQSCRATCH2, RQSCRATCH2, ftClean); /* in place */ \
 		const a64::VRegister rd = cop2ResultReg(_Fd_cop2, _XYZW_cop2); \
 		cop2EmitDefectiveMul(rd, mulA, RQSCRATCH2, kCop2MulDeficitScratch, false); \
 		const a64::VRegister acc = cop2GetACC(); \
 		if (clampFtAcc) \
-		{ \
-			cop2ClampOperandInto(RQSCRATCH2, acc); \
-			emitOp(rd, RQSCRATCH2, rd); \
-		} \
+			emitOp(rd, cop2ClampOperandOr(RQSCRATCH2, acc, accClean), rd); \
 		else \
 			emitOp(rd, acc, rd); \
-		cop2ClampResultReg(rd); \
+		cop2ClampResultRegIf(rd, fsClean && ftClean && accClean); \
 		cop2EmitFlagUpdate(_XYZW_cop2, rd); \
-		cop2ApplyDestMaskExplicit(_Fd_cop2, _XYZW_cop2, rd); \
+		cop2ApplyClean(_Fd_cop2, _XYZW_cop2, rd, fdClean); \
 		endMacroOp_arm64(0x110); \
 	}
 
@@ -2549,7 +2800,10 @@ COP2_MADD_BC(MSUBw, cop2EmitAccSub, 3, false, false)
 	{ \
 		if (_Fd_cop2 == 0 && _XYZW_cop2 == 0) return; \
 		setupMacroOp_arm64(0x111); \
-		const a64::VRegister fs = cop2ProductOperand(RQSCRATCH, cop2GetVF(_Fs_cop2)); \
+		[[maybe_unused]] const bool fdClean = cop2IsClean(_Fd_cop2); \
+		[[maybe_unused]] const bool fsClean = cop2IsClean(_Fs_cop2), ftClean = cop2IsClean(_Ft_cop2); \
+		[[maybe_unused]] const bool accClean = cop2IsClean(kCop2VfCacheACC); \
+		const a64::VRegister fs = cop2ProductOperand(RQSCRATCH, cop2GetVF(_Fs_cop2), fsClean); \
 		armLd1rVU0(RQSCRATCH2.V4S(), &VU0.VI[REG_Q]); \
 		const a64::VRegister ft = cop2ProductOperand(RQSCRATCH2, RQSCRATCH2); \
 		const a64::VRegister rd = cop2ResultReg(_Fd_cop2, _XYZW_cop2); \
@@ -2558,7 +2812,7 @@ COP2_MADD_BC(MSUBw, cop2EmitAccSub, 3, false, false)
 		emitOp(rd, acc, rd); \
 		cop2ClampResultReg(rd); \
 		cop2EmitFlagUpdate(_XYZW_cop2, rd); \
-		cop2ApplyDestMaskExplicit(_Fd_cop2, _XYZW_cop2, rd); \
+		cop2ApplyClean(_Fd_cop2, _XYZW_cop2, rd, fdClean); \
 		endMacroOp_arm64(0x111); \
 	}
 
@@ -2571,7 +2825,10 @@ COP2_MADD_Q(MSUBq, cop2EmitAccSub)
 	{ \
 		if (_Fd_cop2 == 0 && _XYZW_cop2 == 0) return; \
 		setupMacroOp_arm64(0x110); \
-		const a64::VRegister fs = cop2ProductOperand(RQSCRATCH, cop2GetVF(_Fs_cop2)); \
+		[[maybe_unused]] const bool fdClean = cop2IsClean(_Fd_cop2); \
+		[[maybe_unused]] const bool fsClean = cop2IsClean(_Fs_cop2), ftClean = cop2IsClean(_Ft_cop2); \
+		[[maybe_unused]] const bool accClean = cop2IsClean(kCop2VfCacheACC); \
+		const a64::VRegister fs = cop2ProductOperand(RQSCRATCH, cop2GetVF(_Fs_cop2), fsClean); \
 		armLd1rVU0(RQSCRATCH2.V4S(), &VU0.VI[REG_I]); \
 		const a64::VRegister ft = cop2ProductOperand(RQSCRATCH2, RQSCRATCH2); \
 		const a64::VRegister rd = cop2ResultReg(_Fd_cop2, _XYZW_cop2); \
@@ -2580,7 +2837,7 @@ COP2_MADD_Q(MSUBq, cop2EmitAccSub)
 		emitOp(rd, acc, rd); \
 		cop2ClampResultReg(rd); \
 		cop2EmitFlagUpdate(_XYZW_cop2, rd); \
-		cop2ApplyDestMaskExplicit(_Fd_cop2, _XYZW_cop2, rd); \
+		cop2ApplyClean(_Fd_cop2, _XYZW_cop2, rd, fdClean); \
 		endMacroOp_arm64(0x110); \
 	}
 
@@ -2613,23 +2870,26 @@ void recCOP2_VOPMSUB()
 	if (_Fd_cop2 == 0 && _XYZW_cop2 == 0) return;
 	setupMacroOp_arm64(0x110);
 
+	const bool fdClean = cop2IsClean(_Fd_cop2);
+	const bool fsClean = cop2IsClean(_Fs_cop2), ftClean = cop2IsClean(_Ft_cop2);
+	const bool accClean = cop2IsClean(kCop2VfCacheACC);
 	const a64::VRegister fs = cop2GetVF(_Fs_cop2);
 	const a64::VRegister ft = cop2GetVF(_Ft_cop2);
 	const a64::VRegister acc = cop2GetACC();
 
 	const a64::VRegister fsRot = a64::VRegister(28, 128);
 	const a64::VRegister ftRot = a64::VRegister(27, 128);
-	cop2EmitOpRotate(fs, ft, fsRot, ftRot);
-	cop2ProductOperand(fsRot, fsRot);
-	cop2ProductOperand(ftRot, ftRot);
+	cop2EmitOpRotate(fs, ft, fsRot, ftRot); // ftRot's w is +0: clean whenever ft is
+	cop2ProductOperand(fsRot, fsRot, fsClean);
+	cop2ProductOperand(ftRot, ftRot, ftClean);
 
 	// Separate FMUL+FSUB for PS2 rounding. The rotated pair holds q27 and q28,
 	// so the deficit's second scratch is RQSCRATCH2, which this op never uses.
 	cop2EmitDefectiveMul(RQSCRATCH, fsRot, ftRot, RQSCRATCH2, false);
 	cop2EmitAccSub(RQSCRATCH, acc, RQSCRATCH);
-	cop2ClampResult();
+	cop2ClampResultRegIf(RQSCRATCH, fsClean && ftClean && accClean);
 	cop2EmitFlagUpdate(_XYZW_cop2);
-	cop2ApplyDestMask(_Fd_cop2);
+	cop2ApplyClean(_Fd_cop2, _XYZW_cop2, RQSCRATCH, fdClean);
 
 	endMacroOp_arm64(0x110);
 }
@@ -2643,21 +2903,24 @@ void recCOP2_VOPMSUB()
 	void recCOP2_V##name() \
 	{ \
 		setupMacroOp_arm64(0x110); \
+		[[maybe_unused]] const bool fdClean = cop2IsClean(_Fd_cop2); \
+		[[maybe_unused]] const bool fsClean = cop2IsClean(_Fs_cop2), ftClean = cop2IsClean(_Ft_cop2); \
+		[[maybe_unused]] const bool accClean = cop2IsClean(kCop2VfCacheACC); \
 		const a64::VRegister fs = cop2GetVF(_Fs_cop2); \
 		const a64::VRegister ft = cop2GetVF(_Ft_cop2); \
 		a64::VRegister ov = isMul \
 			? cop2EmitMulOverflow(_XYZW_cop2, fs, ft) : a64::NoVReg; \
-		const a64::VRegister mulA = isMul ? cop2ProductOperand(RQSCRATCH, fs) : fs; \
-		const a64::VRegister mulB = isMul ? cop2ProductOperand(RQSCRATCH2, ft) : ft; \
+		const a64::VRegister mulA = isMul ? cop2ProductOperand(RQSCRATCH, fs, fsClean) : fs; \
+		const a64::VRegister mulB = isMul ? cop2ProductOperand(RQSCRATCH2, ft, ftClean) : ft; \
 		const a64::VRegister uz = isMul \
 			? cop2EmitMulExactZero(_XYZW_cop2, mulA, mulB) : a64::NoVReg; \
 		const a64::VRegister rdA = cop2ResultRegACC(_XYZW_cop2); \
 		a64::VRegister sgn = a64::NoVReg; \
 		emitOp(rdA, mulA, mulB, &ov, &sgn); \
-		cop2ClampResultReg(rdA); \
+		cop2ClampResultRegIf(rdA, fsClean && ftClean); \
 		cop2EmitSaturateAtMax(rdA, ov, sgn); \
 		cop2EmitFlagUpdate(_XYZW_cop2, rdA, uz, ov); \
-		cop2ApplyDestMaskACC(rdA); \
+		cop2ApplyCleanACC(_XYZW_cop2, rdA, accClean); \
 		endMacroOp_arm64(0x110); \
 	}
 
@@ -2672,6 +2935,9 @@ COP2_ACCUM_OP(MULA, cop2EmitMul, true)
 	void recCOP2_V##name() \
 	{ \
 		setupMacroOp_arm64(0x110); \
+		[[maybe_unused]] const bool fdClean = cop2IsClean(_Fd_cop2); \
+		[[maybe_unused]] const bool fsClean = cop2IsClean(_Fs_cop2), ftClean = cop2IsClean(_Ft_cop2); \
+		[[maybe_unused]] const bool accClean = cop2IsClean(kCop2VfCacheACC); \
 		const a64::VRegister fs = cop2GetVF(_Fs_cop2); \
 		cop2LoadBroadcast(RQSCRATCH2, _Ft_cop2, bc); \
 		a64::VRegister ov = mulClamp \
@@ -2679,19 +2945,18 @@ COP2_ACCUM_OP(MULA, cop2EmitMul, true)
 		a64::VRegister mulA = fs; \
 		if (mulClamp) \
 		{ \
-			cop2ClampOperandInto(RQSCRATCH, fs); \
-			mulA = RQSCRATCH; \
-			cop2ClampOperandInto(RQSCRATCH2, RQSCRATCH2); /* in place */ \
+			mulA = cop2ClampOperandOr(RQSCRATCH, fs, fsClean); \
+			cop2ClampOperandOr(RQSCRATCH2, RQSCRATCH2, ftClean); /* in place */ \
 		} \
 		const a64::VRegister uz = mulClamp \
 			? cop2EmitMulExactZero(_XYZW_cop2, mulA, RQSCRATCH2) : a64::NoVReg; \
 		const a64::VRegister rdA = cop2ResultRegACC(_XYZW_cop2); \
 		a64::VRegister sgn = a64::NoVReg; \
 		emitOp(rdA, mulA, RQSCRATCH2, &ov, &sgn); \
-		cop2ClampResultReg(rdA); \
+		cop2ClampResultRegIf(rdA, fsClean && ftClean); \
 		cop2EmitSaturateAtMax(rdA, ov, sgn); \
 		cop2EmitFlagUpdate(_XYZW_cop2, rdA, uz, ov); \
-		cop2ApplyDestMaskACC(rdA); \
+		cop2ApplyCleanACC(_XYZW_cop2, rdA, accClean); \
 		endMacroOp_arm64(0x110); \
 	}
 
@@ -2722,11 +2987,14 @@ COP2_ACCUM_BC(MULAw, cop2EmitMul, 3, true)
 	void recCOP2_V##name() \
 	{ \
 		setupMacroOp_arm64(0x111); \
+		[[maybe_unused]] const bool fdClean = cop2IsClean(_Fd_cop2); \
+		[[maybe_unused]] const bool fsClean = cop2IsClean(_Fs_cop2), ftClean = cop2IsClean(_Ft_cop2); \
+		[[maybe_unused]] const bool accClean = cop2IsClean(kCop2VfCacheACC); \
 		const a64::VRegister fs = cop2GetVF(_Fs_cop2); \
 		armLd1rVU0(RQSCRATCH2.V4S(), &VU0.VI[REG_Q]); \
 		a64::VRegister ov = isMul \
 			? cop2EmitMulOverflow(_XYZW_cop2, fs, RQSCRATCH2) : a64::NoVReg; \
-		const a64::VRegister mulA = isMul ? cop2ProductOperand(RQSCRATCH, fs) : fs; \
+		const a64::VRegister mulA = isMul ? cop2ProductOperand(RQSCRATCH, fs, fsClean) : fs; \
 		const a64::VRegister mulB = isMul ? cop2ProductOperand(RQSCRATCH2, RQSCRATCH2) : RQSCRATCH2; \
 		const a64::VRegister uz = isMul \
 			? cop2EmitMulExactZero(_XYZW_cop2, mulA, mulB) : a64::NoVReg; \
@@ -2736,7 +3004,7 @@ COP2_ACCUM_BC(MULAw, cop2EmitMul, 3, true)
 		cop2ClampResultReg(rdA); \
 		cop2EmitSaturateAtMax(rdA, ov, sgn); \
 		cop2EmitFlagUpdate(_XYZW_cop2, rdA, uz, ov); \
-		cop2ApplyDestMaskACC(rdA); \
+		cop2ApplyCleanACC(_XYZW_cop2, rdA, accClean); \
 		endMacroOp_arm64(0x111); \
 	}
 
@@ -2749,11 +3017,14 @@ COP2_ACCUM_Q(MULAq, cop2EmitMul, true)
 	void recCOP2_V##name() \
 	{ \
 		setupMacroOp_arm64(0x110); \
+		[[maybe_unused]] const bool fdClean = cop2IsClean(_Fd_cop2); \
+		[[maybe_unused]] const bool fsClean = cop2IsClean(_Fs_cop2), ftClean = cop2IsClean(_Ft_cop2); \
+		[[maybe_unused]] const bool accClean = cop2IsClean(kCop2VfCacheACC); \
 		const a64::VRegister fs = cop2GetVF(_Fs_cop2); \
 		armLd1rVU0(RQSCRATCH2.V4S(), &VU0.VI[REG_I]); \
 		a64::VRegister ov = isMul \
 			? cop2EmitMulOverflow(_XYZW_cop2, fs, RQSCRATCH2) : a64::NoVReg; \
-		const a64::VRegister mulA = isMul ? cop2ProductOperand(RQSCRATCH, fs) : fs; \
+		const a64::VRegister mulA = isMul ? cop2ProductOperand(RQSCRATCH, fs, fsClean) : fs; \
 		const a64::VRegister mulB = isMul ? cop2ProductOperand(RQSCRATCH2, RQSCRATCH2) : RQSCRATCH2; \
 		const a64::VRegister uz = isMul \
 			? cop2EmitMulExactZero(_XYZW_cop2, mulA, mulB) : a64::NoVReg; \
@@ -2763,7 +3034,7 @@ COP2_ACCUM_Q(MULAq, cop2EmitMul, true)
 		cop2ClampResultReg(rdA); \
 		cop2EmitSaturateAtMax(rdA, ov, sgn); \
 		cop2EmitFlagUpdate(_XYZW_cop2, rdA, uz, ov); \
-		cop2ApplyDestMaskACC(rdA); \
+		cop2ApplyCleanACC(_XYZW_cop2, rdA, accClean); \
 		endMacroOp_arm64(0x110); \
 	}
 
@@ -2777,15 +3048,18 @@ COP2_ACCUM_I(MULAi, cop2EmitMul, true)
 	void recCOP2_V##name() \
 	{ \
 		setupMacroOp_arm64(0x110); \
-		const a64::VRegister fs = cop2ProductOperand(RQSCRATCH, cop2GetVF(_Fs_cop2)); \
-		const a64::VRegister ft = cop2ProductOperand(RQSCRATCH2, cop2GetVF(_Ft_cop2)); \
+		[[maybe_unused]] const bool fdClean = cop2IsClean(_Fd_cop2); \
+		[[maybe_unused]] const bool fsClean = cop2IsClean(_Fs_cop2), ftClean = cop2IsClean(_Ft_cop2); \
+		[[maybe_unused]] const bool accClean = cop2IsClean(kCop2VfCacheACC); \
+		const a64::VRegister fs = cop2ProductOperand(RQSCRATCH, cop2GetVF(_Fs_cop2), fsClean); \
+		const a64::VRegister ft = cop2ProductOperand(RQSCRATCH2, cop2GetVF(_Ft_cop2), ftClean); \
 		cop2EmitDefectiveMul(RQSCRATCH, fs, ft, kCop2MulDeficitScratch, false); \
 		const a64::VRegister acc = cop2GetACC(); \
 		const a64::VRegister rdA = (_XYZW_cop2 == 0xF) ? acc : RQSCRATCH; \
 		emitOp(rdA, acc, RQSCRATCH); \
-		cop2ClampResultReg(rdA); \
+		cop2ClampResultRegIf(rdA, fsClean && ftClean && accClean); \
 		cop2EmitFlagUpdate(_XYZW_cop2, rdA); \
-		cop2ApplyDestMaskACC(rdA); \
+		cop2ApplyCleanACC(_XYZW_cop2, rdA, accClean); \
 		endMacroOp_arm64(0x110); \
 	}
 
@@ -2804,23 +3078,25 @@ COP2_MADDA_OP(MSUBA, cop2EmitSub)
 	void recCOP2_V##name() \
 	{ \
 		setupMacroOp_arm64(0x110); \
+		[[maybe_unused]] const bool fdClean = cop2IsClean(_Fd_cop2); \
+		[[maybe_unused]] const bool fsClean = cop2IsClean(_Fs_cop2), ftClean = cop2IsClean(_Ft_cop2); \
+		[[maybe_unused]] const bool accClean = cop2IsClean(kCop2VfCacheACC); \
 		const a64::VRegister fs = cop2GetVF(_Fs_cop2); \
 		a64::VRegister mulA = fs; \
 		if (clampFs || cop2ClampProducts()) \
 		{ \
-			cop2ClampOperandInto(RQSCRATCH, fs); \
-			mulA = RQSCRATCH; \
+			mulA = cop2ClampOperandOr(RQSCRATCH, fs, fsClean); \
 		} \
 		cop2LoadBroadcast(RQSCRATCH2, _Ft_cop2, bc); \
 		if (cop2ClampProducts()) \
-			cop2ClampOperandInto(RQSCRATCH2, RQSCRATCH2); /* in place */ \
+			cop2ClampOperandOr(RQSCRATCH2, RQSCRATCH2, ftClean); /* in place */ \
 		cop2EmitDefectiveMul(RQSCRATCH, mulA, RQSCRATCH2, kCop2MulDeficitScratch, false); \
 		const a64::VRegister acc = cop2GetACC(); \
 		const a64::VRegister rdA = (_XYZW_cop2 == 0xF) ? acc : RQSCRATCH; \
 		emitOp(rdA, acc, RQSCRATCH); \
-		cop2ClampResultReg(rdA); \
+		cop2ClampResultRegIf(rdA, fsClean && ftClean && accClean); \
 		cop2EmitFlagUpdate(_XYZW_cop2, rdA); \
-		cop2ApplyDestMaskACC(rdA); \
+		cop2ApplyCleanACC(_XYZW_cop2, rdA, accClean); \
 		endMacroOp_arm64(0x110); \
 	}
 
@@ -2839,7 +3115,10 @@ COP2_MADDA_BC(MSUBAw, cop2EmitSub, 3, false)
 	void recCOP2_V##name() \
 	{ \
 		setupMacroOp_arm64(0x111); \
-		const a64::VRegister fs = cop2ProductOperand(RQSCRATCH, cop2GetVF(_Fs_cop2)); \
+		[[maybe_unused]] const bool fdClean = cop2IsClean(_Fd_cop2); \
+		[[maybe_unused]] const bool fsClean = cop2IsClean(_Fs_cop2), ftClean = cop2IsClean(_Ft_cop2); \
+		[[maybe_unused]] const bool accClean = cop2IsClean(kCop2VfCacheACC); \
+		const a64::VRegister fs = cop2ProductOperand(RQSCRATCH, cop2GetVF(_Fs_cop2), fsClean); \
 		armLd1rVU0(RQSCRATCH2.V4S(), &VU0.VI[REG_Q]); \
 		const a64::VRegister ft = cop2ProductOperand(RQSCRATCH2, RQSCRATCH2); \
 		cop2EmitDefectiveMul(RQSCRATCH, fs, ft, kCop2MulDeficitScratch, false); \
@@ -2848,7 +3127,7 @@ COP2_MADDA_BC(MSUBAw, cop2EmitSub, 3, false)
 		emitOp(rdA, acc, RQSCRATCH); \
 		cop2ClampResultReg(rdA); \
 		cop2EmitFlagUpdate(_XYZW_cop2, rdA); \
-		cop2ApplyDestMaskACC(rdA); \
+		cop2ApplyCleanACC(_XYZW_cop2, rdA, accClean); \
 		endMacroOp_arm64(0x111); \
 	}
 
@@ -2860,7 +3139,10 @@ COP2_MADDA_Q(MSUBAq, cop2EmitSub)
 	void recCOP2_V##name() \
 	{ \
 		setupMacroOp_arm64(0x110); \
-		const a64::VRegister fs = cop2ProductOperand(RQSCRATCH, cop2GetVF(_Fs_cop2)); \
+		[[maybe_unused]] const bool fdClean = cop2IsClean(_Fd_cop2); \
+		[[maybe_unused]] const bool fsClean = cop2IsClean(_Fs_cop2), ftClean = cop2IsClean(_Ft_cop2); \
+		[[maybe_unused]] const bool accClean = cop2IsClean(kCop2VfCacheACC); \
+		const a64::VRegister fs = cop2ProductOperand(RQSCRATCH, cop2GetVF(_Fs_cop2), fsClean); \
 		armLd1rVU0(RQSCRATCH2.V4S(), &VU0.VI[REG_I]); \
 		const a64::VRegister ft = cop2ProductOperand(RQSCRATCH2, RQSCRATCH2); \
 		cop2EmitDefectiveMul(RQSCRATCH, fs, ft, kCop2MulDeficitScratch, false); \
@@ -2869,7 +3151,7 @@ COP2_MADDA_Q(MSUBAq, cop2EmitSub)
 		emitOp(rdA, acc, RQSCRATCH); \
 		cop2ClampResultReg(rdA); \
 		cop2EmitFlagUpdate(_XYZW_cop2, rdA); \
-		cop2ApplyDestMaskACC(rdA); \
+		cop2ApplyCleanACC(_XYZW_cop2, rdA, accClean); \
 		endMacroOp_arm64(0x110); \
 	}
 
@@ -2880,6 +3162,8 @@ COP2_MADDA_I(MSUBAi, cop2EmitSub)
 void recCOP2_VOPMULA()
 {
 	setupMacroOp_arm64(0x110);
+	const bool fsClean = cop2IsClean(_Fs_cop2), ftClean = cop2IsClean(_Ft_cop2);
+	const bool accClean = cop2IsClean(kCop2VfCacheACC);
 	const a64::VRegister fs = cop2GetVF(_Fs_cop2);
 	const a64::VRegister ft = cop2GetVF(_Ft_cop2);
 
@@ -2889,8 +3173,8 @@ void recCOP2_VOPMULA()
 	const a64::VRegister fsRot = a64::VRegister(28, 128);
 	const a64::VRegister ftRot = RQSCRATCH2;
 	cop2EmitOpRotate(fs, ft, fsRot, ftRot);
-	cop2ProductOperand(fsRot, fsRot);
-	cop2ProductOperand(ftRot, ftRot);
+	cop2ProductOperand(fsRot, fsRot, fsClean);
+	cop2ProductOperand(ftRot, ftRot, ftClean);
 
 	cop2EmitDefectiveMul(RQSCRATCH, fsRot, ftRot, kCop2MulDeficitScratch, false);
 	// After the multiply: the rotated operands are what both predicates read,
@@ -2903,11 +3187,11 @@ void recCOP2_VOPMULA()
 	const a64::VRegister uz = cop2EmitMulExactZero(_XYZW_cop2, fsRot, ftRot);
 	const a64::VRegister ov = cop2EmitMulOverflow(_XYZW_cop2, fsRot, ftRot,
 		/*k=*/RQSCRATCH2);
-	cop2ClampResult();
+	cop2ClampResultRegIf(RQSCRATCH, fsClean && ftClean);
 	cop2EmitSaturateAtMax(RQSCRATCH, ov, RQSCRATCH);
 	cop2EmitFlagUpdate(_XYZW_cop2, RQSCRATCH, uz, ov);
 
-	cop2ApplyDestMaskACC(RQSCRATCH);
+	cop2ApplyCleanACC(_XYZW_cop2, RQSCRATCH, accClean);
 	endMacroOp_arm64(0x110);
 }
 
@@ -2920,10 +3204,11 @@ void recCOP2_VITOF0()
 	cop2EmitConditionalSync(false, _vu0FinishMicro);
 	if (_Ft_cop2 == 0) return;
 
+	const bool ftWasClean = cop2IsClean(_Ft_cop2); // int to float: always finite, so clean
 	const a64::VRegister src = cop2GetVF(_Fs_cop2);
 	const a64::VRegister rd = cop2ResultReg(_Ft_cop2, _XYZW_cop2);
 	armAsm->Scvtf(rd.V4S(), src.V4S());
-	cop2ApplyDestMaskExplicit(_Ft_cop2, _XYZW_cop2, rd);
+	cop2ApplyClean(_Ft_cop2, _XYZW_cop2, rd, ftWasClean);
 }
 
 void recCOP2_VITOF4()
@@ -2931,10 +3216,11 @@ void recCOP2_VITOF4()
 	cop2EmitConditionalSync(false, _vu0FinishMicro);
 	if (_Ft_cop2 == 0) return;
 
+	const bool ftWasClean = cop2IsClean(_Ft_cop2); // int to float: always finite, so clean
 	const a64::VRegister src = cop2GetVF(_Fs_cop2);
 	const a64::VRegister rd = cop2ResultReg(_Ft_cop2, _XYZW_cop2);
 	armAsm->Scvtf(rd.V4S(), src.V4S(), 4);
-	cop2ApplyDestMaskExplicit(_Ft_cop2, _XYZW_cop2, rd);
+	cop2ApplyClean(_Ft_cop2, _XYZW_cop2, rd, ftWasClean);
 }
 
 void recCOP2_VITOF12()
@@ -2942,10 +3228,11 @@ void recCOP2_VITOF12()
 	cop2EmitConditionalSync(false, _vu0FinishMicro);
 	if (_Ft_cop2 == 0) return;
 
+	const bool ftWasClean = cop2IsClean(_Ft_cop2); // int to float: always finite, so clean
 	const a64::VRegister src = cop2GetVF(_Fs_cop2);
 	const a64::VRegister rd = cop2ResultReg(_Ft_cop2, _XYZW_cop2);
 	armAsm->Scvtf(rd.V4S(), src.V4S(), 12);
-	cop2ApplyDestMaskExplicit(_Ft_cop2, _XYZW_cop2, rd);
+	cop2ApplyClean(_Ft_cop2, _XYZW_cop2, rd, ftWasClean);
 }
 
 void recCOP2_VITOF15()
@@ -2953,10 +3240,11 @@ void recCOP2_VITOF15()
 	cop2EmitConditionalSync(false, _vu0FinishMicro);
 	if (_Ft_cop2 == 0) return;
 
+	const bool ftWasClean = cop2IsClean(_Ft_cop2); // int to float: always finite, so clean
 	const a64::VRegister src = cop2GetVF(_Fs_cop2);
 	const a64::VRegister rd = cop2ResultReg(_Ft_cop2, _XYZW_cop2);
 	armAsm->Scvtf(rd.V4S(), src.V4S(), 15);
-	cop2ApplyDestMaskExplicit(_Ft_cop2, _XYZW_cop2, rd);
+	cop2ApplyClean(_Ft_cop2, _XYZW_cop2, rd, ftWasClean);
 }
 
 // Float→signed-int convert (Fcvtzs) with NaN saturation, for COP2 macro-mode
@@ -3060,9 +3348,15 @@ static void cop2EmitSyncFDiv()
 	// Chain start on this op: seed the scratch from VI (leaves the value in
 	// RWSCRATCH). Mid-chain: reload the persistent scratch.
 	if (cop2StatusDenormAtSetup())
+	{
+		s_cop2VfCache.flagsPending = false;
 		cop2EmitDenormalizeStatusFlag();
+	}
 	else
+	{
+		cop2FlagsMaterialize(); // the divides flush the cache first; kept for any other route here
 		armAsm->Ldr(RWSCRATCH, armCpuRegMem(&_cpuRegistersPack.cop2Rec.denormStatusFlag));
+	}
 
 	// scratch = (scratch & ~0xc0000) | (DI << 14) | (DI << 20)
 	// DI = statusflag & 0x30 (norm-position current D/I): <<14 lands the
@@ -3533,8 +3827,51 @@ int cop2flags(u32 code)
 // MTIR/MFIR/ILWR/ISWR/R* — VF via microVU0.regAlloc), the DIV family and
 // VCLIP (raw scalar lane reads), and every unknown-op hole. Table layout:
 // recCOP2t / recCOP2SPECIAL1t / recCOP2SPECIAL2t (iR5900Misc-arm64.cpp).
+// With the wide cache (cop2WideCache) also the EE ops that cannot reach q16-q20 or VU0's state:
+// plain integer ALU ops and fastmem GPR loads/stores (a fault's thunk keeps the occupied slots;
+// their softmem and MMI paths go through iFlushCall, which flushes the cache), PREF, and the
+// cache-aware transfers LQC2/SQC2/QMFC2/QMTC2. Not: trapping ADD/SUB/DADD/DSUB, HI/LO and
+// MULT/DIV, unaligned LWL..SDR, MMI, COP0, COP1 (the FPU's model calls), branches and jumps.
+static bool cop2EeOpPreservesVfCache(u32 code)
+{
+	const u32 op = code >> 26;
+	if (op == 0)
+	{
+		switch (code & 0x3F)
+		{
+			case 0x00: case 0x02: case 0x03: case 0x04: case 0x06: case 0x07: // shifts
+			case 0x0A: case 0x0B:                                             // MOVZ MOVN
+			case 0x14: case 0x16: case 0x17:                                  // DSLLV DSRLV DSRAV
+			case 0x21: case 0x23: case 0x24: case 0x25: case 0x26: case 0x27: // ADDU SUBU AND OR XOR NOR
+			case 0x2A: case 0x2B: case 0x2D: case 0x2F:                       // SLT SLTU DADDU DSUBU
+			case 0x38: case 0x3A: case 0x3B: case 0x3C: case 0x3E: case 0x3F: // DSLL.. DSRA32
+				return true;
+			default:
+				return false;
+		}
+	}
+	switch (op)
+	{
+		case 0x09: case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E: case 0x0F: case 0x19: // imm ALU, LUI, DADDIU
+		case 0x20: case 0x21: case 0x23: case 0x24: case 0x25: case 0x27: case 0x37:            // LB LH LW LBU LHU LWU LD
+		case 0x28: case 0x29: case 0x2B: case 0x3F:                                             // SB SH SW SD
+		case 0x33:                                                                               // PREF
+		case 0x36: case 0x3E:                                                                    // LQC2 SQC2
+			return true;
+		case 022:
+		{
+			const u32 rs = (code >> 21) & 0x1F;
+			return rs == 1 || rs == 5; // QMFC2 QMTC2
+		}
+		default:
+			return false;
+	}
+}
+
 bool cop2OpPreservesVfCache(u32 code)
 {
+	if (cop2WideCache() && cop2EeOpPreservesVfCache(code))
+		return true;
 	if ((code >> 26) != 022)
 		return false;
 	if (!((code >> 21) & 0x10))

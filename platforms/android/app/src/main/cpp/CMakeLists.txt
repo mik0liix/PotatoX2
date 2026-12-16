@@ -264,6 +264,25 @@ if(ARMSX2_BUILD_EERUNNER)
 	add_subdirectory("${ARMSX2_ROOT}/pcsx2-eerunner" "${CMAKE_BINARY_DIR}/pcsx2-eerunner" EXCLUDE_FROM_ALL)
 endif()
 
+# The recompiler differential tests (JIT against the interpreter, tests/ctest/core/recompilers) as
+# an arm64 Android executable, run under qemu-aarch64 on the PC. Never packaged; same reason for
+# the option as above. Build with -DARMSX2_BUILD_RECTESTS=ON --target recompiler_tests.
+option(ARMSX2_BUILD_RECTESTS "Add the recompiler differential tests (never part of the app)" OFF)
+if(ARMSX2_BUILD_RECTESTS)
+	if(NOT ENABLE_RECOMPILER_TEST_HOOKS)
+		message(FATAL_ERROR "ARMSX2_BUILD_RECTESTS requires -DENABLE_RECOMPILER_TEST_HOOKS=ON.")
+	endif()
+	add_subdirectory("${ARMSX2_ROOT}/3rdparty/googletest" "${CMAKE_BINARY_DIR}/googletest" EXCLUDE_FROM_ALL)
+	macro(add_pcsx2_test target)
+		add_executable(${target} EXCLUDE_FROM_ALL ${ARGN})
+		target_link_libraries(${target} PRIVATE gtest)
+	endmacro()
+	add_subdirectory("${ARMSX2_ROOT}/tests/ctest/core/recompilers" "${CMAKE_BINARY_DIR}/rectests" EXCLUDE_FROM_ALL)
+	# The Android glue as no-ops, and what the core leaves to the final link (as for the eerunner).
+	target_sources(recompiler_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/rectests_android_stubs.cpp")
+	target_link_libraries(recompiler_tests PRIVATE android log shaderc)
+endif()
+
 # librashader: RetroArch (.slangp) shader chains for the GS post-process path, for BOTH
 # the Vulkan and OpenGL(ES) renderers. Rust-built and fetched at configure time from a
 # pinned commit (see the subdir's CMakeLists for why it can't be vendored). OPTIONAL:
