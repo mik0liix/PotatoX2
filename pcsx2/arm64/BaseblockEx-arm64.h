@@ -411,6 +411,14 @@ public:
 		return nullptr;
 	}
 
+	// Every link entry (the state dump, a test aid in every build): destination pc, site (call bit in bit 0), owner.
+	template <typename F>
+	void ForEachLink(F&& f) const
+	{
+		for (const auto& [pc, ls] : links)
+			f(pc, ls.site, ls.owner_startpc, ls.owner_fnptr);
+	}
+
 #ifdef PCSX2_RECOMPILER_TESTS
 	// Test-only introspection. Returns true iff a link patch site within the
 	// block containing src_pc targets a block at dst_pc. The link multimap
@@ -447,12 +455,5 @@ public:
 
 	size_t TotalLinkCount() const { return links.size(); }
 
-	// Every link entry (test aid, the state dump): destination pc, site (call bit in bit 0), owner.
-	template <typename F>
-	void ForEachLink(F&& f) const
-	{
-		for (const auto& [pc, ls] : links)
-			f(pc, ls.site, ls.owner_startpc, ls.owner_fnptr);
-	}
 #endif
 };
