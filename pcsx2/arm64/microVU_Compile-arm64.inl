@@ -1359,10 +1359,10 @@ struct mVUchunkScope
 void* mVUcompile(microVU& mVU, u32 startPC, uptr pState)
 {
 	// VU0: the EE compiler's macro ops use microVU0's compile state (regAlloc, IRinfo) too, and a garland
-	// builder compiles them off the EE thread — one compile at a time (recEeCompileMutex, iR5900-arm64.cpp).
+	// builder compiles them off the EE thread — one such compile at a time (recEeVu0CompileMutex, iR5900-arm64.cpp).
 	std::unique_lock<std::recursive_mutex> eeCompileLock;
 	if (mVU.index == 0)
-		eeCompileLock = std::unique_lock<std::recursive_mutex>(recEeCompileMutex());
+		eeCompileLock = std::unique_lock<std::recursive_mutex>(recEeVu0CompileMutex());
 	microFlagCycles mFC;
 	// armAsm is managed by mVUexecute/mVUcompileJIT — must be active here.
 	pxAssert(armAsm);

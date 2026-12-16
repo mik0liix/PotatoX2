@@ -166,7 +166,7 @@ static void recVCTC2()  { recCOP2_CTC2(); }
 // _eeFlushAllDirty + a single Tbz/Tbnz on the flag bit, then the standard EE
 // branch-imm machinery — avoiding FLUSH_INTERPRETER + C-call + dispatcher
 // round-trip overhead.
-static a64::Label* s_pBC2Label = nullptr;
+static thread_local a64::Label* s_pBC2Label = nullptr;
 
 static void recSetBranchCOP2(bool branchOnTrue)
 {

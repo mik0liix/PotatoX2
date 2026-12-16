@@ -674,6 +674,7 @@ void ArmConstantPool::Destroy()
 
 void ArmConstantPool::Reset()
 {
+	std::lock_guard<std::recursive_mutex> lock(m_mutex);
 	m_used = 0;
 	m_jump_targets.clear();
 	m_literals.clear();
@@ -681,6 +682,7 @@ void ArmConstantPool::Reset()
 
 u8* ArmConstantPool::GetJumpTrampoline(const void* target)
 {
+	std::lock_guard<std::recursive_mutex> lock(m_mutex);
 	auto it = m_jump_targets.find(target);
 	if (it != m_jump_targets.end())
 		return m_base_ptr + it->second;
@@ -717,11 +719,13 @@ u8* ArmConstantPool::GetJumpTrampoline(const void* target)
 
 u8* ArmConstantPool::GetLiteral(u64 value)
 {
+	std::lock_guard<std::recursive_mutex> lock(m_mutex);
 	return GetLiteral(u128::From64(value));
 }
 
 u8* ArmConstantPool::GetLiteral(const u128& value)
 {
+	std::lock_guard<std::recursive_mutex> lock(m_mutex);
 	auto it = m_literals.find(value);
 	if (it != m_literals.end())
 		return m_base_ptr + it->second;
@@ -740,6 +744,7 @@ u8* ArmConstantPool::GetLiteral(const u128& value)
 
 u8* ArmConstantPool::GetLiteral(const u8* bytes, size_t len)
 {
+	std::lock_guard<std::recursive_mutex> lock(m_mutex);
 	pxAssertMsg(len <= 16, "literal length is less than 16 bytes");
 	u128 table_u128 = {};
 	std::memcpy(table_u128._u8, bytes, len);
@@ -748,6 +753,7 @@ u8* ArmConstantPool::GetLiteral(const u8* bytes, size_t len)
 
 u8* ArmConstantPool::GetBlob(const u8* bytes, size_t len)
 {
+	std::lock_guard<std::recursive_mutex> lock(m_mutex);
 	const u32 offset = Common::AlignUpPow2(m_used, 8);
 	if (offset + len > m_capacity)
 		return nullptr;

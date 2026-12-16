@@ -9,8 +9,11 @@
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <shared_mutex>
+#include <pthread.h>
 #include <thread>
 #include <cfloat>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -74,19 +77,19 @@ u32 maxrecmem = 0;
 // Longest guest extent, in bytes, of any block compiled since the last reset.
 // Bounds how far back the stale-overlap walk in recRecompile must scan.
 static u32 s_maxBlockBytes = 0;
-u32 pc;
-int g_branch;
-u32 target;
-u32 s_nBlockCycles;
+thread_local u32 pc;
+thread_local int g_branch;
+thread_local u32 target;
+thread_local u32 s_nBlockCycles;
 
 // The issue model's state for the path being compiled (R5900IssueModel.h).
 // Each instruction adds what it costs the path to s_nBlockCycles as it is
 // compiled; each exit adds its constant. The interpreter runs the same model as
 // it executes, so the two charge a path the same.
-static R5900::Issue::State s_eeIssue;
+static thread_local R5900::Issue::State s_eeIssue;
 // The current flow's exit has been charged: SetBranchImm and its kin are
 // reached from one another, and charge it once.
-static bool s_eeIssueExitCharged = false;
+static thread_local bool s_eeIssueExitCharged = false;
 
 // Eighths of a cycle per model cycle: one cycle, two with dual issue off.
 static u32 recEeIssueEighths()
@@ -172,31 +175,68 @@ void recEeIssueForkRestored()
 // The instruction word being compiled, per compiling thread (arm64/RecInsnCode.h).
 thread_local u32 g_recCode = 0;
 
-// The garland (recGarland* below): true on a builder thread while it compiles ahead.
-static thread_local bool t_recBuilder = false;
-static thread_local std::vector<u32> t_builderWords; // the words a builder decoded (to its page end)
-static void recGarlandAfterCompile(u32 startpc, uptr fnptr);
+// The garland (recGarland* below). A builder compiles a block while the EE runs: into its own
+// chunks of the code arenas, and every step that touches the block index, the links, the recLUT,
+// the backpatch registry or the page protection recorded (recDefer) for the EE thread's install.
+struct RecWords // the words a block is built from: its page and the next word, as read
+{
+	u32 base = 0;
+	std::vector<u8> bytes;
+};
+struct RecBuilt // a block built on a builder, for the EE thread to install
+{
+	u32 startpc = 0;
+	u32 epoch = 0;
+	BASEBLOCKEX ex = {};
+	std::vector<std::function<void()>> deferred;
+	RecWords words;
+	bool manual = false; // built with the inline SMC check (its page was manual)
+	u32 endpc = 0;
+	uptr hot_lo = 0, hot_hi = 0, cold_lo = 0, cold_hi = 0;
+	std::vector<u32> succ; // what it goes on to (EE2's Successors)
+	bool cut = false;      // a head cut into portions: built whole later
+	bool upgrade = false;  // the whole build of a cut head: replaces it
+};
+struct RecScan;
+struct RecPre;
+static thread_local RecBuilt* t_built = nullptr;         // on a builder, the block being built
+static thread_local const RecScan* t_pre = nullptr;      // the EE thread's scan of it, handed on
+static thread_local u32 t_scanStop = 0;                  // the scan ends here (EE2's budget: a portion)
+static thread_local bool t_scanWhole = false;            // the scan runs past other blocks' starts (an upgrade)
+static thread_local bool t_buildFull = false;            // the code cache was full for this build
+static thread_local u32 t_scanLastPc = 0;                // the last word the scan looked at (its branch)
+static thread_local std::vector<u32>* t_lastSucc = nullptr;
+static std::shared_mutex s_codeMu;                       // builds: shared; a code-cache reset: exclusive
+static std::atomic<u32> s_codeEpoch{0};                  // a reset (or a cycle-rate repatch): older builds stay out
+static void recDefer(std::function<void()> f)
+{
+	if (t_built)
+		t_built->deferred.push_back(std::move(f));
+	else
+		f();
+}
 static void recGarlandStop();
 static void recGarlandForget();
+static void recGarlandBetweenBlocks();
 static u32 recGarlandOff();
-std::recursive_mutex& recEeCompileMutex();
+std::recursive_mutex& recEeVu0CompileMutex();
 
-bool g_recompilingDelaySlot = false;
-bool g_cpuFlushedPC = false;
-bool g_cpuFlushedCode = false;
+thread_local bool g_recompilingDelaySlot = false;
+thread_local bool g_cpuFlushedPC = false;
+thread_local bool g_cpuFlushedCode = false;
 // Mirrors x86 iR5900.cpp:64. Set only by the (currently #if 0'd) FLUSH_CAUSE
 // path in iFlushCall and reset after every recompiled instruction, so in
 // practice it is always false and the two BD-bit clears it guards never emit at
 // runtime — exactly matching x86. Kept so the delay-slot handling is a
 // line-for-line mirror of x86 and re-syncs cleanly if upstream re-enables it.
-bool g_maySignalException = false;
+thread_local bool g_maySignalException = false;
 
 // LDL/LDR pair fusion state (see iR5900-arm64.h). g_eeUnalignedFused is set by the
 // leading half of a fused unaligned 64-bit load and consumed by the trailing half;
 // g_eeUnalignedFuseCount is a diagnostic/test tally.
-bool g_eeUnalignedFused = false;
+thread_local bool g_eeUnalignedFused = false;
 u32 g_eeUnalignedFuseCount = 0;
-u32 g_eeShiftPairPc = ~0u;
+thread_local u32 g_eeShiftPairPc = ~0u;
 
 // Constant propagation — defined here, declared extern in iR5900-arm64.h
 
@@ -210,7 +250,9 @@ static BASEBLOCK* recROM = nullptr;
 static BASEBLOCK* recROM1 = nullptr;
 static BASEBLOCK* recROM2 = nullptr;
 static Arm64BaseBlocks recBlocks;
-static u8* recPtr = nullptr;
+// The code arenas are handed out in chunks: every compiling thread (the EE thread, each garland
+// builder) emits into its own (recArenaEnsure). recPtr / s_coldPtr are this thread's cursors.
+static thread_local u8* recPtr = nullptr;
 static u8* recPtrEnd = nullptr;
 
 // SL-10: cold side-exit arena. Superblock taken arms outline into a separate
@@ -224,21 +266,32 @@ static u8* s_coldBase = nullptr;
 // Where blocks start: the dispatchers and stubs recResetRaw generates come
 // first. For the crash post-mortem.
 static u8* s_blocksStart = nullptr;
-static u8* s_coldPtr = nullptr;
+static thread_local u8* s_coldPtr = nullptr;
 static u8* s_coldPtrEnd = nullptr;
+static std::mutex s_arenaMu;
+static u8* s_hotTop = nullptr;  // the hot arena handed out so far
+static u8* s_coldTop = nullptr; // the cold arena handed out so far
+static std::atomic<u32> s_arenaEpoch{0};
+static thread_local u32 t_arenaEpoch = ~0u;
+static thread_local u8* t_hotChunkEnd = nullptr;
+static thread_local u8* t_coldChunkEnd = nullptr;
+static constexpr size_t kHotChunk = _1mb;
+static constexpr size_t kColdChunk = _256kb;
+static constexpr size_t kArenaRoom = _64kb;    // a compile starts with this much room left in its chunk
+static constexpr size_t kHotReserve = _256kb;  // the top of the hot arena: backpatch thunks once it is full
 
-static EEINST* s_pInstCache = nullptr;
-static u32 s_nInstCacheSize = 0;
+static thread_local EEINST* s_pInstCache = nullptr;
+static thread_local u32 s_nInstCacheSize = 0;
 
-static BASEBLOCK* s_pCurBlock = nullptr;
-static BASEBLOCKEX* s_pCurBlockEx = nullptr;
+static thread_local BASEBLOCK* s_pCurBlock = nullptr;
+static thread_local BASEBLOCKEX* s_pCurBlockEx = nullptr;
 
-static u32 s_nEndBlock = 0;
-static u32 s_branchTo;
+static thread_local u32 s_nEndBlock = 0;
+static thread_local u32 s_branchTo;
 // SL-1: terminal branch class permits a resident back-edge (conditional
 // branches and plain J — not JAL/JR, which own call-ret/indirect tails).
-static bool s_branchLoopable;
-static bool s_nBlockFF;
+static thread_local bool s_branchLoopable;
+static thread_local bool s_nBlockFF;
 
 // Exposed for the LDL/LDR fusion in recVTLB-arm64.cpp (same-block partner check).
 u32 recCurrentBlockEndPC() { return s_nEndBlock; }
@@ -253,7 +306,7 @@ static ArmConstantPool s_eeConstantPool;
 // Execution state
 static fastjmp_buf m_SetJmp_StateCheck;
 static bool eeCpuExecuting = false;
-static bool eeRecNeedsReset = false;
+static std::atomic<bool> eeRecNeedsReset{false}; // a builder may set it (the Goemon hook)
 // Set by recSafeExitExecution() — which the Android pause/stop JNI calls from the UI thread via
 // Cpu->ExitExecution() — and consumed on the CPU thread in recEventTest(). Atomic because a plain
 // bool here is a cross-thread data race: under ARM64's weak memory model the request can be
@@ -324,6 +377,72 @@ static const void* DispatchPageReset = nullptr;
 static const void* UnmappedRecLUTPage = nullptr;
 static const void* RecErrorExit = nullptr;
 
+// A link site (Arm64BaseBlocks::Link). On a builder the site goes where an unlinked one goes (its
+// cold-pc stub, or the dispatcher) and the link itself is the install's.
+static void recLink(u32 pc, void* site, bool call = false, uptr unlinked = 0)
+{
+	if (!t_built)
+	{
+		recBlocks.Link(pc, site, call, unlinked);
+		return;
+	}
+	const uptr to = unlinked ? unlinked : reinterpret_cast<uptr>(DispatcherReg);
+	const intptr_t off = (static_cast<intptr_t>(to) - reinterpret_cast<intptr_t>(site)) >> 2;
+	pxAssertRel(off >= -(1 << 25) && off < (1 << 25), "EE garland: unlinked site out of B range");
+	armPatchCodeWord(static_cast<u8*>(site), (call ? 0x94000000u : 0x14000000u) | (static_cast<u32>(off) & 0x03FFFFFFu));
+	recDefer([pc, site, call, unlinked] { recBlocks.Link(pc, site, call, unlinked); });
+}
+
+// Backpatch info for a fastmem access (vtlb_AddLoadStoreInfo): the fault handler's, so the install's on a builder.
+void recEeAddLoadStoreInfo(uptr code_address, u32 code_size, u32 guest_pc, u32 gpr_bitmask, u32 fpr_bitmask,
+	u8 address_register, u8 data_register, u8 size_in_bits, bool is_signed, bool is_load, bool is_fpr)
+{
+	recDefer([=] { vtlb_AddLoadStoreInfo(code_address, code_size, guest_pc, gpr_bitmask, fpr_bitmask, address_register,
+		data_register, size_in_bits, is_signed, is_load, is_fpr); });
+}
+
+// This thread's chunks of the code arenas, with kArenaRoom left in each; false when the cache is
+// full. `reserve`: the EE thread's backpatch thunks may take the hot arena's last kHotReserve.
+static bool recArenaTake(u8*& cur, u8*& end, u8*& top, u8* limit, size_t chunk)
+{
+	const size_t avail = limit > top ? static_cast<size_t>(limit - top) : 0;
+	if (avail < 2 * kArenaRoom)
+		return false;
+	const size_t n = std::min(chunk, avail);
+	cur = top;
+	end = top + n;
+	top += n;
+	return true;
+}
+static thread_local const u8* s_condVeneerEvent = nullptr;
+static thread_local const u8* s_condVeneerReg = nullptr;
+static bool recArenaEnsure(bool reserve = false, bool need_cold = true)
+{
+	const u32 e = s_arenaEpoch.load(std::memory_order_acquire);
+	if (t_arenaEpoch != e)
+	{
+		recPtr = s_coldPtr = t_hotChunkEnd = t_coldChunkEnd = nullptr;
+		t_arenaEpoch = e;
+	}
+	const bool hot = recPtr && recPtr + kArenaRoom <= t_hotChunkEnd;
+	const bool cold = !need_cold || (s_coldPtr && s_coldPtr + kArenaRoom <= t_coldChunkEnd);
+	if (hot && cold)
+		return true;
+	std::lock_guard<std::mutex> lk(s_arenaMu);
+	if (!hot)
+	{
+		if (!recArenaTake(recPtr, t_hotChunkEnd, s_hotTop, s_coldBase - (reserve ? 0 : kHotReserve), kHotChunk))
+			return false;
+		// The cond-branch veneers in reach of the last chunk are not in reach of this one: the first
+		// block here emits its own (emitCondVeneers).
+		s_condVeneerEvent = nullptr;
+		s_condVeneerReg = nullptr;
+	}
+	if (!cold && !recArenaTake(s_coldPtr, t_coldChunkEnd, s_coldTop, s_coldPtrEnd + _64kb, kColdChunk))
+		return false;
+	return true;
+}
+
 // B.cond and CBZ reach ±1MB. The dispatchers are generated at the base of a
 // code cache tens of megabytes deep, so past its first megabyte the event
 // check at every block exit and the delay-slot exception bracket both fell
@@ -333,9 +452,6 @@ static const void* RecErrorExit = nullptr;
 // and starts out as the dispatchers themselves. Both emit sites re-measure
 // the distance, so a block wider than the reach left over, and the cold arena
 // above the hot one, still get the long form.
-static const u8* s_condVeneerEvent = nullptr;
-static const u8* s_condVeneerReg = nullptr;
-
 #ifdef PCSX2_RECOMPILER_TESTS
 // A test cache never grows past the first megabyte, so a test reaches the
 // veneers by forcing them: every block then emits a pair and every event
@@ -389,6 +505,7 @@ static void recEventTest()
 	eeEventTestIsActive = true;
 	_cpuEventTest_Shared<M>();
 	eeEventTestIsActive = false;
+	recGarlandBetweenBlocks(); // what the garland built, installed between blocks
 
 	// A relaxed load, and the acquire as a fence on the taken path. An acquire load (LDAR) may not
 	// complete before an earlier release store (STLR) has, and the Threaded event test has just made
@@ -1065,13 +1182,13 @@ static u32 scaleblockcycles_clear_impl()
 // rather than at each emitter: every emitter calls it once per site, and the scaler
 // floors its charge at 1 (pinned by ee_rec_cycle_rate_tests), so a consumed charge
 // always has an instruction emitted for it.
-static u32 s_eeChargeSites = 0;
+static std::atomic<u32> s_eeChargeSites{0};
 
 // Sites whose charge would not stay in one instruction across the governor's
 // window, and blocks holding at least one of them.
-static u32 s_eeFormChangeSites = 0;
-static u32 s_eeFormChangeBlocks = 0;
-static bool s_eeBlockHasFormChange = false;
+static std::atomic<u32> s_eeFormChangeSites{0};
+static std::atomic<u32> s_eeFormChangeBlocks{0};
+static thread_local bool s_eeBlockHasFormChange = false;
 
 // Does `charge` still fit the single-instruction form this site was emitted
 // in? A charge that stops fitting cannot be patched in place: vixl would emit a
@@ -1166,11 +1283,11 @@ static std::vector<EeChargeRecord> s_eeColdChargeRecords;
 // scaleblockcycles_clear() knows the raw and the form but runs before the
 // emitter emits, so it cannot know the address. It parks what it has here and
 // recEeNoteChargeSite() picks it up one instruction later.
-static bool s_eeChargePending = false;
-static u32 s_eeChargePendingRaw = 0;
-static u32 s_eeChargePendingCharge = 0;
-static EeChargeForm s_eeChargePendingForm = EeChargeForm::AddImm12;
-static bool s_eeChargePendingUnpatchable = false;
+static thread_local bool s_eeChargePending = false;
+static thread_local u32 s_eeChargePendingRaw = 0;
+static thread_local u32 s_eeChargePendingCharge = 0;
+static thread_local EeChargeForm s_eeChargePendingForm = EeChargeForm::AddImm12;
+static thread_local bool s_eeChargePendingUnpatchable = false;
 
 // Does the word at a charge site actually carry the form the emitter declared?
 // Checked at record time against what vixl really emitted, and again by the
@@ -1347,12 +1464,13 @@ void recEeNoteChargeSite(EeChargeSite which)
 	std::vector<EeChargeRecord>& table = cold ? s_eeColdChargeRecords : s_eeChargeRecords;
 
 	pxAssert(site >= base);
-	table.push_back(EeChargeRecord{
+	const EeChargeRecord rec{
 		static_cast<u32>(site - base),
 		s_eeChargePendingRaw,
 		s_pCurBlockEx ? s_pCurBlockEx->startpc : 0,
 		static_cast<u8>(form),
-		flags});
+		flags};
+	recDefer([&table, rec] { table.push_back(rec); }); // a builder's block: at its install
 }
 
 #ifdef PCSX2_RECOMPILER_TESTS
@@ -1363,10 +1481,10 @@ u32 recEeGetChargeRecordCount()
 
 bool recEeArenaExtent(bool cold, uptr* base, u32* used)
 {
-	if (!s_coldBase || !recPtr)
+	if (!s_coldBase || !s_hotTop)
 		return false;
 	u8* const arena_base = cold ? s_coldBase : SysMemory::GetEERec();
-	u8* const arena_end = cold ? s_coldPtr : recPtr;
+	u8* const arena_end = cold ? s_coldTop : s_hotTop;
 	*base = reinterpret_cast<uptr>(arena_base);
 	*used = static_cast<u32>(arena_end - arena_base);
 	return true;
@@ -1912,7 +2030,7 @@ static void emitColdPcLink(u32 target, a64::Label* stub, bool event, bool call =
 	armAsm->Bind(stub);
 	const uptr stub_addr = reinterpret_cast<uptr>(armGetCurrentCodePointer());
 	emitColdPcStub(target, event);
-	recBlocks.Link(HWADDR(target), patch_site, call, stub_addr);
+	recLink(HWADDR(target), patch_site, call, stub_addr);
 }
 
 void SetBranchReg(EEBranchRegMode mode, u32 call_return_pc, int wbreg, u32 jump_pc, u32 jump_rs)
@@ -2061,7 +2179,7 @@ void SetBranchReg(EEBranchRegMode mode, u32 call_return_pc, int wbreg, u32 jump_
 			a64::SingleEmissionCheckScope guard(armAsm);
 			u8* patch_site = armGetCurrentCodePointer();
 			armAsm->b(int64_t{0});
-			recBlocks.Link(HWADDR(call_return_pc), patch_site);
+			recLink(HWADDR(call_return_pc), patch_site);
 		}
 	}
 	else
@@ -2110,11 +2228,11 @@ void SetBranchReg(EEBranchRegMode mode, u32 call_return_pc, int wbreg, u32 jump_
 // boundary, savestate, or C code requires leaving through the exit arm (full
 // flush), the spill stub (spills S0), or a mid-body seam (iFlushCall).
 
-static bool s_loopResident = false;
-static bool s_loopBackedgeEmitted = false;
-static u32 s_loopTopPc = 0;
-static _arm64gprregs s_loopEntryState[NUM_ARM_GPR_REGS];
-static std::unique_ptr<a64::Label> s_loopTopLabel;
+static thread_local bool s_loopResident = false;
+static thread_local bool s_loopBackedgeEmitted = false;
+static thread_local u32 s_loopTopPc = 0;
+static thread_local _arm64gprregs s_loopEntryState[NUM_ARM_GPR_REGS];
+static thread_local std::unique_ptr<a64::Label> s_loopTopLabel;
 
 #ifdef PCSX2_RECOMPILER_TESTS
 static std::unordered_set<u32> s_loopResidentBlocks;
@@ -2132,7 +2250,7 @@ bool recEeBlockIsLoopResident(u32 pc_query)
 // the sites that survive into emission shape the code. A scan-time list reports
 // both alike and so cannot tell a formed superblock from a refused one.
 static std::unordered_map<u32, std::vector<u32>> s_blockContSites;
-static std::vector<u32> s_curBlockContSites;
+static thread_local std::vector<u32> s_curBlockContSites;
 
 // How many continuation sites the compiled block at pc_query formed (0 = none,
 // or no such block). Fills `out` with their guest BRANCH pcs, up to out_len.
@@ -2240,7 +2358,7 @@ static void SetBranchBackedge()
 
 	s_loopBackedgeEmitted = true;
 #ifdef PCSX2_RECOMPILER_TESTS
-	s_loopResidentBlocks.insert(HWADDR(s_loopTopPc));
+	recDefer([pc = HWADDR(s_loopTopPc)] { s_loopResidentBlocks.insert(pc); });
 #endif
 }
 
@@ -2323,7 +2441,7 @@ void SetBranchImm(u32 imm)
 		a64::SingleEmissionCheckScope guard(armAsm);
 		u8* patch_site = armGetCurrentCodePointer();
 		armAsm->b(int64_t{0}); // placeholder; recBlocks.Link will overwrite
-		recBlocks.Link(HWADDR(imm), patch_site);
+		recLink(HWADDR(imm), patch_site);
 	}
 }
 
@@ -2383,12 +2501,12 @@ void SetBranchImmCall(u32 imm, u32 return_pc)
 			a64::SingleEmissionCheckScope guard(armAsm);
 			u8* patch_site = armGetCurrentCodePointer();
 			armAsm->b(int64_t{0});
-			recBlocks.Link(HWADDR(return_pc), patch_site);
+			recLink(HWADDR(return_pc), patch_site);
 		}
 		armAsm->Bind(&stub);
 		const uptr stub_addr = reinterpret_cast<uptr>(armGetCurrentCodePointer());
 		emitColdPcStub(imm, true);
-		recBlocks.Link(HWADDR(imm), call_site, /*call=*/true, stub_addr);
+		recLink(HWADDR(imm), call_site, /*call=*/true, stub_addr);
 		return;
 	}
 
@@ -2401,7 +2519,7 @@ void SetBranchImmCall(u32 imm, u32 return_pc)
 		a64::SingleEmissionCheckScope guard(armAsm);
 		u8* patch_site = armGetCurrentCodePointer();
 		armAsm->bl(int64_t{0}); // placeholder; recBlocks.Link will overwrite
-		recBlocks.Link(HWADDR(imm), patch_site, /*call=*/true);
+		recLink(HWADDR(imm), patch_site, /*call=*/true);
 	}
 
 	// The RET landing: a plain linked B to the return-PC block (the one
@@ -2413,7 +2531,7 @@ void SetBranchImmCall(u32 imm, u32 return_pc)
 		a64::SingleEmissionCheckScope guard(armAsm);
 		u8* patch_site = armGetCurrentCodePointer();
 		armAsm->b(int64_t{0}); // placeholder; recBlocks.Link will overwrite
-		recBlocks.Link(HWADDR(return_pc), patch_site);
+		recLink(HWADDR(return_pc), patch_site);
 	}
 }
 
@@ -2468,7 +2586,7 @@ struct BranchCompileState
 	}
 };
 
-static BranchCompileState s_savedBranchState;
+static thread_local BranchCompileState s_savedBranchState;
 
 void SaveBranchState()
 {
@@ -2500,8 +2618,8 @@ void LoadBranchState()
 static constexpr int kMaxContSites = 8;
 static constexpr u32 kMaxSuperblockInsns = 128;
 
-static u32 s_contSitePcs[kMaxContSites]; // ascending (scan order)
-static int s_numContSites = 0;
+static thread_local u32 s_contSitePcs[kMaxContSites]; // ascending (scan order)
+static thread_local int s_numContSites = 0;
 
 // The jump merge (EE2's trace through unconditional jumps, without its learning): at a J or a
 // `b` (BEQ rs==rt) forward on the same page, to code no block starts at, the scan goes on at the
@@ -2515,11 +2633,63 @@ static int s_numContSites = 0;
 // merged: they stay BL into the callee's own block. Off: DEBUG_ARMSX2_EEMERGE=0 /
 // debug.armsx2.eemerge=0.
 static constexpr int kMaxSkipSites = 4;
-static u32 s_skipSitePcs[kMaxSkipSites]; // the jump's pc, ascending
-static u32 s_skipTo[kMaxSkipSites];       // where the block goes on
-static int s_numSkipSites = 0;
-static u32 s_curStartPc = 0;
-static bool s_blockManual = false; // the block being compiled has inline SMC checks (block log)
+static thread_local u32 s_skipSitePcs[kMaxSkipSites]; // the jump's pc, ascending
+static thread_local u32 s_skipTo[kMaxSkipSites];       // where the block goes on
+static thread_local int s_numSkipSites = 0;
+static thread_local u32 s_curStartPc = 0;
+static thread_local bool s_blockManual = false; // the block being compiled has inline SMC checks (block log)
+
+// A block's scan (recScanBlock): what the EE thread's plan hands a builder (EE2's `pre`).
+struct RecScan
+{
+	u32 startpc, nEndBlock, branchTo, lastPc;
+	bool branchLoopable;
+	int numCont, numSkip;
+	u32 contSitePcs[kMaxContSites];
+	u32 skipSitePcs[kMaxSkipSites], skipTo[kMaxSkipSites];
+	s32 timeoutReg;
+	bool isTimeoutLoop, timeoutHasBne;
+};
+struct RecPre
+{
+	RecScan scan;
+	RecWords words; // taken before the scan
+	bool cut = false;
+};
+static thread_local s32 t_scanTimeoutReg = -1;
+static thread_local bool t_scanIsTimeoutLoop = false, t_scanTimeoutHasBne = false;
+static void recScanSave(RecScan& o)
+{
+	o.startpc = s_curStartPc;
+	o.nEndBlock = s_nEndBlock;
+	o.branchTo = s_branchTo;
+	o.lastPc = t_scanLastPc;
+	o.branchLoopable = s_branchLoopable;
+	o.numCont = s_numContSites;
+	o.numSkip = s_numSkipSites;
+	std::memcpy(o.contSitePcs, s_contSitePcs, sizeof(o.contSitePcs));
+	std::memcpy(o.skipSitePcs, s_skipSitePcs, sizeof(o.skipSitePcs));
+	std::memcpy(o.skipTo, s_skipTo, sizeof(o.skipTo));
+	o.timeoutReg = t_scanTimeoutReg;
+	o.isTimeoutLoop = t_scanIsTimeoutLoop;
+	o.timeoutHasBne = t_scanTimeoutHasBne;
+}
+static void recScanLoad(const RecScan& o)
+{
+	s_curStartPc = o.startpc;
+	s_nEndBlock = o.nEndBlock;
+	s_branchTo = o.branchTo;
+	t_scanLastPc = o.lastPc;
+	s_branchLoopable = o.branchLoopable;
+	s_numContSites = o.numCont;
+	s_numSkipSites = o.numSkip;
+	std::memcpy(s_contSitePcs, o.contSitePcs, sizeof(o.contSitePcs));
+	std::memcpy(s_skipSitePcs, o.skipSitePcs, sizeof(o.skipSitePcs));
+	std::memcpy(s_skipTo, o.skipTo, sizeof(o.skipTo));
+	t_scanTimeoutReg = o.timeoutReg;
+	t_scanIsTimeoutLoop = o.isTimeoutLoop;
+	t_scanTimeoutHasBne = o.timeoutHasBne;
+}
 static std::atomic<u32> s_skipMerged{0};
 namespace R5900::Dynarec::OpcodeImpl { bool recSuperblockDelaySlotForcesEventTest(); } // iR5900Branch-arm64.cpp
 
@@ -2581,8 +2751,8 @@ struct SuperblockSideExit
 	bool needDs;
 	BranchCompileState state;
 };
-static SuperblockSideExit s_sideExits[kMaxContSites];
-static int s_numSideExits = 0;
+static thread_local SuperblockSideExit s_sideExits[kMaxContSites];
+static thread_local int s_numSideExits = 0;
 
 bool recSuperblockIsContSite(u32 branch_pc)
 {
@@ -2616,7 +2786,7 @@ a64::Label* recSuperblockAddSideExit(u32 branch_target, bool need_delay_slot)
 // (imm26, ±128MB reaches the cold arena) that the site's short-range
 // conditional (Tbz ±32KB / B.cond ±1MB) can target. Bound after the tail,
 // patched toward the outlined exit body once the cold session has emitted it.
-static u8* s_sideExitIslands[kMaxContSites];
+static thread_local u8* s_sideExitIslands[kMaxContSites];
 
 // A conditional call-out outlined like a side exit: B.cond to a one-word island
 // after the tail, body in the cold arena at block end, B back to the site. The
@@ -2629,10 +2799,10 @@ struct ColdIsland
 	u8* cold;
 	std::function<void()> body;
 };
-static std::vector<ColdIsland> s_coldIslands;
+static thread_local std::vector<ColdIsland> s_coldIslands;
 
 #ifdef PCSX2_RECOMPILER_TESTS
-static u32 s_coldIslandBodiesEmitted = 0;
+static std::atomic<u32> s_coldIslandBodiesEmitted{0};
 u32 recTestColdIslandBodiesEmitted()
 {
 	return s_coldIslandBodiesEmitted;
@@ -2700,7 +2870,7 @@ static void recEmitSideExitTail(u32 imm)
 	a64::SingleEmissionCheckScope guard(armAsm);
 	u8* patch_site = armGetCurrentCodePointer();
 	armAsm->b(int64_t{0}); // placeholder; recBlocks.Link will overwrite
-	recBlocks.Link(HWADDR(imm), patch_site);
+	recLink(HWADDR(imm), patch_site);
 }
 
 // Island → cold-body patch: same single-word B rewrite + cache maintenance
@@ -2730,7 +2900,7 @@ static void recEmitColdSideExits()
 
 	const u8* coldStart[kMaxContSites];
 
-	armSetAsmPtr(s_coldPtr, s_coldPtrEnd - s_coldPtr + _64kb, &s_eeConstantPool);
+	armSetAsmPtr(s_coldPtr, t_coldChunkEnd - s_coldPtr, &s_eeConstantPool);
 	armStartBlock();
 	for (int k = 0; k < n; k++)
 	{
@@ -3880,7 +4050,7 @@ struct EeTraceRing
 	u64 buf[1u << 22];
 };
 static EeTraceRing* s_eeTrace = nullptr;
-static u32 s_eeCompileSerial = 0;
+static std::atomic<u32> s_eeCompileSerial{0};
 static bool recEeTraceOn()
 {
 	static const bool s_on = [] {
@@ -3949,10 +4119,10 @@ static void recEeStateDump(const char* path)
 		std::fwrite(&base, 8, 1, f);
 	};
 	const u8* hot = SysMemory::GetEERec();
-	section("CODE", static_cast<u32>(recPtr - hot), reinterpret_cast<u64>(hot));
-	std::fwrite(hot, 1, recPtr - hot, f);
-	section("COLD", static_cast<u32>(s_coldPtr - s_coldBase), reinterpret_cast<u64>(s_coldBase));
-	std::fwrite(s_coldBase, 1, s_coldPtr - s_coldBase, f);
+	section("CODE", static_cast<u32>(s_hotTop - hot), reinterpret_cast<u64>(hot));
+	std::fwrite(hot, 1, s_hotTop - hot, f);
+	section("COLD", static_cast<u32>(s_coldTop - s_coldBase), reinterpret_cast<u64>(s_coldBase));
+	std::fwrite(s_coldBase, 1, s_coldTop - s_coldBase, f);
 	std::vector<u8> blks;
 	for (auto pos = recBlocks.Next(Arm64BlockPageIndex::Invalid()); const BASEBLOCKEX* b = recBlocks[pos]; pos = recBlocks.Next(pos))
 	{
@@ -3987,7 +4157,8 @@ static void recEeStateDump(const char* path)
 
 static void recClear(u32 addr, u32 size)
 {
-	std::lock_guard<std::recursive_mutex> compile_lock(recEeCompileMutex()); // the garland
+	// No lock: a garland builder never touches the block index or the recLUT (its install is the EE
+	// thread's), and a block built from words this clear was for fails the install's check.
 	recEeTracePut((2ull << 62) | (static_cast<u64>(size & 0x3FFFFFFF) << 32) | addr);
 	recEeTracePut((3ull << 62) | (1ull << 61) | (reinterpret_cast<uptr>(__builtin_return_address(0)) & ((1ull << 48) - 1))); // who
 	addr = HWADDR(addr);
@@ -4177,8 +4348,10 @@ static bool memory_protect_recompiled_code(u32 startpc, u32 size)
 
 		case ProtMode_None:
 		case ProtMode_Write:
-			mmap_MarkCountedRamPage(inpage_ptr);
-			manual_page[inpage_ptr >> 12] = 0;
+			recDefer([inpage_ptr] { // a builder's block: at its install
+				mmap_MarkCountedRamPage(inpage_ptr);
+				manual_page[inpage_ptr >> 12] = 0;
+			});
 			break;
 
 		case ProtMode_Manual:
@@ -4354,12 +4527,12 @@ static void recReserve()
 	// next region's base and an overhanging emission can never cross it.
 	const u32 coldArenaSize = 8 * _1mb;
 	s_coldBase = poolBase - coldArenaSize;
-	s_coldPtr = s_coldBase;
+	s_coldTop = s_coldBase;
 	s_coldPtrEnd = poolBase - _64kb;
 
-	recPtr = SysMemory::GetEERec();
+	s_hotTop = SysMemory::GetEERec();
 	recPtrEnd = s_coldBase - _64kb;
-	pxAssertRel(recPtrEnd > recPtr && recPtrEnd + _64kb <= s_coldBase &&
+	pxAssertRel(recPtrEnd > s_hotTop && recPtrEnd + _64kb <= s_coldBase &&
 		s_coldPtrEnd + _64kb <= poolBase,
 		"EE rec code region and cold arena must not reach the constant pool");
 
@@ -4381,7 +4554,10 @@ static u64 s_lastResetRawTicks = 0;
 
 static void recResetRaw()
 {
-	std::lock_guard<std::recursive_mutex> compile_lock(recEeCompileMutex()); // the garland
+	// The garland: the builds in flight finish first; what they and the queue hold goes with the cache.
+	pxAssert(!t_built);
+	std::unique_lock<std::shared_mutex> code_lock(s_codeMu);
+	s_codeEpoch.fetch_add(1, std::memory_order_release);
 	recGarlandForget();
 	const u64 reset_t0 = GetCPUTicks();
 
@@ -4453,10 +4629,13 @@ static void recResetRaw()
 	s_condVeneerReg = static_cast<const u8*>(DispatcherReg);
 
 	const u8* dispEnd = armGetCurrentCodePointer();
-	recPtr = armEndBlock();
-	s_blocksStart = recPtr;
-
-	s_coldPtr = s_coldBase;
+	s_hotTop = armEndBlock();
+	s_blocksStart = s_hotTop;
+	s_coldTop = s_coldBase;
+	// Every thread's chunks were in the old cache: taken again (recArenaEnsure).
+	s_arenaEpoch.fetch_add(1, std::memory_order_release);
+	recPtr = nullptr;
+	s_coldPtr = nullptr;
 
 	Console.WriteLn(Color_Green, "EE ARM64: Dispatcher generated at %p (%zu bytes)", dispStart, (size_t)(dispEnd - dispStart));
 
@@ -4677,7 +4856,7 @@ bool recEeRepatchCycleCharges(s8 new_selector)
 	if (Cpu != &recCpu)
 		return refuse("the EE recompiler is not the active provider");
 
-	if (!recPtr)
+	if (!s_hotTop)
 		return refuse("the EE recompiler has no code cache yet");
 
 	// The remainder the scaler retains between sites in one block widens to
@@ -4691,6 +4870,9 @@ bool recEeRepatchCycleCharges(s8 new_selector)
 	// code it is about to throw away is work for nothing.
 	if (eeRecNeedsReset)
 		return refuse("an EE recompiler reset is already pending");
+
+	// The garland's builds in flight were charged at the old rate: they stay out (their epoch).
+	s_codeEpoch.fetch_add(1, std::memory_order_release);
 
 	s_eeDoomedBlocks.clear();
 	u32 orphaned_sites = 0;
@@ -4744,8 +4926,8 @@ bool recEeRepatchCycleCharges(s8 new_selector)
 		HostSys::EndCodeWriteRange(base, static_cast<size_t>(end - base));
 	};
 
-	write_arena(s_eePatchWritesHot, SysMemory::GetEERec(), recPtr);
-	write_arena(s_eePatchWritesCold, s_coldBase, s_coldPtr);
+	write_arena(s_eePatchWritesHot, SysMemory::GetEERec(), s_hotTop);
+	write_arena(s_eePatchWritesCold, s_coldBase, s_coldTop);
 	flusher.Finish();
 
 	// What could not be repaired is thrown away one block at a time: reset the
@@ -4782,8 +4964,20 @@ bool recEeRepatchCycleCharges(s8 new_selector)
 	return true;
 }
 
+static void recEeOverlapWalk(const u32 startpc, const u32 endpc);
+static bool recGarlandInstall(RecBuilt& b);
+static void recRecompileBody(const u32 startpc);
 static void recShutdown()
 {
+	// DEBUG_ARMSX2_EETRACE_OUT=<file> (a test aid): the trace ring at shutdown, with the addresses of the
+	// functions a recClear's caller is told apart by.
+	if (const char* out = std::getenv("DEBUG_ARMSX2_EETRACE_OUT"); out && recEeTraceOn())
+	{
+		recEeTraceDump(out);
+		Console.WriteLn("EETRACE fns: overlapwalk=%p install=%p pagereset=%p blockdiscard=%p body=%p backpatch=%p clear=%p",
+			(void*)&recEeOverlapWalk, (void*)&recGarlandInstall, (void*)&dyna_page_reset, (void*)&dyna_block_discard,
+			(void*)&recRecompileBody, (void*)&vtlb_BackpatchLoadStore, (void*)&recClear);
+	}
 	recGarlandStop();
 #ifdef PCSX2_RECOMPILER_TESTS
 	// The only dump a short run reaches: every reset it saw came before the
@@ -4805,6 +4999,9 @@ static void recShutdown()
 	s_blocksStart = nullptr;
 	s_coldPtr = nullptr;
 	s_coldPtrEnd = nullptr;
+	s_hotTop = nullptr;
+	s_coldTop = nullptr;
+	s_arenaEpoch.fetch_add(1, std::memory_order_release);
 }
 
 RecCrashReport::RecSlices RecCrashReport::EeSlices()
@@ -5224,7 +5421,7 @@ static bool eeScanMergeable(u32 startpc, u32 i, u32 target)
 		   target > i + 8 && (target & ~0xfffu) == (i & ~0xfffu) && (target & 3) == 0 &&
 		   ((target - startpc) / 4) < kMaxSuperblockInsns &&
 		   !eeScanInsnIsBranchClass(memRead32(i + 4)) &&
-		   ((recGarlandOff() & 2) || GETBLOCK(target)->GetFnptr() == (uptr)JITCompile); // bit 2: layout by start pcs alone
+		   ((recGarlandOff() & 2) || t_scanWhole || GETBLOCK(target)->GetFnptr() == (uptr)JITCompile); // bit 2: layout by start pcs alone
 }
 
 static void eeScanAddMerge(u32 i, u32 target)
@@ -5248,224 +5445,62 @@ static u32 eeSuperblockClampSplit(u32 startpc, u32 branch_i, u32 target)
 	return target;
 }
 
-static void recRecompileBody(const u32 startpc)
+static void recBlockLog(u32 startpc);
+static void recGarlandSuccessors(std::vector<u32>& out);
+static void recGarlandSnapshot(RecWords& w, u32 startpc);
+static bool eeScanInsnIsBranchClass(u32 code);
+// Stale-overlap walk + snapshot for the block [startpc, endpc) just compiled (on the EE thread; a
+// garland block at its install). s_pCurBlockEx is that block.
+static void recEeOverlapWalk(const u32 startpc, const u32 endpc)
+{
+	if (HWADDR(endpc) <= Ps2MemSize::ExposedRam)
+	{
+		auto pos = recBlocks.AtOrBefore(HWADDR(endpc) - 4);
+		for (; const BASEBLOCKEX* oldBlock = recBlocks[pos]; pos = recBlocks.Previous(pos))
+		{
+			if (oldBlock == s_pCurBlockEx)
+				continue;
+			if (oldBlock->startpc >= HWADDR(endpc))
+				continue;
+			// recBlocks is ordered by startpc, NOT by end address: a block
+			// starting lower can be longer and still reach us, jumping clean
+			// over a short one between it and [startpc, pc). So one
+			// non-overlapping neighbour is no proof the blocks below it miss
+			// too — skip it, and only stop once even the longest block ever
+			// compiled could not span the gap. (Upstream x86 breaks here —
+			// iR5900.cpp:2688 — and silently skips the stale block below.)
+			if (oldBlock->startpc + s_maxBlockBytes <= HWADDR(startpc))
+				break;
+			if ((oldBlock->startpc + oldBlock->size * 4) <= HWADDR(startpc))
+				continue;
+
+			// recRAMCopy is a byte array covering guest main RAM 1:1 — index
+			// it by guest address. Do NOT reintroduce the `/ 4` upstream x86
+			// still carries (iR5900.cpp:2691/2701): it dates from when
+			// recRAMCopy was u32* (dropped in 2010), and it packs the
+			// snapshots 4:1 so overlapping blocks overwrite each other's and
+			// the compare never matches — each then recClears the other
+			// forever. Clamp keeps a block straddling the top of RAM in bounds.
+			const u32 cmplen = std::min<u32>(oldBlock->size * 4,
+				Ps2MemSize::ExposedRam - oldBlock->startpc);
+			if (memcmp(&recRAMCopy[oldBlock->startpc], PSM(oldBlock->startpc), cmplen))
+			{
+				recClear(startpc, (endpc - startpc) / 4);
+				s_pCurBlockEx = recBlocks.Get(HWADDR(startpc));
+				pxAssert(s_pCurBlockEx && s_pCurBlockEx->startpc == HWADDR(startpc));
+				break;
+			}
+		}
+
+		memcpy(&recRAMCopy[HWADDR(startpc)], PSM(startpc), endpc - startpc);
+	}
+}
+
+// The block boundary scan: where the block at `startpc` ends, its continuation sites and jump
+// merges, the timeout-loop pattern. Also the garland's plan on the EE thread (recPlanPortions).
+static void recScanBlock(const u32 startpc)
 {
 	u32 i;
-
-	// Note: startpc=0 is valid (EE RAM address 0). The x86 rec asserts on this
-	// but it can legitimately happen during BIOS init (e.g., JR $ra with ra=0).
-	// We allow it since address 0 is properly mapped in recLUT.
-
-	if (recPtr >= recPtrEnd || s_coldPtr >= s_coldPtrEnd)
-	{
-		Console.WriteLn("EE ARM64: cache-full reset trigger — hot used=%zu/%zu cold used=%zu/%zu",
-			(size_t)(recPtr - SysMemory::GetEERec()), (size_t)(recPtrEnd - SysMemory::GetEERec()),
-			(size_t)(s_coldPtr - s_coldBase), (size_t)(s_coldPtrEnd - s_coldBase));
-		eeRecNeedsReset = true;
-	}
-
-	// Signal that the ELF entry point is now compiling, so VMManager flips
-	// HasBootedELF() and applies the per-game GameDB fixes (both game fixes and
-	// GS hardware fixes — e.g. Baldur's Gate: Dark Alliance's textureInsideRT,
-	// which fixes the right-half-black menu render). Must fire before the
-	// deferred reset below — the hook can change settings and flush the JIT.
-	// Mirrors iR5900.cpp's recRecompile.
-	if (HWADDR(startpc) == VMManager::Internal::GetCurrentELFEntryPoint())
-		VMManager::Internal::EntryPointCompilingOnCPUThread();
-
-	if (eeRecNeedsReset)
-	{
-		eeRecNeedsReset = false;
-		recResetRaw();
-	}
-
-	armSetAsmPtr(recPtr, recPtrEnd - recPtr + _64kb, &s_eeConstantPool);
-	armStartBlock();
-	emitCondVeneers();
-
-	// Cold pc: the entry stub a removed block's entry is stamped to (see recColdPcOn).
-	uptr entry_stub = 0;
-	for (u32 i = 0; i < recBlockPad(); i++)
-	{
-		a64::SingleEmissionCheckScope guard(armAsm);
-		armAsm->nop();
-	}
-	if (recColdPcOn())
-	{
-		entry_stub = reinterpret_cast<uptr>(armGetCurrentCodePointer());
-		emitColdPcStub(startpc, false);
-		while ((reinterpret_cast<uintptr_t>(armGetCurrentCodePointer()) & 15) != 0)
-		{
-			a64::SingleEmissionCheckScope guard(armAsm);
-			armAsm->nop();
-		}
-	}
-
-	s_pCurBlock = GETBLOCK(startpc);
-	pxAssert(s_pCurBlock->GetFnptr() == (uptr)JITCompile || s_pCurBlock->GetFnptr() == (uptr)UnmappedRecLUTPage);
-
-	// armStartBlock() aligned armAsmPtr to 16 bytes, so the actual block
-	// code starts at armGetCurrentCodePointer(), not at recPtr. Block
-	// linking branches to BASEBLOCKEX::fnptr, so it must be the aligned
-	// address — using recPtr instead lands the branch on padding bytes
-	// and triggers SIGILL.
-	const uptr block_fnptr = (uptr)armGetCurrentCodePointer();
-
-	// New() both creates and re-binds: a startpc whose BASEBLOCKEX survived a
-	// straddled recClear is retargeted at the new code rather than left with
-	// a stale fnptr. It also publishes the block as the owner of every link
-	// site the emission below registers.
-	//
-	// A garland builder compiles while the EE runs: its block is reachable (links, recLUT) only
-	// once its code is complete — recGarlandPublish at the end.
-	s_pCurBlockEx = t_recBuilder ? recBlocks.NewQuiet(HWADDR(startpc), block_fnptr)
-	                             : recBlocks.New(HWADDR(startpc), block_fnptr);
-
-	g_branch = 0;
-	cop2VfCacheReset();
-	cop2ClampConstsInvalidate(); // SL-13: q25/q26 state unknown at block entry
-
-	if (!t_recBuilder)
-		s_pCurBlock->SetFnptr(block_fnptr);
-	s_nBlockCycles = 0;
-	R5900::Issue::Reset(s_eeIssue);
-	s_eeIssueExitCharged = false;
-	s_eeBlockHasFormChange = false; // per-block, so the block counter counts blocks
-
-	// A recompile at a startpc reuses the existing BASEBLOCKEX — drop any
-	// stale SL-1 back-edge registration from the previous compile.
-	s_pCurBlockEx->backedge_site = 0;
-	s_pCurBlockEx->backedge_stub = 0;
-	s_pCurBlockEx->entry_stub = entry_stub;
-	const u32 serial = ++s_eeCompileSerial;
-	recEeTraceEmitEntry(startpc, serial);
-
-	pc = startpc;
-	g_cpuHasConstReg = g_cpuFlushedConstReg = 1;
-	g_cpuFlushedPC = false;
-	g_cpuFlushedCode = false;
-
-	_initArm64GPRregs();
-	_initArm64NEONregs();
-
-#ifdef PCSX2_RECOMPILER_TESTS
-	// Optional block-entry diagnostic hook (test builds only). Emitted only when
-	// g_emit_block_hook is set before recReset; production recompiles emit
-	// nothing. Fires on EVERY block entry, including statically-linked ones,
-	// because linked branches target block_fnptr — i.e. exactly here. At the
-	// prologue all guest state is memory-resident (the allocator was just
-	// re-initialized to memory), so the hook's FingerprintCpu() reads correct
-	// cpuRegs. We pass startpc as an immediate because cpuRegs.pc is not updated
-	// on a static-linked entry, and flush the cycle delta -> cpuRegs.cycle so
-	// the hook sees the live cycle. The hook is read-only (no cycle/event
-	// mutation) and RECCYCLE (x25) is callee-saved across the C call, so no
-	// reload is needed.
-	if (ee_divtrace::g_emit_block_hook)
-	{
-		armFlushCycleDelta();
-		armAsm->Mov(RWARG1, startpc);
-		armFlushEEGPRPins(); // lazy-dirty seam: the hook READS guest GPR memory
-		armEmitCall((void*)ee_divtrace_jit_block_hook);
-		// Read-only hook, but the C call clobbers the caller-saved pins and
-		// the block body it precedes reads guest state through them.
-		armReloadEEClobberedPins();
-	}
-#endif
-
-	// EELOAD detection + ELF-load hooks (mirrors iR5900.cpp's recRecompile).
-	// These compile-time-detected, run-time-emitted calls are how PCSX2 learns
-	// which game ELF is booting: eeloadHook() -> ELFLoadingOnCPUThread() sets
-	// s_elf_entry_point / CRC, which gates HasBootedELF() and therefore ALL
-	// per-game patches, game fixes, GS hardware fixes, widescreen, symbol import
-	// and achievements. The emitted calls run at block-execution time; at the
-	// prologue all guest state is memory-resident, so no iFlushCall is needed,
-	// and the pinned bases (x24/x25) are callee-saved across the C call.
-	if (HWADDR(startpc) == EELOAD_START)
-	{
-		// The EELOAD _start function is the same across all BIOS versions.
-		const u32 mainjump = memRead32(EELOAD_START + 0x9c);
-		if (mainjump >> 26 == 3) // JAL
-			g_eeloadMain = ((EELOAD_START + 0xa0) & 0xf0000000U) | (mainjump << 2 & 0x0fffffffU);
-	}
-
-	if (g_eeloadMain && HWADDR(startpc) == HWADDR(g_eeloadMain))
-	{
-		// eeloadHook can do arbitrary VM work (ELF load, patch/achievement
-		// init) that may reschedule nextEventCycle — keep the cycle delta
-		// coherent across it. Boot-only path, cost is irrelevant.
-		armFlushCycleDelta();
-		// lazy-dirty seam: eeloadHook READS $a0/$a1 (argc/argv) from GPR
-		// memory, and the full reload below must see flushed memory or it
-		// would clobber dirty pins with stale values.
-		armFlushEEGPRPins();
-		armEmitCall((void*)eeloadHook);
-		armReloadCycleDelta();
-		armReloadEEGPRPins(); // ELF load / arg injection writes guest GPRs
-		if (VMManager::Internal::IsFastBootInProgress())
-		{
-			// Four known EELOAD versions, identified by the location of the 'jal' to
-			// the EELOAD function that calls ExecPS2(). The function itself is at the
-			// same address in all BIOSs after v1.00-v1.10.
-			const u32 typeAexecjump = memRead32(EELOAD_START + 0x470); // v1.00, v1.01?, v1.10?
-			const u32 typeBexecjump = memRead32(EELOAD_START + 0x5B0); // v1.20, v1.50, v1.60 (3000x models)
-			const u32 typeCexecjump = memRead32(EELOAD_START + 0x618); // v1.60 (3900x models)
-			const u32 typeDexecjump = memRead32(EELOAD_START + 0x600); // v1.70, v1.90, v2.00, v2.20, v2.30
-			if ((typeBexecjump >> 26 == 3) || (typeCexecjump >> 26 == 3) || (typeDexecjump >> 26 == 3)) // JAL to 0x822B8
-				g_eeloadExec = EELOAD_START + 0x2B8;
-			else if (typeAexecjump >> 26 == 3) // JAL to 0x82170
-				g_eeloadExec = EELOAD_START + 0x170;
-			else // Unexamined BIOS models: 18000, 3500x, 3700x, 5500x, 7900x (and v1.01/v1.10).
-				Console.WriteLn("recRecompile: Could not enable launch arguments for fast boot mode; unidentified BIOS version! Please report this to the PCSX2 developers.");
-		}
-	}
-
-	if (g_eeloadExec && HWADDR(startpc) == HWADDR(g_eeloadExec))
-	{
-		// Same coherence rationale as the eeloadHook call above.
-		armFlushCycleDelta();
-		// lazy-dirty seam: the full reload below must not clobber dirty pins
-		// with stale memory (eeloadHook2 itself only WRITES $a0/$a1).
-		armFlushEEGPRPins();
-		armEmitCall((void*)eeloadHook2);
-		armReloadCycleDelta();
-		armReloadEEGPRPins(); // eeloadHook2 injects launch arguments into GPRs
-	}
-
-	// Goemon TLB-cache preload/unload intercept (mirrors x86 iR5900.cpp:2241-2255,
-	// dropped-host-hook item B5). PCSX2 precalculates all TLB mappings, but Goemon
-	// dynamically remaps; these boot-region PC hooks keep the precalculated cache
-	// in sync. The branch-target V2P half is already handled (SetBranchReg / recJ*
-	// when GoemonTlbHack is set). pc == startpc here, and the addresses are useg so
-	// HWADDR would be a no-op on them — use the raw pc to mirror x86 literally.
-	if (EmuConfig.Gamefixes.GoemonTlbHack)
-	{
-		if (pc == 0x33ad48 || pc == 0x35060c)
-		{
-			// 0x33ad48 / 0x35060c are the return address of the function (0x356250)
-			// that populates the TLB cache.
-			armFlushEEClobberedPins(); // lazy-dirty seam: pairs with the reload below
-			armEmitCall((void*)GoemonPreloadTlb);
-			// TLB-cache population writes no guest GPRs; restore the
-			// caller-saved pins the C call clobbered before the block body.
-			armReloadEEClobberedPins();
-		}
-		else if (pc == 0x3563b8)
-		{
-			// Game unmaps some virtual addresses; a constant address hardcoded into a
-			// compiled block would go stale, so force a full rec reset.
-			eeRecNeedsReset = true;
-			// 0x3563b8 is the start of the function that invalidates a TLB-cache entry;
-			// a0 holds the key. $a0 is pinned — read the mirror (authoritative in
-			// both pin modes), NOT canonical memory, which is stale under
-			// lazy-dirty until the seam flush (and $a0's pin is callee-saved, so
-			// no clobber flush ever covers it).
-			armLoadEERegPtr(RWARG1, &cpuRegs.GPR.n.a0.UL[0]);
-			armFlushEEClobberedPins(); // lazy-dirty seam: pairs with the reload below
-			armEmitCall((void*)GoemonUnloadTlb);
-			armReloadEEClobberedPins(); // see GoemonPreloadTlb above
-		}
-	}
-
 	// Scan for block boundary
 	i = startpc;
 	s_nEndBlock = 0xffffffff;
@@ -5474,18 +5509,6 @@ static void recRecompileBody(const u32 startpc)
 	s_numContSites = 0;
 	s_numSkipSites = 0;
 	s_curStartPc = startpc;
-	// A garland builder decodes while the EE runs: the words as read, checked again before the
-	// block is published (recGarlandAfterCompile). The page is protected only once the scan is
-	// done, so a write in between would otherwise leave a block built from old code.
-	if (t_recBuilder)
-	{
-		t_builderWords.clear();
-		for (u32 a = startpc; a < ((startpc | 0xfff) + 1); a += 4)
-			t_builderWords.push_back(memRead32(a));
-	}
-#ifdef PCSX2_RECOMPILER_TESTS
-	s_curBlockContSites.clear();
-#endif
 
 	// Timeout loop detection (matches x86 recSkipTimeoutLoop pattern):
 	//   addiu reg,reg,-N / nop*N / bne reg,zero,loop / nop
@@ -5498,7 +5521,15 @@ static void recRecompileBody(const u32 startpc)
 		BASEBLOCK* pblock = GETBLOCK(i);
 		// garlandoff bit 2 (a test aid): blocks do not end at other blocks' starts, so the block
 		// layout depends on the start pcs alone, not on which blocks happen to exist already.
-		if (i != startpc && pblock->GetFnptr() != (uptr)JITCompile && !(recGarlandOff() & 2))
+		// A garland upgrade (t_scanWhole) runs past them too: it is the whole superblock its cut head was.
+		if (i != startpc && pblock->GetFnptr() != (uptr)JITCompile && !(recGarlandOff() & 2) && !t_scanWhole)
+		{
+			s_nEndBlock = i;
+			break;
+		}
+
+		// The garland's portion (EE2's budget): this block ends where the next portion starts.
+		if (i != startpc && i == t_scanStop)
 		{
 			s_nEndBlock = i;
 			break;
@@ -5668,6 +5699,7 @@ StartRecomp:
 	while (s_numSkipSites > 0 && s_nEndBlock <= s_skipTo[s_numSkipSites - 1])
 	{
 		const int k = --s_numSkipSites;
+		i = s_skipSitePcs[k]; // the jump ends the block
 		s_nEndBlock = s_skipSitePcs[k] + 8;
 		s_branchTo = s_skipTo[k];
 		s_branchLoopable = true;
@@ -5681,6 +5713,263 @@ StartRecomp:
 	while (s_numContSites > 0 && s_contSitePcs[s_numContSites - 1] + 8 > s_nEndBlock)
 		s_numContSites--;
 
+	t_scanLastPc = i;
+	t_scanTimeoutReg = timeout_reg;
+	t_scanIsTimeoutLoop = is_timeout_loop;
+	t_scanTimeoutHasBne = timeout_has_bne;
+}
+
+static void recRecompileBody(const u32 startpc)
+{
+	u32 i;
+
+	// Note: startpc=0 is valid (EE RAM address 0). The x86 rec asserts on this
+	// but it can legitimately happen during BIOS init (e.g., JR $ra with ra=0).
+	// We allow it since address 0 is properly mapped in recLUT.
+
+	// This thread's chunks of the code arenas (recArenaEnsure). A garland builder whose cache is full
+	// gives the block back: the EE thread resets the cache and builds it.
+	if (t_built)
+	{
+		if (eeRecNeedsReset || !recArenaEnsure())
+		{
+			t_buildFull = true;
+			return;
+		}
+		if (t_built->words.bytes.empty())
+			recGarlandSnapshot(t_built->words, startpc); // before a word is read
+	}
+	else if (!eeRecNeedsReset && !recArenaEnsure())
+	{
+		Console.WriteLn("EE ARM64: cache-full reset trigger — hot used=%zu/%zu cold used=%zu/%zu",
+			(size_t)(s_hotTop - SysMemory::GetEERec()), (size_t)(recPtrEnd - SysMemory::GetEERec()),
+			(size_t)(s_coldTop - s_coldBase), (size_t)(s_coldPtrEnd - s_coldBase));
+		eeRecNeedsReset = true;
+	}
+
+	// Signal that the ELF entry point is now compiling, so VMManager flips
+	// HasBootedELF() and applies the per-game GameDB fixes (both game fixes and
+	// GS hardware fixes — e.g. Baldur's Gate: Dark Alliance's textureInsideRT,
+	// which fixes the right-half-black menu render). Must fire before the
+	// deferred reset below — the hook can change settings and flush the JIT.
+	// Mirrors iR5900.cpp's recRecompile.
+	if (!t_built && HWADDR(startpc) == VMManager::Internal::GetCurrentELFEntryPoint())
+		VMManager::Internal::EntryPointCompilingOnCPUThread();
+
+	if (eeRecNeedsReset)
+	{
+		eeRecNeedsReset = false;
+		recResetRaw();
+		pxAssertRel(recArenaEnsure(), "EE rec: no code arena after a reset");
+	}
+
+	const uptr hot_lo = reinterpret_cast<uptr>(recPtr);
+	armSetAsmPtr(recPtr, t_hotChunkEnd - recPtr, &s_eeConstantPool);
+	armStartBlock();
+	emitCondVeneers();
+
+	// Cold pc: the entry stub a removed block's entry is stamped to (see recColdPcOn).
+	uptr entry_stub = 0;
+	for (u32 i = 0; i < recBlockPad(); i++)
+	{
+		a64::SingleEmissionCheckScope guard(armAsm);
+		armAsm->nop();
+	}
+	if (recColdPcOn())
+	{
+		entry_stub = reinterpret_cast<uptr>(armGetCurrentCodePointer());
+		emitColdPcStub(startpc, false);
+		while ((reinterpret_cast<uintptr_t>(armGetCurrentCodePointer()) & 15) != 0)
+		{
+			a64::SingleEmissionCheckScope guard(armAsm);
+			armAsm->nop();
+		}
+	}
+
+	s_pCurBlock = GETBLOCK(startpc);
+	pxAssert(t_built || s_pCurBlock->GetFnptr() == (uptr)JITCompile || s_pCurBlock->GetFnptr() == (uptr)UnmappedRecLUTPage);
+
+	// armStartBlock() aligned armAsmPtr to 16 bytes, so the actual block
+	// code starts at armGetCurrentCodePointer(), not at recPtr. Block
+	// linking branches to BASEBLOCKEX::fnptr, so it must be the aligned
+	// address — using recPtr instead lands the branch on padding bytes
+	// and triggers SIGILL.
+	const uptr block_fnptr = (uptr)armGetCurrentCodePointer();
+
+	// New() both creates and re-binds: a startpc whose BASEBLOCKEX survived a
+	// straddled recClear is retargeted at the new code rather than left with
+	// a stale fnptr. It also publishes the block as the owner of every link
+	// site the emission below registers.
+	//
+	// A garland builder compiles while the EE runs: its block goes into the index only at its
+	// install, on the EE thread (recGarlandInstall).
+	if (t_built)
+	{
+		t_built->ex = {};
+		t_built->ex.fnptr = block_fnptr;
+		t_built->ex.startpc = HWADDR(startpc);
+		s_pCurBlockEx = &t_built->ex;
+	}
+	else
+		s_pCurBlockEx = recBlocks.New(HWADDR(startpc), block_fnptr);
+
+	g_branch = 0;
+	cop2VfCacheReset();
+	cop2ClampConstsInvalidate(); // SL-13: q25/q26 state unknown at block entry
+
+	if (!t_built)
+		s_pCurBlock->SetFnptr(block_fnptr);
+	s_nBlockCycles = 0;
+	R5900::Issue::Reset(s_eeIssue);
+	s_eeIssueExitCharged = false;
+	s_eeBlockHasFormChange = false; // per-block, so the block counter counts blocks
+
+	// A recompile at a startpc reuses the existing BASEBLOCKEX — drop any
+	// stale SL-1 back-edge registration from the previous compile.
+	s_pCurBlockEx->backedge_site = 0;
+	s_pCurBlockEx->backedge_stub = 0;
+	s_pCurBlockEx->entry_stub = entry_stub;
+	const u32 serial = ++s_eeCompileSerial;
+	recEeTraceEmitEntry(startpc, serial);
+
+	pc = startpc;
+	g_cpuHasConstReg = g_cpuFlushedConstReg = 1;
+	g_cpuFlushedPC = false;
+	g_cpuFlushedCode = false;
+
+	_initArm64GPRregs();
+	_initArm64NEONregs();
+
+#ifdef PCSX2_RECOMPILER_TESTS
+	// Optional block-entry diagnostic hook (test builds only). Emitted only when
+	// g_emit_block_hook is set before recReset; production recompiles emit
+	// nothing. Fires on EVERY block entry, including statically-linked ones,
+	// because linked branches target block_fnptr — i.e. exactly here. At the
+	// prologue all guest state is memory-resident (the allocator was just
+	// re-initialized to memory), so the hook's FingerprintCpu() reads correct
+	// cpuRegs. We pass startpc as an immediate because cpuRegs.pc is not updated
+	// on a static-linked entry, and flush the cycle delta -> cpuRegs.cycle so
+	// the hook sees the live cycle. The hook is read-only (no cycle/event
+	// mutation) and RECCYCLE (x25) is callee-saved across the C call, so no
+	// reload is needed.
+	if (ee_divtrace::g_emit_block_hook)
+	{
+		armFlushCycleDelta();
+		armAsm->Mov(RWARG1, startpc);
+		armFlushEEGPRPins(); // lazy-dirty seam: the hook READS guest GPR memory
+		armEmitCall((void*)ee_divtrace_jit_block_hook);
+		// Read-only hook, but the C call clobbers the caller-saved pins and
+		// the block body it precedes reads guest state through them.
+		armReloadEEClobberedPins();
+	}
+#endif
+
+	// EELOAD detection + ELF-load hooks (mirrors iR5900.cpp's recRecompile).
+	// These compile-time-detected, run-time-emitted calls are how PCSX2 learns
+	// which game ELF is booting: eeloadHook() -> ELFLoadingOnCPUThread() sets
+	// s_elf_entry_point / CRC, which gates HasBootedELF() and therefore ALL
+	// per-game patches, game fixes, GS hardware fixes, widescreen, symbol import
+	// and achievements. The emitted calls run at block-execution time; at the
+	// prologue all guest state is memory-resident, so no iFlushCall is needed,
+	// and the pinned bases (x24/x25) are callee-saved across the C call.
+	if (HWADDR(startpc) == EELOAD_START)
+	{
+		// The EELOAD _start function is the same across all BIOS versions.
+		const u32 mainjump = memRead32(EELOAD_START + 0x9c);
+		if (mainjump >> 26 == 3) // JAL
+			g_eeloadMain = ((EELOAD_START + 0xa0) & 0xf0000000U) | (mainjump << 2 & 0x0fffffffU);
+	}
+
+	if (g_eeloadMain && HWADDR(startpc) == HWADDR(g_eeloadMain))
+	{
+		// eeloadHook can do arbitrary VM work (ELF load, patch/achievement
+		// init) that may reschedule nextEventCycle — keep the cycle delta
+		// coherent across it. Boot-only path, cost is irrelevant.
+		armFlushCycleDelta();
+		// lazy-dirty seam: eeloadHook READS $a0/$a1 (argc/argv) from GPR
+		// memory, and the full reload below must see flushed memory or it
+		// would clobber dirty pins with stale values.
+		armFlushEEGPRPins();
+		armEmitCall((void*)eeloadHook);
+		armReloadCycleDelta();
+		armReloadEEGPRPins(); // ELF load / arg injection writes guest GPRs
+		if (VMManager::Internal::IsFastBootInProgress())
+		{
+			// Four known EELOAD versions, identified by the location of the 'jal' to
+			// the EELOAD function that calls ExecPS2(). The function itself is at the
+			// same address in all BIOSs after v1.00-v1.10.
+			const u32 typeAexecjump = memRead32(EELOAD_START + 0x470); // v1.00, v1.01?, v1.10?
+			const u32 typeBexecjump = memRead32(EELOAD_START + 0x5B0); // v1.20, v1.50, v1.60 (3000x models)
+			const u32 typeCexecjump = memRead32(EELOAD_START + 0x618); // v1.60 (3900x models)
+			const u32 typeDexecjump = memRead32(EELOAD_START + 0x600); // v1.70, v1.90, v2.00, v2.20, v2.30
+			if ((typeBexecjump >> 26 == 3) || (typeCexecjump >> 26 == 3) || (typeDexecjump >> 26 == 3)) // JAL to 0x822B8
+				g_eeloadExec = EELOAD_START + 0x2B8;
+			else if (typeAexecjump >> 26 == 3) // JAL to 0x82170
+				g_eeloadExec = EELOAD_START + 0x170;
+			else // Unexamined BIOS models: 18000, 3500x, 3700x, 5500x, 7900x (and v1.01/v1.10).
+				Console.WriteLn("recRecompile: Could not enable launch arguments for fast boot mode; unidentified BIOS version! Please report this to the PCSX2 developers.");
+		}
+	}
+
+	if (g_eeloadExec && HWADDR(startpc) == HWADDR(g_eeloadExec))
+	{
+		// Same coherence rationale as the eeloadHook call above.
+		armFlushCycleDelta();
+		// lazy-dirty seam: the full reload below must not clobber dirty pins
+		// with stale memory (eeloadHook2 itself only WRITES $a0/$a1).
+		armFlushEEGPRPins();
+		armEmitCall((void*)eeloadHook2);
+		armReloadCycleDelta();
+		armReloadEEGPRPins(); // eeloadHook2 injects launch arguments into GPRs
+	}
+
+	// Goemon TLB-cache preload/unload intercept (mirrors x86 iR5900.cpp:2241-2255,
+	// dropped-host-hook item B5). PCSX2 precalculates all TLB mappings, but Goemon
+	// dynamically remaps; these boot-region PC hooks keep the precalculated cache
+	// in sync. The branch-target V2P half is already handled (SetBranchReg / recJ*
+	// when GoemonTlbHack is set). pc == startpc here, and the addresses are useg so
+	// HWADDR would be a no-op on them — use the raw pc to mirror x86 literally.
+	if (EmuConfig.Gamefixes.GoemonTlbHack)
+	{
+		if (pc == 0x33ad48 || pc == 0x35060c)
+		{
+			// 0x33ad48 / 0x35060c are the return address of the function (0x356250)
+			// that populates the TLB cache.
+			armFlushEEClobberedPins(); // lazy-dirty seam: pairs with the reload below
+			armEmitCall((void*)GoemonPreloadTlb);
+			// TLB-cache population writes no guest GPRs; restore the
+			// caller-saved pins the C call clobbered before the block body.
+			armReloadEEClobberedPins();
+		}
+		else if (pc == 0x3563b8)
+		{
+			// Game unmaps some virtual addresses; a constant address hardcoded into a
+			// compiled block would go stale, so force a full rec reset.
+			eeRecNeedsReset = true;
+			// 0x3563b8 is the start of the function that invalidates a TLB-cache entry;
+			// a0 holds the key. $a0 is pinned — read the mirror (authoritative in
+			// both pin modes), NOT canonical memory, which is stale under
+			// lazy-dirty until the seam flush (and $a0's pin is callee-saved, so
+			// no clobber flush ever covers it).
+			armLoadEERegPtr(RWARG1, &cpuRegs.GPR.n.a0.UL[0]);
+			armFlushEEClobberedPins(); // lazy-dirty seam: pairs with the reload below
+			armEmitCall((void*)GoemonUnloadTlb);
+			armReloadEEClobberedPins(); // see GoemonPreloadTlb above
+		}
+	}
+
+	// Scan for block boundary (handed on by the EE thread's plan for a garland build: RecPre)
+	if (t_pre)
+		recScanLoad(*t_pre);
+	else
+		recScanBlock(startpc);
+#ifdef PCSX2_RECOMPILER_TESTS
+	s_curBlockContSites.clear();
+#endif
+	const s32 timeout_reg = t_scanTimeoutReg;
+	bool is_timeout_loop = t_scanIsTimeoutLoop;
+	const bool timeout_has_bne = t_scanTimeoutHasBne;
+
 	// A zero-length block would compile to an unconditional self-linked B
 	// with no event check (hard wedge) — eeSuperblockClampSplit's degenerate
 	// fallback guarantees this can't happen.
@@ -5689,6 +5978,8 @@ StartRecomp:
 	// Self-modifying code detection: generate inline memory checks for manual blocks.
 	const bool is_manual_block = memory_protect_recompiled_code(startpc, (s_nEndBlock - startpc) >> 2);
 	s_blockManual = is_manual_block;
+	if (t_built)
+		t_built->manual = is_manual_block;
 
 	// Infinite (wait) loop detection — verbatim port of the x86 hazard
 	// tracker (ix86-32/iR5900.cpp:2438-2515), replacing the old all-NOP-only
@@ -5800,6 +6091,7 @@ StartRecomp:
 #endif
 
 	// Instruction analysis (backward pass)
+	std::unique_lock<std::recursive_mutex> vu0_compile_lock;
 	{
 		EEINST* pcur;
 
@@ -5852,6 +6144,11 @@ StartRecomp:
 			has_cop2_instructions |= (_Opcode_ == 022 || _Opcode_ == 066 || _Opcode_ == 076);
 		}
 
+		// A block with COP2 compiles with microVU0's compile state (the macro ops): one such compile
+		// at a time, as for a VU0 micro compile (the garland builders compile in parallel).
+		if (has_cop2_instructions)
+			vu0_compile_lock = std::unique_lock<std::recursive_mutex>(recEeVu0CompileMutex());
+
 		// Run COP2 analysis passes — sets EEINST_COP2_SYNC_VU0/FINISH_VU0 flags
 		// for conditional VU0 synchronization in transfer ops.
 		// SL-03: run per segment, delimited at continuation sites. Both passes
@@ -5894,7 +6191,7 @@ StartRecomp:
 
 				if (cop2FlagPassOn())
 				{
-					extern bool g_cop2FlagPassExact;
+					extern thread_local bool g_cop2FlagPassExact;
 					g_cop2FlagPassExact = !EmuConfig.Speedhacks.vuFlagHack;
 					R5900::COP2FlagHackPass().Run(seg_start, seg_end, seg_inst);
 					g_cop2FlagPassExact = false;
@@ -5993,16 +6290,18 @@ StartRecomp:
 
 	pxAssert((pc - startpc) >> 2 <= 0xffff);
 #ifdef PCSX2_RECOMPILER_TESTS
-	s_blockContSites[HWADDR(startpc)] = s_curBlockContSites;
+	recDefer([sp = HWADDR(startpc), v = s_curBlockContSites] { s_blockContSites[sp] = v; });
 #endif
 	s_pCurBlockEx->size = (pc - startpc) >> 2;
 
 	// High-water mark of any compiled block's guest extent, for the
 	// stale-overlap walk's scan-back bound below. Reset with the block array.
-	s_maxBlockBytes = std::max(s_maxBlockBytes, pc - startpc);
-
-	if (!(pc & 0x10000000))
-		maxrecmem = std::max((pc & ~0xa0000000), maxrecmem);
+	if (!t_built) // a builder's block: at its install
+	{
+		s_maxBlockBytes = std::max(s_maxBlockBytes, pc - startpc);
+		if (!(pc & 0x10000000))
+			maxrecmem = std::max((pc & ~0xa0000000), maxrecmem);
+	}
 
 	// Stale-overlap walk + snapshot (x86 iR5900.cpp:2636-2661, GE-18). Walk
 	// OLDER blocks overlapping [startpc, pc) and memcmp each one's recRAMCopy
@@ -6015,47 +6314,10 @@ StartRecomp:
 	// mismatched and recompile-looped — which is why this was disabled; the
 	// old-block-region compare is the correct x86 semantics
 	// (OverlapWalkIgnoresUnmodifiedNeighbors pins the no-false-positive side).
-	if (HWADDR(pc) <= Ps2MemSize::ExposedRam)
-	{
-		auto pos = recBlocks.AtOrBefore(HWADDR(pc) - 4);
-		for (; const BASEBLOCKEX* oldBlock = recBlocks[pos]; pos = recBlocks.Previous(pos))
-		{
-			if (oldBlock == s_pCurBlockEx)
-				continue;
-			if (oldBlock->startpc >= HWADDR(pc))
-				continue;
-			// recBlocks is ordered by startpc, NOT by end address: a block
-			// starting lower can be longer and still reach us, jumping clean
-			// over a short one between it and [startpc, pc). So one
-			// non-overlapping neighbour is no proof the blocks below it miss
-			// too — skip it, and only stop once even the longest block ever
-			// compiled could not span the gap. (Upstream x86 breaks here —
-			// iR5900.cpp:2688 — and silently skips the stale block below.)
-			if (oldBlock->startpc + s_maxBlockBytes <= HWADDR(startpc))
-				break;
-			if ((oldBlock->startpc + oldBlock->size * 4) <= HWADDR(startpc))
-				continue;
-
-			// recRAMCopy is a byte array covering guest main RAM 1:1 — index
-			// it by guest address. Do NOT reintroduce the `/ 4` upstream x86
-			// still carries (iR5900.cpp:2691/2701): it dates from when
-			// recRAMCopy was u32* (dropped in 2010), and it packs the
-			// snapshots 4:1 so overlapping blocks overwrite each other's and
-			// the compare never matches — each then recClears the other
-			// forever. Clamp keeps a block straddling the top of RAM in bounds.
-			const u32 cmplen = std::min<u32>(oldBlock->size * 4,
-				Ps2MemSize::ExposedRam - oldBlock->startpc);
-			if (memcmp(&recRAMCopy[oldBlock->startpc], PSM(oldBlock->startpc), cmplen))
-			{
-				recClear(startpc, (pc - startpc) / 4);
-				s_pCurBlockEx = recBlocks.Get(HWADDR(startpc));
-				pxAssert(s_pCurBlockEx && s_pCurBlockEx->startpc == HWADDR(startpc));
-				break;
-			}
-		}
-
-		memcpy(&recRAMCopy[HWADDR(startpc)], PSM(startpc), pc - startpc);
-	}
+	if (!t_built) // a builder's block: at its install
+		recEeOverlapWalk(startpc, pc);
+	else
+		t_built->endpc = pc; // the block's guest end: pc goes on past it below (the exits' tails)
 
 	if (g_branch == 2)
 	{
@@ -6132,7 +6394,7 @@ StartRecomp:
 				a64::SingleEmissionCheckScope guard(armAsm);
 				u8* patch_site = armGetCurrentCodePointer();
 				armAsm->b(int64_t{0}); // placeholder; recBlocks.Link will overwrite
-				recBlocks.Link(HWADDR(pc), patch_site);
+				recLink(HWADDR(pc), patch_site);
 				}
 			}
 		}
@@ -6150,9 +6412,13 @@ StartRecomp:
 	// keeps Perf::ee.RegisterPC consistent with the linker's view of the block.
 	s_pCurBlockEx->x86size = static_cast<u32>((uptr)armGetCurrentCodePointer() - s_pCurBlockEx->fnptr);
 
-	Perf::ee.RegisterPC((void*)s_pCurBlockEx->fnptr, s_pCurBlockEx->x86size, s_pCurBlockEx->startpc);
+	recDefer([fn = s_pCurBlockEx->fnptr, sz = s_pCurBlockEx->x86size, sp = s_pCurBlockEx->startpc] {
+		Perf::ee.RegisterPC((void*)fn, sz, sp);
+	});
 
 	recPtr = armEndBlock();
+	const uptr hot_hi = reinterpret_cast<uptr>(recPtr);
+	const uptr cold_lo = reinterpret_cast<uptr>(s_coldPtr);
 
 	// SL-10: outline the side-exit bodies into the cold arena and patch the
 	// islands. Runs as its own emission session so the bodies land outside
@@ -6161,190 +6427,28 @@ StartRecomp:
 
 	pxAssert((g_cpuHasConstReg & g_cpuFlushedConstReg) == g_cpuHasConstReg);
 
-	// The garland: the block's successors to build ahead, and a builder's block published now
-	// that its code (hot and cold) is finished and flushed.
-	recGarlandAfterCompile(startpc, block_fnptr);
+	// The garland: a builder's block is the EE thread's to install (recGarlandInstall); what a block
+	// goes on to, for the build-ahead queue.
+	if (t_built)
+	{
+		t_built->hot_lo = hot_lo;
+		t_built->hot_hi = hot_hi;
+		t_built->cold_lo = cold_lo;
+		t_built->cold_hi = reinterpret_cast<uptr>(s_coldPtr);
+		recGarlandSuccessors(t_built->succ);
+	}
+	else
+	{
+		recBlockLog(startpc);
+		if (t_lastSucc)
+			recGarlandSuccessors(*t_lastSucc);
+	}
 
 	s_pCurBlock = NULL;
 	s_pCurBlockEx = NULL;
 }
 
-// =====================================================================================================
-//  The garland: blocks built ahead on the little cores
-// =====================================================================================================
-// EE2 built its blocks on builder threads on the little cluster while the EE ran. The old EE compiler
-// decodes one block start to end with one register allocation, so a block cannot be cut into
-// portions; instead builders build the blocks the EE is about to reach — the static successors of
-// every block compiled (branch target, fall-through, side exits), up to three steps ahead — so the
-// EE finds them built instead of stopping to compile.
-//
-// One compile at a time: s_recCompileMutex (recursive — recClear and recResetRaw also run inside a
-// compile). The EE takes it on a miss, recClear, recResetRaw and a fastmem backpatch take it, and a
-// builder takes it per block. The compiler decodes out of its own per-thread word (RecInsnCode.h),
-// never cpuRegs.code. A builder's block becomes reachable only when complete (NewQuiet, then
-// recGarlandAfterCompile publishes its links and its recLUT entry).
-//
-// A builder declines what only the EE thread may compile: the ELF entry and EELOAD hook points, the
-// boot before the ELF, pcs with dynamic patches active, anything outside main RAM, and
-// anything near a full code cache. Blocks with COP2 macro ops build too: their compile shares
-// microVU0's compile state with VU0 micro compiles, so mVUcompile for VU0 takes the same lock
-// (garlandoff bit 1 leaves them to the EE thread instead). Builders sleep in the OS between jobs (a spinning one holds a
-// little core GS back needs) and run at nice 10.
-//
-// debug.armsx2.garland / DEBUG_ARMSX2_GARLAND: 0 off, 1 (default) on the little cluster (only where it
-// has 3+ cores; elsewhere off), 2 on and unpinned (the PC polygon, whose cores are all alike).
-
-static std::recursive_mutex s_recCompileMutex;
-
-std::recursive_mutex& recEeCompileMutex()
-{
-	return s_recCompileMutex;
-}
-
-namespace
-{
-	struct GarlandJob
-	{
-		u32 pc;
-		u8 depth;
-	};
-
-	constexpr u8 kGarlandDepth = 3;
-	constexpr size_t kGarlandQueueMax = 512;
-
-	std::mutex s_garlandMu;
-	std::condition_variable s_garlandCv;
-	std::deque<GarlandJob> s_garlandQueue;
-	std::unordered_set<u32> s_garlandQueued; // pcs queued since the last reset, so none twice
-	std::thread s_garlandThread;
-	bool s_garlandStop = false;
-	thread_local u8 t_garlandDepth = 0;
-
-	std::atomic<u32> s_garlandBuilt{0}, s_garlandDeclined{0}, s_garlandFound{0}, s_garlandMisses{0}, s_garlandStale{0};
-} // namespace
-
-static int recGarlandMode()
-{
-	static const int s_mode = [] {
-		if (const char* e = std::getenv("DEBUG_ARMSX2_GARLAND"))
-			return std::atoi(e);
-#if defined(__ANDROID__)
-		char v[PROP_VALUE_MAX] = {};
-		if (__system_property_get("debug.armsx2.garland", v) > 0)
-			return std::atoi(v);
-#endif
-		return 1; // on where there is a little cluster of three or more
-	}();
-	// 1 needs a little cluster of three or more; without one there is no builder.
-	static const int s_effective = (s_mode == 1 && !GSLittleStage::BuilderMask()) ? 0 : s_mode;
-	return s_effective;
-}
-
-// DEBUG_ARMSX2_GARLANDOFF / debug.armsx2.garlandoff, bits: 1 = leave blocks with COP2 to the EE thread;
-// 2 = (test aid) blocks do not end at other blocks' starts — the garland is then exact, frame hashes
-// with and without it match (a builder's block start would otherwise move the EE's block ends).
-static u32 recGarlandOff()
-{
-	static const u32 s_off = [] {
-		if (const char* e = std::getenv("DEBUG_ARMSX2_GARLANDOFF"))
-			return static_cast<u32>(std::strtoul(e, nullptr, 0));
-#if defined(__ANDROID__)
-		char v[PROP_VALUE_MAX] = {};
-		if (__system_property_get("debug.armsx2.garlandoff", v) > 0)
-			return static_cast<u32>(std::strtoul(v, nullptr, 0));
-#endif
-		return 0u;
-	}();
-	return s_off;
-}
-
-// Under s_recCompileMutex: may a builder compile `startpc` now?
-static bool recGarlandCanBuild(u32 startpc)
-{
-	if (eeRecNeedsReset || recPtr + _256kb >= recPtrEnd || s_coldPtr + _64kb >= s_coldPtrEnd)
-		return false;
-	if (HWADDR(startpc) >= Ps2MemSize::ExposedRam || (startpc & 3))
-		return false;
-	if (!VMManager::Internal::HasBootedELF() || VMManager::Internal::IsFastBootInProgress())
-		return false;
-	if (HWADDR(startpc) == VMManager::Internal::GetCurrentELFEntryPoint() ||
-		(g_eeloadMain && HWADDR(startpc) == HWADDR(g_eeloadMain)) ||
-		(g_eeloadExec && HWADDR(startpc) == HWADDR(g_eeloadExec)))
-		return false;
-	if (EmuConfig.EnablePatches && Patch::HasDynamicPatches())
-		return false;
-	if (!(recGarlandOff() & 1))
-		return GETBLOCK(startpc)->GetFnptr() == (uptr)JITCompile;
-	if (GETBLOCK(startpc)->GetFnptr() != (uptr)JITCompile)
-		return false;
-
-	// No COP2 up to the end of the page (the block cannot run past it).
-	const u32 page_end = (startpc | 0xfff) + 1;
-	for (u32 a = startpc; a < page_end; a += 4)
-	{
-		const u32 op = memRead32(a) >> 26;
-		if (op == 022 || op == 066 || op == 076) // COP2, LQC2, SQC2
-			return false;
-	}
-	return true;
-}
-
-static void recGarlandThread(u64 mask)
-{
-	Threading::SetNameOfCurrentThread("EE Builder");
-#if defined(__ANDROID__) || defined(__linux__)
-	if (mask)
-	{
-		cpu_set_t set;
-		CPU_ZERO(&set);
-		for (int c = 0; c < 64; c++)
-			if (mask & (u64{1} << c))
-				CPU_SET(c, &set);
-		sched_setaffinity(0, sizeof(set), &set);
-	}
-	setpriority(PRIO_PROCESS, 0, 10);
-#endif
-	for (;;)
-	{
-		GarlandJob job;
-		{
-			std::unique_lock<std::mutex> lk(s_garlandMu);
-			s_garlandCv.wait(lk, [] { return s_garlandStop || !s_garlandQueue.empty(); });
-			if (s_garlandStop)
-				return;
-			job = s_garlandQueue.front();
-			s_garlandQueue.pop_front();
-		}
-		std::lock_guard<std::recursive_mutex> lock(s_recCompileMutex);
-		if (!recGarlandCanBuild(job.pc))
-		{
-			s_garlandDeclined.fetch_add(1, std::memory_order_relaxed);
-			continue;
-		}
-		t_recBuilder = true;
-		t_garlandDepth = job.depth;
-		recRecompileBody(job.pc);
-		t_recBuilder = false;
-		s_garlandBuilt.fetch_add(1, std::memory_order_relaxed);
-	}
-}
-
-static void recGarlandPush(u32 pc, u8 depth)
-{
-	if (pc == static_cast<u32>(-1) || HWADDR(pc) >= Ps2MemSize::ExposedRam || (pc & 3))
-		return;
-	std::lock_guard<std::mutex> lk(s_garlandMu);
-	if (s_garlandStop || s_garlandQueue.size() >= kGarlandQueueMax || !s_garlandQueued.insert(pc).second)
-		return;
-	s_garlandQueue.push_back({pc, depth});
-	if (!s_garlandThread.joinable())
-	{
-		const u64 mask = recGarlandMode() == 1 ? GSLittleStage::BuilderMask() : 0;
-		s_garlandThread = std::thread(recGarlandThread, mask);
-	}
-	s_garlandCv.notify_one();
-}
-
+static bool s_logBuilt = false; // recBlockLog: the block was built by a garland builder
 // DEBUG_ARMSX2_BLOCKLOG=<file> (a test aid): one line per compiled block — what was built, for diffing two runs.
 static void recBlockLog(u32 startpc)
 {
@@ -6379,90 +6483,957 @@ static void recBlockLog(u32 startpc)
 	u32 h = 2166136261u; // FNV-1a of the emitted code's length and the guest words it covers
 	for (u32 a = startpc; a < startpc + s_pCurBlockEx->size * 4; a += 4)
 		h = (h ^ memRead32(a)) * 16777619u;
-	std::fprintf(s_f, "%08x end=%08x n=%u cont=%d merge=%d hostsize=%u builder=%d manual=%d words=%08x\n", startpc, s_nEndBlock,
-		s_pCurBlockEx->size, s_numContSites, s_numSkipSites, s_pCurBlockEx->x86size, t_recBuilder ? 1 : 0, s_blockManual ? 1 : 0, h);
+	std::fprintf(s_f, "%08x end=%08x n=%u cont=%d merge=%d hostsize=%u builder=%d manual=%d words=%08x\n", startpc, startpc + s_pCurBlockEx->size * 4,
+		s_pCurBlockEx->size, s_numContSites, s_numSkipSites, s_pCurBlockEx->x86size, s_logBuilt ? 1 : 0, s_blockManual ? 1 : 0, h);
 	std::fflush(s_f);
 }
 
-static void recGarlandAfterCompile(u32 startpc, uptr fnptr)
+// =====================================================================================================
+//  The garland: EE2's builders on the little cores, for the old EE
+// =====================================================================================================
+// EE2's garland (Ee2.cpp: BgSlot, QueueNext, BuildAhead, PlanPortions, ServeAsk, BgThread,
+// StartBuilders, InstallReady, BuildVia), its queues and timings as they were there:
+//
+// - Builders: the little cores but GS back's (1..7; three where no little cluster is known), each
+//   pinned to the cluster and moved off GS back's core before a build (OffBackCore).
+// - The EE thread asks (BgSlot: 0 idle, 1 asked, 3 taken, 2 done) and waits in WFE. Builder 0 is
+//   on duty: it serves asks only, and stays in its WFE wait while asks keep coming (2 ms after the
+//   last); every other builder spins 50 us, then sleeps in the OS until work is queued.
+// - A miss is planned on the EE thread: the block's scan, cut at its segment boundaries into equal
+//   portions (none under 32 instructions) over the free builders, the portions queued in front of
+//   everything (urgent); the head is the duty builder's. A cut head is built whole again later
+//   (upgrade) and replaces it.
+// - A block another builder is already on is waited for, not built twice.
+// - Ahead: what each built block goes on to (the last segment's ends), three steps deep, a queue of
+//   at most 256; builders past the third join only for a queue over 16.
+// - Built blocks are installed by the EE thread between blocks (on a miss and at the event test):
+//   the block index, the links, the recLUT, the backpatch registry and the page protection are the
+//   EE thread's alone (the fault handlers change them from signals on that thread), so a builder
+//   records every such step for the install (recDefer) and compiles into its own chunks of the code
+//   arenas (recArenaEnsure). A block whose words changed meanwhile, or built before a reset, is not
+//   installed (the EE builds it again when it gets there).
+//
+// The old compiler's state is per thread (thread_local); one VU0 compile at a time (macro ops share
+// microVU0's compile state with VU0 micro compiles): recEeVu0CompileMutex, held for a block with
+// COP2 in it. A code-cache reset waits for the builds in flight (s_codeMu).
+//
+// debug.armsx2.garland / DEBUG_ARMSX2_GARLAND: 0 off, 1 (default) on the little cluster (only where it
+// has 3+ cores; elsewhere off), 2 on and unpinned (the PC polygon, whose cores are all alike).
+// debug.armsx2.garlandoff / DEBUG_ARMSX2_GARLANDOFF, bits (each part can be switched off):
+//   1 leave blocks with COP2 to the EE thread; 2 (test aid) blocks do not end at other blocks' starts;
+//   4 no asks: the EE thread builds a new block itself (EE2's ee2bg=2), builders only ahead;
+//   8 no portions; 16 no upgrades; 32 no WFE waits (idle builders go straight to sleep);
+//   64 no build ahead.
+
+static std::recursive_mutex s_eeVu0CompileMutex;
+
+std::recursive_mutex& recEeVu0CompileMutex()
 {
-	recBlockLog(startpc);
-	if (t_recBuilder)
-	{
-		// Built from the words still in memory? Else (written while it was being built) drop it.
-		bool stale = false;
-		for (u32 k = 0; k < s_pCurBlockEx->size && k < t_builderWords.size(); k++)
-			stale |= memRead32(startpc + k * 4) != t_builderWords[k];
-		if (stale)
-		{
-			const u32 size = s_pCurBlockEx->size;
-			s_pCurBlock = nullptr;
-			s_pCurBlockEx = nullptr;
-			recClear(startpc, size);
-			s_garlandStale.fetch_add(1, std::memory_order_relaxed);
-			return;
-		}
-		// Complete: now reachable from the links waiting on it and from the recLUT.
-		recBlocks.PatchWaitingLinks(HWADDR(startpc), fnptr);
-		std::atomic_thread_fence(std::memory_order_release);
-		s_pCurBlock->SetFnptr(fnptr);
-	}
-	if (!recGarlandMode())
-		return;
-	const u8 depth = t_recBuilder ? static_cast<u8>(t_garlandDepth + 1) : 1;
-	if (depth > kGarlandDepth)
-		return;
-	recGarlandPush(s_branchTo, depth);
-	// The fall-through, unless the block ends in a jump that never comes back to it.
-	const u32 last = memRead32(s_nEndBlock - 8);
-	const bool jump = (last >> 26) == 2 || ((last >> 26) == 0 && (last & 0x3f) == 8); // J, JR
-	if (!jump)
-		recGarlandPush(s_nEndBlock, depth);
-	for (int i = 0; i < s_numSideExits; i++)
-		recGarlandPush(s_sideExits[i].branchTo, depth);
+	return s_eeVu0CompileMutex;
 }
 
-// The queue goes with the code cache (recResetRaw, under s_recCompileMutex: no builder is compiling).
+static int recGarlandMode()
+{
+	static const int s_mode = [] {
+		if (const char* e = std::getenv("DEBUG_ARMSX2_GARLAND"))
+			return std::atoi(e);
+#if defined(__ANDROID__)
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.garland", v) > 0)
+			return std::atoi(v);
+#endif
+		return 1; // on where there is a little cluster of three or more
+	}();
+	// 1 needs a little cluster of three or more; without one there is no builder.
+	static const int s_effective = (s_mode == 1 && !GSLittleStage::BuilderMask()) ? 0 : s_mode;
+	return s_effective;
+}
+
+static u32 recGarlandOff()
+{
+	static const u32 s_off = [] {
+		if (const char* e = std::getenv("DEBUG_ARMSX2_GARLANDOFF"))
+			return static_cast<u32>(std::strtoul(e, nullptr, 0));
+#if defined(__ANDROID__)
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.garlandoff", v) > 0)
+			return static_cast<u32>(std::strtoul(v, nullptr, 0));
+#endif
+		return 0u;
+	}();
+	return s_off;
+}
+
+// May a builder build `startpc`? (What only the EE thread may compile stays there: the ELF entry and
+// the EELOAD hook points, the boot before the ELF, pcs under dynamic patches, anything outside main RAM.)
+static bool recGarlandEligible(u32 startpc)
+{
+	if (HWADDR(startpc) >= Ps2MemSize::ExposedRam || (startpc & 3))
+		return false;
+	if (!VMManager::Internal::HasBootedELF() || VMManager::Internal::IsFastBootInProgress())
+		return false;
+	if (HWADDR(startpc) == VMManager::Internal::GetCurrentELFEntryPoint() ||
+		(g_eeloadMain && HWADDR(startpc) == HWADDR(g_eeloadMain)) ||
+		(g_eeloadExec && HWADDR(startpc) == HWADDR(g_eeloadExec)))
+		return false;
+	if (EmuConfig.EnablePatches && Patch::HasDynamicPatches())
+		return false;
+	if (EmuConfig.Gamefixes.GoemonTlbHack)
+		return false;
+	if (recGarlandOff() & 1)
+	{
+		// No COP2 up to the end of the page (the block cannot run past it).
+		const u32 page_end = (startpc | 0xfff) + 1;
+		for (u32 a = startpc; a < page_end; a += 4)
+		{
+			const u32 op = memRead32(a) >> 26;
+			if (op == 022 || op == 066 || op == 076) // COP2, LQC2, SQC2
+				return false;
+		}
+	}
+	return true;
+}
+
+// The words a block may be built from: its page and the first word of the next (a delay slot).
+static void recGarlandSnapshot(RecWords& w, u32 startpc)
+{
+	const u32 base = HWADDR(startpc) & ~0xfffu;
+	const u32 bytes = std::min<u32>(_4kb + 4, Ps2MemSize::ExposedRam - base);
+	w.base = base;
+	w.bytes.resize(bytes);
+	std::memcpy(w.bytes.data(), PSM(base), bytes);
+}
+
+static bool recGarlandSnapshotHolds(const RecWords& w)
+{
+	return !w.bytes.empty() && std::memcmp(w.bytes.data(), PSM(w.base), w.bytes.size()) == 0;
+}
+
+namespace
+{
+	// Asked pc, state and answer share one cache line: one transfer each way. The builders wait in
+	// WFE on this line: a store to it (an ask, or new work: seq) wakes them.
+	struct alignas(64) BgSlot
+	{
+		std::atomic<u32> state{0}; // 0 idle, 1 asked, 3 taken by a builder, 2 done
+		std::atomic<u32> seq{0};   // bumped when work is queued
+		u32 pc = 0;
+		RecBuilt* result = nullptr; // built, not installed (owned by the EE thread once done)
+		bool full = false;          // the code cache is full
+		// The EE thread's own part of the ask: the block's scan and plan, its portions already
+		// queued; null when it left it to the builder.
+		RecPre* pre = nullptr;
+		u32 stop = 0;               // EE2's budget: where the asked head ends (0: its natural end)
+	};
+	BgSlot s_bg;
+	bool s_bg_started = false;
+	int s_bg_count = 0;
+	std::vector<std::thread> s_bg_threads;
+	std::atomic<bool> s_bg_stop{false};
+	// Built ahead, for the EE thread to install between blocks.
+	std::mutex s_ready_mu;
+	std::vector<std::unique_ptr<RecBuilt>> s_ready;
+	std::atomic<bool> s_ready_any{false};
+	// Work to build ahead: the static successors of what was built.
+	std::mutex s_q_mu;
+	struct Work
+	{
+		u32 pc;
+		int depth;
+		u32 stop; // EE2's budget: a portion ends where the next one starts (0: its natural end)
+		u8 kind;  // 0 ahead, 1 portion of an asked block (urgent), 2 upgrade (whole superblock)
+	};
+	std::deque<Work> s_ahead;
+	std::unordered_set<u32> s_seen;     // built or being built in s_seen_epoch
+	std::unordered_set<u32> s_upgraded; // whole rebuilds done or queued in s_seen_epoch
+	std::unordered_set<u32> s_inflight; // being built now
+	u32 s_seen_epoch = ~0u;
+	constexpr size_t kAheadCap = 256;
+	constexpr int kAheadDepth = 3;
+	constexpr int kBaseBuilders = 3; // more join only for a long queue
+	constexpr size_t kExtraQueue = 16;
+	constexpr u32 kPortion = 32;     // the smallest portion worth handing to another core
+	std::atomic<int> s_busy{0};      // builders other than the duty one at work now
+	u64 s_little_mask = 0;
+	// Idle builders sleep in the OS (a WFE-waiting thread still holds its core as far as the
+	// scheduler goes): woken when work comes.
+	std::mutex s_sleep_mu;
+	std::condition_variable s_sleep_cv;
+	std::atomic<int> s_sleepers{0};
+	std::atomic<bool> s_b0_waiting{false}; // builder 0 is in its WFE wait
+	std::atomic<u64> s_last_ask{0};        // cntvct of the last ask: builder 0 stays awake while they come
+
+	std::atomic<u32> s_stBuilt{0}, s_stAsked{0}, s_stReady{0}, s_stWaited{0}, s_stPortions{0}, s_stCut{0},
+		s_stUpgrades{0}, s_stStale{0}, s_stRefused{0}, s_stSelf{0}, s_stFull{0};
+
+	inline u64 Ticks()
+	{
+		u64 t;
+		__asm__ volatile("mrs %0, cntvct_el0" : "=r"(t));
+		return t;
+	}
+
+	void WakeBuilders(bool all)
+	{
+		if (s_sleepers.load(std::memory_order_seq_cst) > 0)
+		{
+			std::lock_guard<std::mutex> lk(s_sleep_mu);
+			if (all)
+				s_sleep_cv.notify_all();
+			else
+				s_sleep_cv.notify_one();
+		}
+	}
+
+	// Waits for the slot's state, the core asleep in WFE until the line changes.
+	u64 s_waitSpins = 0; // telemetry: the EE's WFE wait loop turns (a polygon counts each as work; a core sleeps in it)
+	void BgWaitFor(u32 want)
+	{
+		for (;;)
+		{
+			u32 v;
+			__asm__ volatile("ldaxr %w0, [%1]" : "=r"(v) : "r"(&s_bg.state) : "memory");
+			if (v == want)
+				break;
+			__asm__ volatile("wfe" ::: "memory");
+			s_waitSpins++;
+		}
+		__asm__ volatile("clrex" ::: "memory");
+	}
+
+	// Under s_q_mu: the queue's view of the code's epoch.
+	void QueueEpoch()
+	{
+		const u32 e = s_codeEpoch.load(std::memory_order_relaxed);
+		if (s_seen_epoch != e)
+		{
+			s_seen.clear();
+			s_upgraded.clear();
+			s_ahead.clear();
+			s_seen_epoch = e;
+		}
+	}
+
+	void QueueNext(const RecBuilt& blk, int depth)
+	{
+		const std::vector<u32>* next = (depth < kAheadDepth && !(recGarlandOff() & 64)) ? &blk.succ : nullptr;
+		bool any = false;
+		size_t queued = 0;
+		{
+			std::lock_guard<std::mutex> lk(s_q_mu);
+			QueueEpoch();
+			if (next)
+				for (u32 n : *next)
+					if (s_ahead.size() < kAheadCap && !s_seen.count(n))
+						s_ahead.push_back({n, depth + 1, 0, 0}), any = true;
+			if (blk.cut && !(recGarlandOff() & 16) && s_upgraded.insert(blk.startpc).second)
+				s_ahead.push_back({blk.startpc, kAheadDepth, 0, 2}), any = true;
+			queued = s_ahead.size();
+		}
+		if (any)
+		{
+			s_bg.seq.fetch_add(1, std::memory_order_seq_cst);
+			WakeBuilders(queued > kExtraQueue);
+		}
+	}
+
+	// Takes pc out of the built-ahead blocks if it is there.
+	std::unique_ptr<RecBuilt> TakeReady(u32 pc)
+	{
+		std::lock_guard<std::mutex> rl(s_ready_mu);
+		for (auto& r : s_ready)
+			if (r && r->startpc == pc && r->epoch == s_codeEpoch.load(std::memory_order_relaxed))
+				return std::move(r);
+		return nullptr;
+	}
+} // namespace
+
+// On a builder: `pc` built into the builder's own arena chunks, its registry steps recorded for the
+// install. Null when it cannot be built here (`*full`: the code cache is full).
+static std::unique_ptr<RecBuilt> recGarlandBuild(u32 pc, bool* full, u32 stop, std::unique_ptr<RecPre> pre, bool whole)
+{
+	std::shared_lock<std::shared_mutex> lk(s_codeMu);
+	if (full)
+		*full = false;
+	if (!recGarlandEligible(pc))
+		return nullptr;
+	auto b = std::make_unique<RecBuilt>();
+	b->startpc = pc;
+	b->epoch = s_codeEpoch.load(std::memory_order_acquire);
+	b->upgrade = whole;
+	if (pre)
+	{
+		b->words = std::move(pre->words);
+		b->cut = pre->cut;
+	}
+	t_built = b.get();
+	t_pre = pre ? &pre->scan : nullptr;
+	t_scanStop = stop;
+	t_scanWhole = whole;
+	t_buildFull = false;
+	recRecompileBody(pc);
+	t_built = nullptr;
+	t_pre = nullptr;
+	t_scanStop = 0;
+	t_scanWhole = false;
+	if (t_buildFull)
+	{
+		s_stFull.fetch_add(1, std::memory_order_relaxed);
+		if (full)
+			*full = true;
+		return nullptr;
+	}
+	if (!b->ex.fnptr)
+		return nullptr;
+	s_stBuilt.fetch_add(1, std::memory_order_relaxed);
+	return b;
+}
+
+// An asked superblock longer than a portion: the starts of its portions after the first (the
+// segments as a whole build would take them). The scan is the head build's own: handed on, so
+// cutting costs only the segments past the first portion. Null when the build must scan itself.
+static thread_local u32 t_share = 0; // PlanPortions' portion size
+static std::unique_ptr<RecPre> recPlanPortions(u32 pc, std::vector<u32>& out, std::vector<u32>& stops)
+{
+	if (recGarlandOff() & 8)
+		return nullptr;
+	const u32 phys = HWADDR(pc);
+	if (((pc >> 12) == 0x81) || ((pc >> 12) == 0x80001) || phys >= Ps2MemSize::ExposedRam ||
+		mmap_GetRamPageInfo(phys) == ProtMode_Manual)
+		return nullptr;
+	auto head = std::make_unique<RecPre>();
+	recGarlandSnapshot(head->words, pc);
+	t_scanStop = 0;
+	t_scanWhole = false;
+	recScanBlock(pc);
+	recScanSave(head->scan);
+	// The segments: their starts (the block start, each continuation's fall-through, each jump
+	// merge's target) and their lengths as EE2 counted them (instructions; +2 for the branch and
+	// delay slot that lead into a segment after the first).
+	u32 seg_start[kMaxContSites + kMaxSkipSites + 1], seg_insts[kMaxContSites + kMaxSkipSites + 1];
+	int nseg = 0;
+	{
+		const RecScan& s = head->scan;
+		u32 at = pc;
+		for (int a = 0, b = 0; a < s.numCont || b < s.numSkip;)
+		{
+			u32 end, next;
+			if (b >= s.numSkip || (a < s.numCont && s.contSitePcs[a] < s.skipSitePcs[b]))
+				end = s.contSitePcs[a] + 8, next = s.contSitePcs[a++] + 8;
+			else
+				end = s.skipSitePcs[b] + 8, next = s.skipTo[b++];
+			seg_start[nseg] = at;
+			seg_insts[nseg++] = end > at + 8 ? (end - at) / 4 - 2 : 0;
+			at = next;
+		}
+		const bool ends_branch = s.lastPc + 8 == s.nEndBlock && eeScanInsnIsBranchClass(memRead32(s.lastPc));
+		const u32 last = s.nEndBlock > at ? (s.nEndBlock - at) / 4 : 0;
+		seg_start[nseg] = at;
+		seg_insts[nseg++] = ends_branch && last >= 2 ? last - 2 : last;
+	}
+	if (nseg < 2)
+		return head;
+	// As many portions as there are free builders (and the duty one), equal shares, none under
+	// kPortion; no free builder, no cut.
+	u32 total = seg_insts[0];
+	for (int k = 1; k < nseg; k++)
+		total += seg_insts[k] + 2;
+	const int free = std::max(0, (s_bg_count - 1) - s_busy.load(std::memory_order_relaxed));
+	const u32 share = std::max<u32>(kPortion, (total + free) / static_cast<u32>(free + 1));
+	if (free == 0 || share >= total)
+		return head;
+	t_share = share;
+	u32 run = seg_insts[0];
+	for (int k = 1; k < nseg; k++)
+	{
+		const u32 n = seg_insts[k] + 2;
+		if (run + n > share)
+		{
+			out.push_back(seg_start[k]);
+			run = seg_insts[k];
+		}
+		else
+			run += n;
+	}
+	if (!out.empty())
+	{
+		// The head is its first portion: scanned again to end where the second starts.
+		t_scanStop = out[0];
+		recScanBlock(pc);
+		t_scanStop = 0;
+		recScanSave(head->scan);
+		head->cut = true;
+		for (size_t k = 0; k < out.size(); k++)
+			stops.push_back(k + 1 < out.size() ? out[k + 1] : 0);
+		s_stCut.fetch_add(1, std::memory_order_relaxed);
+		s_stPortions.fetch_add(static_cast<u32>(out.size()), std::memory_order_relaxed);
+	}
+	return head;
+}
+
+static void recGarlandQueuePortions(const std::vector<u32>& portions, const std::vector<u32>& stops)
+{
+	{
+		std::lock_guard<std::mutex> lk(s_q_mu);
+		for (size_t k = portions.size(); k-- > 0;)
+			if (!s_seen.count(portions[k]))
+				s_ahead.push_front({portions[k], 0, stops[k], 1});
+	}
+	s_bg.seq.fetch_add(1, std::memory_order_seq_cst);
+	WakeBuilders(true);
+}
+
+static void recGarlandServeAsk()
+{
+	const u32 pc = s_bg.pc;
+	if (s_bg.pre)
+	{
+		// Scanned and planned by the EE thread: only the code to make.
+		std::unique_ptr<RecPre> pre(s_bg.pre);
+		s_bg.pre = nullptr;
+		bool full = false;
+		std::unique_ptr<RecBuilt> blk = recGarlandBuild(pc, &full, s_bg.stop, std::move(pre), false);
+		s_bg.full = full;
+		if (blk)
+			QueueNext(*blk, 0);
+		s_bg.result = blk.release();
+		s_bg.state.store(2, std::memory_order_release);
+		return;
+	}
+	std::unique_ptr<RecBuilt> blk = TakeReady(pc);
+	s_bg.full = false;
+	if (!blk)
+	{
+		bool other = false;
+		{
+			std::lock_guard<std::mutex> lk(s_q_mu);
+			QueueEpoch();
+			other = s_inflight.count(pc) != 0;
+			if (!other)
+				s_seen.insert(pc);
+		}
+		if (other)
+		{
+			// Another builder is on it: wait for that one.
+			s_stWaited.fetch_add(1, std::memory_order_relaxed);
+			for (;;)
+			{
+				if ((blk = TakeReady(pc)))
+					break;
+				std::lock_guard<std::mutex> lk(s_q_mu);
+				if (!s_inflight.count(pc))
+				{
+					if ((blk = TakeReady(pc)))
+						break;
+					other = false; // built and already installed, or failed: build it
+					break;
+				}
+			}
+		}
+		if (!blk)
+		{
+			// Long: the other portions to the garland first, all at once.
+			std::vector<u32> portions, stops;
+			std::unique_ptr<RecPre> pre = s_bg_count > 1 ? recPlanPortions(pc, portions, stops) : nullptr;
+			u32 stop = 0;
+			if (!portions.empty())
+			{
+				stop = portions[0];
+				recGarlandQueuePortions(portions, stops);
+			}
+			bool full = false;
+			blk = recGarlandBuild(pc, &full, stop, std::move(pre), false);
+			s_bg.full = full;
+		}
+	}
+	if (blk)
+		QueueNext(*blk, 0);
+	s_bg.result = blk.release();
+	s_bg.state.store(2, std::memory_order_release);
+}
+
+static void recGarlandOffBackCore();
+
+static bool recGarlandBuildAhead(int index)
+{
+	Work w;
+	{
+		std::lock_guard<std::mutex> lk(s_q_mu);
+		QueueEpoch();
+		if (s_ahead.empty() || (index >= kBaseBuilders && s_ahead.size() <= kExtraQueue && s_ahead.front().kind != 1))
+			return false;
+		w = s_ahead.front();
+		s_ahead.pop_front();
+		if (w.kind < 2)
+		{
+			if (s_seen.count(w.pc))
+				return true;
+			s_seen.insert(w.pc);
+			s_inflight.insert(w.pc);
+		}
+	}
+	s_busy.fetch_add(1, std::memory_order_relaxed);
+	recGarlandOffBackCore();
+	std::unique_ptr<RecBuilt> blk = recGarlandBuild(w.pc, nullptr, w.stop, nullptr, w.kind == 2);
+	s_busy.fetch_sub(1, std::memory_order_relaxed);
+	if (blk)
+	{
+		if (w.kind == 2)
+			s_stUpgrades.fetch_add(1, std::memory_order_relaxed);
+		QueueNext(*blk, w.depth);
+		std::lock_guard<std::mutex> lk(s_ready_mu);
+		s_ready.push_back(std::move(blk));
+		s_ready_any.store(true, std::memory_order_release);
+	}
+	if (w.kind != 2)
+	{
+		std::lock_guard<std::mutex> lk(s_q_mu);
+		s_inflight.erase(w.pc);
+	}
+	return true;
+}
+
+// The builder onto the little cores but the one GS back runs on.
+static void recGarlandPinLittle(int avoid)
+{
+#if defined(__ANDROID__) || defined(__linux__)
+	if (!s_little_mask)
+		return;
+	cpu_set_t set;
+	CPU_ZERO(&set);
+	for (int i = 0; i < 64; i++)
+		if ((s_little_mask & (u64{1} << i)) && i != avoid)
+			CPU_SET(i, &set);
+	sched_setaffinity(0, sizeof(set), &set);
+#endif
+}
+
+static thread_local int t_avoiding = -2;
+// Before a build: off GS back's core if this one is on it (GS back watches its queue in WFE there,
+// so the two would share one core).
+static void recGarlandOffBackCore()
+{
+#if defined(__ANDROID__) || defined(__linux__)
+	const int back = GSLittleStage::g_back_cpu.load(std::memory_order_relaxed);
+	if (back >= 0 && back != t_avoiding && sched_getcpu() == back)
+	{
+		recGarlandPinLittle(back);
+		t_avoiding = back;
+	}
+#endif
+}
+
+static void recGarlandThread(int index)
+{
+	Threading::SetNameOfCurrentThread(index == 0 ? "EE Builder 0" : "EE Builder");
+	recGarlandPinLittle(GSLittleStage::g_back_cpu.load(std::memory_order_relaxed));
+	const bool self = (recGarlandOff() & 4) != 0; // EE2's mode 2: no asks, every builder ahead
+	while (!s_bg_stop.load(std::memory_order_relaxed))
+	{
+		u32 ask = 1;
+		if (s_bg.state.compare_exchange_strong(ask, 3, std::memory_order_acquire))
+		{
+			recGarlandOffBackCore();
+			recGarlandServeAsk();
+			continue;
+		}
+		// Builder 0 is on duty: asks only, so it is free whenever the EE thread asks (it asks one
+		// block at a time).
+		if ((index != 0 || self) && recGarlandBuildAhead(index))
+			continue;
+		// Idle: a short WFE wait on the slot's line (an ask or new work writes it), then asleep in
+		// the OS until woken.
+		const u32 seen = s_bg.seq.load(std::memory_order_acquire);
+		bool woke = false;
+		if (!(recGarlandOff() & 32))
+		{
+			u64 t0, t, freq;
+			__asm__ volatile("mrs %0, cntvct_el0" : "=r"(t0));
+			__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+			// The duty builder stays in WFE while asks keep coming (2 ms since the last), so a burst
+			// is answered at once; the others, and the duty one in steady play, sleep after 50 us.
+			const u64 spin = freq / 20000;
+			const u64 burst = freq / 500;
+			if (index == 0)
+				s_b0_waiting.store(true, std::memory_order_seq_cst);
+			for (;;)
+			{
+				u32 v;
+				__asm__ volatile("ldaxr %w0, [%1]" : "=r"(v) : "r"(&s_bg.seq) : "memory");
+				if (v != seen || s_bg.state.load(std::memory_order_relaxed) == 1)
+				{
+					woke = true;
+					break;
+				}
+				__asm__ volatile("mrs %0, cntvct_el0" : "=r"(t));
+				if (t - t0 > spin && (index != 0 || t - s_last_ask.load(std::memory_order_relaxed) > burst))
+					break;
+				__asm__ volatile("wfe" ::: "memory");
+			}
+			__asm__ volatile("clrex" ::: "memory");
+			if (index == 0)
+				s_b0_waiting.store(false, std::memory_order_relaxed);
+		}
+		if (woke)
+			continue;
+		std::unique_lock<std::mutex> lk(s_sleep_mu);
+		s_sleepers.fetch_add(1, std::memory_order_seq_cst);
+		while (s_bg.seq.load(std::memory_order_seq_cst) == seen && s_bg.state.load(std::memory_order_seq_cst) != 1 &&
+			   !s_bg_stop.load(std::memory_order_relaxed))
+			s_sleep_cv.wait(lk);
+		s_sleepers.fetch_sub(1, std::memory_order_relaxed);
+	}
+	safe_free(s_pInstCache); // this builder's analysis buffer
+	s_nInstCacheSize = 0;
+}
+
+// A fork (the tests' child processes) copies the builders' locks and queues but not the builders. Before
+// it: every garland lock taken in the order the builds take them (s_codeMu exclusive waits out the build
+// in flight), so no builder holds one across the fork. After it, in the parent: released. In the child:
+// released, and the builders gone: none is counted, waited for or joined there (their std::threads are
+// left as they are, never destroyed), and the first miss starts the child's own.
+static void recGarlandForkPrepare()
+{
+	s_codeMu.lock();
+	s_arenaMu.lock();
+	s_q_mu.lock();
+	s_ready_mu.lock();
+	s_sleep_mu.lock();
+}
+static void recGarlandForkParent()
+{
+	s_sleep_mu.unlock();
+	s_ready_mu.unlock();
+	s_q_mu.unlock();
+	s_arenaMu.unlock();
+	s_codeMu.unlock();
+}
+static void recGarlandForkChild()
+{
+	recGarlandForkParent();
+	if (!s_bg_started)
+		return;
+	new (&s_bg_threads) std::vector<std::thread>(); // the parent's threads: not this process's to join
+	s_bg_started = false;
+	s_ahead.clear();
+	s_seen.clear();
+	s_upgraded.clear();
+	s_inflight.clear();
+	s_seen_epoch = ~0u;
+	s_ready.clear();
+	s_ready_any.store(false, std::memory_order_relaxed);
+	s_bg.state.store(0, std::memory_order_relaxed);
+	s_busy.store(0, std::memory_order_relaxed);
+	s_b0_waiting.store(false, std::memory_order_relaxed);
+}
+
+static void recGarlandStartBuilders()
+{
+	static const bool s_atfork = [] {
+		pthread_atfork(recGarlandForkPrepare, recGarlandForkParent, recGarlandForkChild);
+		return true;
+	}();
+	(void)s_atfork;
+	// The little cluster (three cores or more), but for GS back's core when GS back is there too:
+	// at least one builder.
+	const u64 mask = GSLittleStage::BuilderMask();
+	s_little_mask = recGarlandMode() == 1 ? mask : 0;
+	const int gs_back = GSLittleStage::Mask() ? 1 : 0;
+	const int n = mask ? std::clamp(static_cast<int>(__builtin_popcountll(mask)) - gs_back, 1, 7) : kBaseBuilders;
+	s_bg_count = n;
+	s_bg_stop.store(false, std::memory_order_relaxed);
+	for (int i = 0; i < n; i++)
+		s_bg_threads.emplace_back(recGarlandThread, i);
+	Console.WriteLn("EE garland: %d builders%s", n, s_little_mask ? " on the little cluster" : "");
+}
+
+// On the EE thread: a built block into the block index, the links, the recLUT. False when it
+// cannot go in (built before a reset, its words changed since, already there and not an upgrade).
+static bool recGarlandInstall(RecBuilt& b)
+{
+	if (b.epoch != s_codeEpoch.load(std::memory_order_relaxed))
+		return false;
+	if (!recGarlandSnapshotHolds(b.words))
+	{
+		s_stStale.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	const u32 startpc = b.startpc;
+	const u32 hw = HWADDR(startpc);
+	// Built without the inline SMC check on a page that has gone manual since: built again.
+	const bool stack = ((startpc >> 12) == 0x81) || ((startpc >> 12) == 0x80001);
+	if (!b.manual && (stack || mmap_GetRamPageInfo(hw) == ProtMode_Manual))
+	{
+		s_stRefused.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	BASEBLOCK* const lut = GETBLOCK(startpc);
+	const uptr cur = lut->GetFnptr();
+	const bool exists = cur != (uptr)JITCompile && cur != (uptr)UnmappedRecLUTPage;
+	if (exists && !b.upgrade)
+	{
+		s_stRefused.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	if (exists)
+	{
+		// The whole superblock replaces its cut head: the head's entry stamped (a link still
+		// branching into it, or a return landing in it, goes on through the dispatcher).
+		const auto pos = recBlocks.Index(hw);
+		if (const BASEBLOCKEX* old = recBlocks[pos]; old && old->startpc == hw)
+			recBlocks.Invalidate(pos);
+		lut->SetFnptr((uptr)JITCompile);
+	}
+
+	s_pCurBlock = lut;
+	s_pCurBlockEx = recBlocks.NewQuiet(hw, b.ex.fnptr);
+	s_pCurBlockEx->size = b.ex.size;
+	s_pCurBlockEx->x86size = b.ex.x86size;
+	s_pCurBlockEx->backedge_site = b.ex.backedge_site;
+	s_pCurBlockEx->backedge_stub = b.ex.backedge_stub;
+	s_pCurBlockEx->entry_stub = b.ex.entry_stub;
+	for (auto& f : b.deferred)
+		f();
+	b.deferred.clear();
+	recEeOverlapWalk(startpc, b.endpc);
+	s_maxBlockBytes = std::max(s_maxBlockBytes, b.endpc - startpc);
+	if (!(b.endpc & 0x10000000))
+		maxrecmem = std::max((b.endpc & ~0xa0000000), maxrecmem);
+	// The links just written (no flush of their own) and the block's code, as this core fetches it.
+	if (b.hot_hi > b.hot_lo)
+		HostSys::FlushInstructionCache(reinterpret_cast<void*>(b.hot_lo), static_cast<u32>(b.hot_hi - b.hot_lo));
+	if (b.cold_hi > b.cold_lo)
+		HostSys::FlushInstructionCache(reinterpret_cast<void*>(b.cold_lo), static_cast<u32>(b.cold_hi - b.cold_lo));
+	s_logBuilt = true;
+	recBlockLog(startpc);
+	s_logBuilt = false;
+	// Complete: now reachable from the links waiting on it and from the recLUT.
+	recBlocks.PatchWaitingLinks(hw, b.ex.fnptr);
+	std::atomic_thread_fence(std::memory_order_release);
+	lut->SetFnptr(b.ex.fnptr);
+	s_pCurBlock = nullptr;
+	s_pCurBlockEx = nullptr;
+	return true;
+}
+
+// On the EE thread: what the builders made ahead, into the tables.
+static void recGarlandInstallReady()
+{
+	if (!s_ready_any.load(std::memory_order_acquire))
+		return;
+	std::vector<std::unique_ptr<RecBuilt>> got;
+	{
+		std::lock_guard<std::mutex> lk(s_ready_mu);
+		got.swap(s_ready);
+		s_ready_any.store(false, std::memory_order_relaxed);
+	}
+	__asm__ volatile("isb" ::: "memory");
+	for (auto& b : got)
+		if (b && recGarlandInstall(*b))
+			s_stReady.fetch_add(1, std::memory_order_relaxed); // a refused one (changed meanwhile) is built again when asked
+}
+
+// The successors EE2 queued (Successors): the last segment's ends. A branch: its target, and the
+// fall-through when it is conditional; a register jump: none; any other end: where it ends.
+static void recGarlandSuccessors(std::vector<u32>& out)
+{
+	out.clear();
+	const u32 last = t_scanLastPc;
+	if (last + 8 == s_nEndBlock && eeScanInsnIsBranchClass(memRead32(last)))
+	{
+		const u32 code = memRead32(last);
+		const u32 op = code >> 26;
+		if (op == 0)
+			return; // JR / JALR
+		if (s_branchTo != static_cast<u32>(-1))
+			out.push_back(s_branchTo);
+		const bool always = op == 2 || op == 3 || (op == 4 && ((code >> 21) & 0x1f) == ((code >> 16) & 0x1f));
+		if (!always)
+			out.push_back(s_nEndBlock);
+	}
+	else
+		out.push_back(s_nEndBlock);
+	for (auto it = out.begin(); it != out.end();)
+		it = (HWADDR(*it) >= Ps2MemSize::ExposedRam || (*it & 3)) ? out.erase(it) : it + 1;
+}
+
+// The EE thread's time in misses (telemetry): nanoseconds, and how many misses.
+static u64 s_missNs = 0, s_missWaitNs = 0;
+static u32 s_misses = 0;
+static u64 recNowNs()
+{
+	return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+static void recRecompileVia(const u32 startpc);
+static void recRecompile(const u32 startpc)
+{
+	const u64 t0 = recNowNs();
+	recRecompileVia(startpc);
+	s_missNs += recNowNs() - t0;
+	s_misses++;
+}
+
+// The EE's miss (EE2's BuildVia): installed if a builder has it, else asked of the garland and
+// waited for, else (what only the EE thread may build) built here.
+static void recRecompileVia(const u32 startpc)
+{
+	recEeTracePut(static_cast<u64>(cpuRegs.cycle & 0x3FFFFFFF) << 32 | startpc); // ENTER: a dispatch that compiles (pc, cycle)
+	const int mode = recGarlandMode();
+	if (!mode)
+	{
+		recRecompileBody(startpc);
+		return;
+	}
+	if (!s_bg_started)
+	{
+		recGarlandStartBuilders();
+		s_bg_started = true;
+	}
+	recGarlandInstallReady();
+	{
+		const uptr fn = GETBLOCK(startpc)->GetFnptr();
+		if (fn != (uptr)JITCompile && fn != (uptr)UnmappedRecLUTPage)
+			return; // built ahead: the dispatcher re-reads the recLUT
+	}
+	if (std::unique_ptr<RecBuilt> r = TakeReady(startpc))
+	{
+		__asm__ volatile("isb" ::: "memory");
+		if (recGarlandInstall(*r))
+		{
+			s_stReady.fetch_add(1, std::memory_order_relaxed);
+			return; // built ahead, not installed yet
+		}
+	}
+	if (eeRecNeedsReset || !recGarlandEligible(startpc))
+	{
+		s_stSelf.fetch_add(1, std::memory_order_relaxed);
+		recRecompileBody(startpc);
+		return;
+	}
+	if (recGarlandOff() & 4)
+	{
+		// EE2's mode 2: never waits, a new block is built here; the builders build what comes after it.
+		{
+			std::lock_guard<std::mutex> lk(s_q_mu);
+			QueueEpoch();
+			s_seen.insert(startpc);
+		}
+		s_stSelf.fetch_add(1, std::memory_order_relaxed);
+		RecBuilt here;
+		here.startpc = startpc;
+		t_lastSucc = &here.succ;
+		recRecompileBody(startpc);
+		t_lastSucc = nullptr;
+		QueueNext(here, 0);
+		return;
+	}
+	// The arbiter, here on the fast core: the scan and the plan, the portions out to the free
+	// builders at once; the code itself is the garland's. A block a builder is already on is waited for.
+	bool other;
+	{
+		std::lock_guard<std::mutex> lk(s_q_mu);
+		QueueEpoch();
+		other = s_inflight.count(startpc) != 0;
+		if (!other)
+			s_seen.insert(startpc);
+	}
+	std::unique_ptr<RecPre> pre;
+	u32 stop = 0;
+	if (!other)
+	{
+		std::vector<u32> portions, stops;
+		pre = recPlanPortions(startpc, portions, stops);
+		if (!portions.empty())
+		{
+			stop = portions[0];
+			recGarlandQueuePortions(portions, stops);
+		}
+	}
+	s_stAsked.fetch_add(1, std::memory_order_relaxed);
+	s_bg.pre = pre.release();
+	s_bg.stop = stop;
+	s_bg.pc = startpc;
+	s_last_ask.store(Ticks(), std::memory_order_relaxed);
+	s_bg.state.store(1, std::memory_order_seq_cst);
+	if (!s_b0_waiting.load(std::memory_order_seq_cst))
+		WakeBuilders(false); // builder 0 not in its wait yet: another one may take the ask
+	const u64 w0 = recNowNs();
+	BgWaitFor(2);
+	s_missWaitNs += recNowNs() - w0;
+	std::unique_ptr<RecBuilt> b(s_bg.result);
+	const bool full = s_bg.full;
+	s_bg.result = nullptr;
+	s_bg.state.store(0, std::memory_order_relaxed);
+	__asm__ volatile("isb" ::: "memory"); // the new code, as this core fetches it
+	if (full)
+	{
+		eeRecNeedsReset = true; // the reset at the start of the compile below
+		recRecompileBody(startpc);
+		return;
+	}
+	if (b && recGarlandInstall(*b))
+		return;
+	s_stSelf.fetch_add(1, std::memory_order_relaxed);
+	recRecompileBody(startpc); // changed meanwhile, or not buildable there: here, on the EE thread
+}
+
+// A reset (recResetRaw, holding s_codeMu exclusively: no build in flight) drops what was built
+// before it; the queue follows the epoch (QueueEpoch).
 static void recGarlandForget()
 {
-	std::lock_guard<std::mutex> lk(s_garlandMu);
-	s_garlandQueue.clear();
-	s_garlandQueued.clear();
+	std::lock_guard<std::mutex> lk(s_ready_mu);
+	s_ready.clear();
+	s_ready_any.store(false, std::memory_order_relaxed);
 }
 
 static void recGarlandStop()
 {
+	if (s_bg_started)
 	{
-		std::lock_guard<std::mutex> lk(s_garlandMu);
-		s_garlandStop = true;
-		s_garlandQueue.clear();
-		s_garlandQueued.clear();
+		s_bg_stop.store(true, std::memory_order_seq_cst);
+		s_bg.seq.fetch_add(1, std::memory_order_seq_cst);
+		{
+			std::lock_guard<std::mutex> lk(s_sleep_mu);
+			s_sleep_cv.notify_all();
+		}
+		for (std::thread& t : s_bg_threads)
+			t.join();
+		s_bg_threads.clear();
+		s_bg_started = false;
+		{
+			std::lock_guard<std::mutex> lk(s_q_mu);
+			s_ahead.clear();
+			s_seen.clear();
+			s_upgraded.clear();
+			s_inflight.clear();
+			s_seen_epoch = ~0u;
+		}
+		recGarlandForget();
+		s_bg.state.store(0, std::memory_order_relaxed);
+		s_busy.store(0, std::memory_order_relaxed);
+		Console.WriteLn("EE garland: built %u (asked %u, installed ahead %u, waited on a builder %u), cut %u heads into %u more "
+		                "portions, upgrades %u, stale %u, refused %u, built on the EE thread %u, full %u",
+			s_stBuilt.load(), s_stAsked.load(), s_stReady.load(), s_stWaited.load(), s_stCut.load(), s_stPortions.load(),
+			s_stUpgrades.load(), s_stStale.load(), s_stRefused.load(), s_stSelf.load(), s_stFull.load());
 	}
-	s_garlandCv.notify_all();
-	if (s_garlandThread.joinable())
-		s_garlandThread.join();
-	if (s_garlandMisses.load())
-		Console.WriteLn("EE garland: built %u, declined %u, stale dropped %u, EE found built %u, EE compiled %u",
-			s_garlandBuilt.load(), s_garlandDeclined.load(), s_garlandStale.load(), s_garlandFound.load(), s_garlandMisses.load());
 	if (s_skipMerged.load())
 		Console.WriteLn("EE jump merge: %u jumps merged", s_skipMerged.load());
-	std::lock_guard<std::mutex> lk(s_garlandMu);
-	s_garlandStop = false;
+	if (s_misses)
+	{
+		Console.WriteLn("EE misses: %u, the EE thread in them %.1f ms (waiting on the garland %.1f ms, %llu wait turns)", s_misses,
+			s_missNs / 1e6, s_missWaitNs / 1e6, static_cast<unsigned long long>(s_waitSpins));
+		s_waitSpins = 0;
+		s_missNs = s_missWaitNs = 0;
+		s_misses = 0;
+	}
 }
 
-// The EE's miss: compile `startpc` unless a builder already has.
-static void recRecompile(const u32 startpc)
+// Between blocks (the event test): what the builders made, installed.
+static void recGarlandBetweenBlocks()
 {
-	std::lock_guard<std::recursive_mutex> lock(s_recCompileMutex);
-	recEeTracePut(static_cast<u64>(cpuRegs.cycle & 0x3FFFFFFF) << 32 | startpc); // ENTER: a dispatch that compiles (pc, cycle)
-	const uptr fn = GETBLOCK(startpc)->GetFnptr();
-	if (fn != (uptr)JITCompile && fn != (uptr)UnmappedRecLUTPage)
-	{
-		s_garlandFound.fetch_add(1, std::memory_order_relaxed);
-		return; // built meanwhile: the dispatcher re-reads the recLUT
-	}
-	s_garlandMisses.fetch_add(1, std::memory_order_relaxed);
-	recRecompileBody(startpc);
+	if (s_bg_started)
+		recGarlandInstallReady();
 }
 
 // =====================================================================================================
@@ -6471,15 +7442,17 @@ static void recRecompile(const u32 startpc)
 
 u8* recBeginThunk()
 {
-	// Held until recEndThunk: the thunk is emitted at recPtr, which a garland builder also emits at.
-	recEeCompileMutex().lock();
-	// Check for recompiler cache overflow
-	if (recPtr >= recPtrEnd)
+	// The EE thread's own arena chunk (the garland builders emit into theirs); once the cache is full,
+	// the reserve at its top, and the reset at the next compile.
+	if (!recArenaEnsure(false, false))
+	{
 		eeRecNeedsReset = true;
+		pxAssertRel(recArenaEnsure(true, false), "EE rec: no room left for a backpatch thunk");
+	}
 
 	// Set up assembler to emit thunk code at the current recompiler pointer.
 	// No constant pool needed for thunks (they're small and self-contained).
-	armSetAsmPtr(recPtr, recPtrEnd - recPtr + _64kb, nullptr);
+	armSetAsmPtr(recPtr, t_hotChunkEnd - recPtr, nullptr);
 	u8* aligned = armStartBlock();
 
 	// Return the aligned address where code actually starts, not recPtr.
@@ -6491,9 +7464,7 @@ u8* recEndThunk()
 {
 	recPtr = armEndBlock();
 	pxAssert(recPtr < SysMemory::GetEERecEnd());
-	u8* const end = recPtr;
-	recEeCompileMutex().unlock();
-	return end;
+	return recPtr;
 }
 
 // =====================================================================================================

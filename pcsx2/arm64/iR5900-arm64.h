@@ -656,10 +656,11 @@ void cop2DynGenModelStubs();
 bool cop2FlagPassOn();
 void fpuDynGenModelStubs();
 
-extern u32 pc;             // recompiler pc
-extern int g_branch;       // set for branch
-extern u32 target;         // branch target
-extern u32 s_nBlockCycles; // cycles of current block recompiling
+// The compile state is per thread: garland builders compile while the EE thread does (and compiles).
+extern thread_local u32 pc;             // recompiler pc
+extern thread_local int g_branch;       // set for branch
+extern thread_local u32 target;         // branch target
+extern thread_local u32 s_nBlockCycles; // cycles of current block recompiling
 // A branch emitter that restored s_nBlockCycles to its fork point by hand (a
 // swapped delay slot has no LoadBranchState) lets the second arm charge its
 // own exit.
@@ -703,7 +704,7 @@ void recEeIssueForkRestored();
 		recBranchCall(Interp::f); \
 	}
 
-extern bool g_recompilingDelaySlot;
+extern thread_local bool g_recompilingDelaySlot;
 
 // LDL/LDR (and later SDL/SDR) pair fusion. An unaligned 64-bit access is emitted
 // by the game as an LDL/LDR pair on the same Rt/Rs whose offsets differ by 7;
@@ -713,12 +714,12 @@ extern bool g_recompilingDelaySlot;
 // Cleared at block start (the gate guarantees the partner is consumed in-block,
 // so the flag never legitimately survives a block; the clear only sweeps residue
 // from an aborted compile). g_eeUnalignedFuseCount tallies fusions (tests/diag).
-extern bool g_eeUnalignedFused;
+extern thread_local bool g_eeUnalignedFused;
 extern u32 g_eeUnalignedFuseCount;
 
 // Guest pc of the second half of a shift pair the first half emitted
 // (recShiftPairLead, iR5900Shift-arm64.cpp), or ~0u. Cleared at block start.
-extern u32 g_eeShiftPairPc;
+extern thread_local u32 g_eeShiftPairPc;
 
 // Exclusive end PC of the block currently being recompiled. Used by the LDL/LDR
 // fusion to confirm the peeked partner instruction is in the same block.
@@ -942,8 +943,12 @@ void cop2VfCacheFlush();                              // emit dirty writebacks +
 Cop2VfCacheState cop2VfCacheGetState();               // fork-tail peek support
 void cop2VfCacheSetState(const Cop2VfCacheState&);
 bool cop2OpPreservesVfCache(u32 code);                // classifier for recompileNextInstruction
-// One EE (and VU0) compile at a time: the EE thread and the garland builders (iR5900-arm64.cpp).
-std::recursive_mutex& recEeCompileMutex();
+// One compile with microVU0's compile state at a time: a VU0 micro compile, or an EE block with COP2
+// macro ops (the EE thread and the garland builders compile in parallel; iR5900-arm64.cpp).
+std::recursive_mutex& recEeVu0CompileMutex();
+// vtlb_AddLoadStoreInfo for an EE fastmem access: a garland builder's goes in at its block's install.
+void recEeAddLoadStoreInfo(uptr code_address, u32 code_size, u32 guest_pc, u32 gpr_bitmask, u32 fpr_bitmask,
+	u8 address_register, u8 data_register, u8 size_in_bits, bool is_signed, bool is_load, bool is_fpr);
 u32 cop2OffBits();                                    // debug.armsx2.cop2off / DEBUG_ARMSX2_COP2OFF
 bool cop2WideCache();                                 // the cache rides through plain EE ops (cop2off & 1 off)
 bool cop2IsVfCacheReg(int hostreg);                   // q16-q20 under the wide cache, q21-q24 under the flag lanes (the NEON allocator skips them)
@@ -1050,8 +1055,8 @@ namespace R5900
 			g_cpuHasConstReg &= ~(1 << (reg)); \
 	}
 
-alignas(16) extern GPR_reg64 g_cpuConstRegs[32];
-extern u32 g_cpuHasConstReg, g_cpuFlushedConstReg;
+alignas(16) extern thread_local GPR_reg64 g_cpuConstRegs[32];
+extern thread_local u32 g_cpuHasConstReg, g_cpuFlushedConstReg;
 
 // Move guest GPR value to an ARM64 register
 void _eeMoveGPRtoR(const vixl::aarch64::Register& to, int fromgpr, bool allow_preload = true);

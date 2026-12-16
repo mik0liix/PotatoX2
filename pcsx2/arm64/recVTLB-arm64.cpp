@@ -276,7 +276,7 @@ static void vtlbFastmemRead(int addr_wreg, int dest_reg, u32 bits, bool sign)
 			break;
 	}
 
-	vtlb_AddLoadStoreInfo((uptr)codeStart, 4, pc, gpr_bitmask, fpr_bitmask,
+	recEeAddLoadStoreInfo((uptr)codeStart, 4, pc, gpr_bitmask, fpr_bitmask,
 		static_cast<u8>(addr_wreg), static_cast<u8>(dest_reg),
 		static_cast<u8>(bits), sign, true, false);
 }
@@ -298,7 +298,7 @@ static void vtlbFastmemWrite(int addr_wreg, int value_reg, u32 bits)
 		case 64: armAsm->Str(armXRegister(value_reg), mem);  break;
 	}
 
-	vtlb_AddLoadStoreInfo((uptr)codeStart, 4, pc, gpr_bitmask, fpr_bitmask,
+	recEeAddLoadStoreInfo((uptr)codeStart, 4, pc, gpr_bitmask, fpr_bitmask,
 		static_cast<u8>(addr_wreg), static_cast<u8>(value_reg),
 		static_cast<u8>(bits), false, false, false);
 }
@@ -317,7 +317,7 @@ static void vtlbFastmemRead128(int addr_wreg, int dest_qreg)
 	armAsm->Ldr(a64::QRegister(dest_qreg),
 		a64::MemOperand(RFASTMEMBASE, armWRegister(addr_wreg), a64::UXTW));
 
-	vtlb_AddLoadStoreInfo((uptr)codeStart, 4, pc, gpr_bitmask, fpr_bitmask,
+	recEeAddLoadStoreInfo((uptr)codeStart, 4, pc, gpr_bitmask, fpr_bitmask,
 		static_cast<u8>(addr_wreg), static_cast<u8>(dest_qreg),
 		/*size_in_bits*/ 128, /*is_signed*/ false, /*is_load*/ true, /*is_fpr*/ true);
 }
@@ -336,7 +336,7 @@ static void vtlbFastmemReadFPR32(int addr_wreg, int dest_neonreg)
 	armAsm->Ldr(a64::SRegister(dest_neonreg),
 		a64::MemOperand(RFASTMEMBASE, armWRegister(addr_wreg), a64::UXTW));
 
-	vtlb_AddLoadStoreInfo((uptr)codeStart, 4, pc, gpr_bitmask, fpr_bitmask,
+	recEeAddLoadStoreInfo((uptr)codeStart, 4, pc, gpr_bitmask, fpr_bitmask,
 		static_cast<u8>(addr_wreg), static_cast<u8>(dest_neonreg),
 		/*size_in_bits*/ 32, /*is_signed*/ false, /*is_load*/ true, /*is_fpr*/ true);
 }
@@ -354,7 +354,7 @@ static void vtlbFastmemWrite128(int addr_wreg, int src_qreg)
 	armAsm->Str(a64::QRegister(src_qreg),
 		a64::MemOperand(RFASTMEMBASE, armWRegister(addr_wreg), a64::UXTW));
 
-	vtlb_AddLoadStoreInfo((uptr)codeStart, 4, pc, gpr_bitmask, fpr_bitmask,
+	recEeAddLoadStoreInfo((uptr)codeStart, 4, pc, gpr_bitmask, fpr_bitmask,
 		static_cast<u8>(addr_wreg), static_cast<u8>(src_qreg),
 		/*size_in_bits*/ 128, /*is_signed*/ false, /*is_load*/ false, /*is_fpr*/ true);
 }

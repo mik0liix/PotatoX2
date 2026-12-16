@@ -41,6 +41,7 @@
 #include "GS/GSVector.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <map>
 #include <unordered_map>
@@ -104,6 +105,22 @@ static std::vector<u32> s_fastmem_virtual_mapping; // maps vaddr -> mainmem offs
 static std::unordered_multimap<u32, u32> s_fastmem_physical_mapping; // maps mainmem offset -> vaddr
 static std::unordered_map<uptr, LoadstoreBackpatchInfo> s_fastmem_backpatch_info;
 static std::vector<u32> s_fastmem_faulting_pcs; // sorted; lookups via binary search
+// The EE garland's builders look pcs up while the EE thread's fault handler adds them: a spin lock
+// (signal-safe: the handler never runs inside a lookup on its own thread, and a builder holds it
+// only for a binary search).
+static std::atomic_flag s_fastmem_faulting_lock = ATOMIC_FLAG_INIT;
+namespace
+{
+	struct FaultingPcsLock
+	{
+		FaultingPcsLock()
+		{
+			while (s_fastmem_faulting_lock.test_and_set(std::memory_order_acquire))
+				;
+		}
+		~FaultingPcsLock() { s_fastmem_faulting_lock.clear(std::memory_order_release); }
+	};
+} // namespace
 
 // Sticky: the 4 GB fastmem area allocation failed on this device at least once.
 // Process-lifetime flag so LoadSettings's config reload can't silently re-enable
@@ -1157,6 +1174,7 @@ void vtlb_UpdateFastmemProtection(u32 paddr, u32 size, PageProtectionMode prot)
 void vtlb_ClearLoadStoreInfo()
 {
 	s_fastmem_backpatch_info.clear();
+	FaultingPcsLock lock;
 	s_fastmem_faulting_pcs.clear();
 }
 
@@ -1201,15 +1219,19 @@ bool vtlb_BackpatchLoadStore(uptr code_address, uptr fault_address)
 	Cpu->Clear(info.guest_pc, 1);
 
 	// and store the pc in the faulting list, so that we don't emit another fastmem loadstore
-	auto it = std::lower_bound(s_fastmem_faulting_pcs.begin(), s_fastmem_faulting_pcs.end(), info.guest_pc);
-	if (it == s_fastmem_faulting_pcs.end() || *it != info.guest_pc)
-		s_fastmem_faulting_pcs.insert(it, info.guest_pc);
+	{
+		FaultingPcsLock lock;
+		auto it = std::lower_bound(s_fastmem_faulting_pcs.begin(), s_fastmem_faulting_pcs.end(), info.guest_pc);
+		if (it == s_fastmem_faulting_pcs.end() || *it != info.guest_pc)
+			s_fastmem_faulting_pcs.insert(it, info.guest_pc);
+	}
 	s_fastmem_backpatch_info.erase(iter);
 	return true;
 }
 
 bool vtlb_IsFaultingPC(u32 guest_pc)
 {
+	FaultingPcsLock lock;
 	return std::binary_search(s_fastmem_faulting_pcs.begin(), s_fastmem_faulting_pcs.end(), guest_pc);
 }
 
@@ -1355,6 +1377,7 @@ void vtlb_Shutdown()
 {
 	vtlb_RemoveFastmemMappings();
 	s_fastmem_backpatch_info.clear();
+	FaultingPcsLock lock;
 	s_fastmem_faulting_pcs.clear();
 }
 
@@ -1364,7 +1387,10 @@ void vtlb_ResetFastmem()
 
 	vtlb_RemoveFastmemMappings();
 	s_fastmem_backpatch_info.clear();
-	s_fastmem_faulting_pcs.clear();
+	{
+		FaultingPcsLock lock;
+		s_fastmem_faulting_pcs.clear();
+	}
 
 	if (!CHECK_FASTMEM || !CHECK_EEREC || !vtlbdata.vmap)
 		return;

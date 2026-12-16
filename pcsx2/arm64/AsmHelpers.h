@@ -17,6 +17,7 @@ inline vixl::CPUFeatures armBaselineCPUFeatures()
 	return vixl::CPUFeatures(vixl::CPUFeatures::kFP, vixl::CPUFeatures::kNEON);
 }
 
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -471,6 +472,8 @@ private:
 
 	std::unordered_map<const void*, u32> m_jump_targets;
 	std::unordered_map<u128, u32, u128_hash> m_literals;
+	// The EE pool is shared by the EE thread and the garland builders, which compile in parallel.
+	std::recursive_mutex m_mutex;
 
 	u8* m_base_ptr = nullptr;
 	u32 m_capacity = 0;

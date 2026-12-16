@@ -45,8 +45,8 @@ thread_local u16 g_arm64AllocCounter = 0;
 thread_local u16 g_neonAllocCounter = 0;
 
 // EE constant propagation state
-alignas(16) GPR_reg64 g_cpuConstRegs[32] = {};
-u32 g_cpuHasConstReg = 0, g_cpuFlushedConstReg = 0;
+alignas(16) thread_local GPR_reg64 g_cpuConstRegs[32] = {};
+thread_local u32 g_cpuHasConstReg = 0, g_cpuFlushedConstReg = 0;
 
 ////////////////////////////////////////////////////////////////////////////////
 // ARM64 GPR Register Allocator

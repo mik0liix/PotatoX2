@@ -13,6 +13,9 @@
 // Exact mode of COP2FlagHackPass (set by the recompiler around Run): every status write is kept, so the sticky bits
 // are exact, and only what is exact to drop is dropped -- MAC writes no reader can see (MAC is a plain overwrite) and
 // the per-op normalize/denormalize of the status word inside a chain (the word is normalized before every reader).
+#ifdef ARCH_ARM64
+thread_local // garland builders compile in parallel
+#endif
 bool g_cop2FlagPassExact = false;
 
 using namespace R5900;

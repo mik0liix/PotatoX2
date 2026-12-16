@@ -134,7 +134,7 @@ static constexpr int kCop2VfCacheFirstQ = 16; // q16..q20
 static constexpr int kCop2VfCacheACC = 32;    // pseudo VF index for ACC
 static_assert(std::size(Cop2VfCacheState{}.slot) == kCop2VfCacheSlots);
 
-static Cop2VfCacheState s_cop2VfCache;
+static thread_local Cop2VfCacheState s_cop2VfCache;
 
 static a64::VRegister cop2VfSlotReg(int slot)
 {
@@ -769,7 +769,7 @@ void cop2RecWritePackConstants()
 // valid would be wrong on the arm that skipped them). All current clamp
 // sites are straight-line within their op bodies.
 
-static bool s_cop2ClampConstsValid = false;
+static thread_local bool s_cop2ClampConstsValid = false;
 
 #ifdef PCSX2_RECOMPILER_TESTS
 u32 g_cop2ClampConstEstablishCount = 0;
@@ -1265,7 +1265,7 @@ static bool cop2StatusNormAtEnd()
 // VF-cache claim/eviction stores), which never touches w8. Anything wider
 // (e.g. denormalize -> flag-RMW across the whole FMAC body) must not use this
 // token without re-auditing every intervening emitter for w8 use.
-static bool s_cop2DenormInScratch = false;
+static thread_local bool s_cop2DenormInScratch = false;
 
 // Emit code to denormalize status flag from VU0.VI[REG_STATUS_FLAG]
 // into the cop2Rec.denormStatusFlag scratch (mVUallocSFLAGd).
@@ -1413,7 +1413,7 @@ static void cop2EmitFlagUpdate(int xyzw, const a64::VRegister& result = RQSCRATC
 			char v[PROP_VALUE_MAX] = {};
 			return __system_property_get("debug.armsx2.cop2info", v) > 0 ? static_cast<u32>(strtoul(v, nullptr, 16)) : 0u;
 		}();
-		extern u32 pc;
+		extern thread_local u32 pc;
 		if (s_watch && pc - 4 >= s_watch && pc - 4 < s_watch + 0x200)
 			__android_log_print(ANDROID_LOG_INFO, "armsx2-cop2", "pc %08x info %04x hack %d status %d mac %d",
 				pc - 4, g_pCurInstInfo ? g_pCurInstInfo->info : 0xffff, EmuConfig.Speedhacks.vuFlagHack ? 1 : 0,

@@ -205,7 +205,7 @@ void recMTC1()
 // FPU branch setup: flush state and test fprc[31] condition flag.
 // Emits conditional forward branch (skip label), matching EE branch pattern.
 // bne=false: BC1F (skip if C set), bne=true: BC1T (skip if C clear)
-static a64::Label* s_pBC1Label = nullptr;
+static thread_local a64::Label* s_pBC1Label = nullptr;
 
 static void recSetBranchBC1(bool branchOnTrue)
 {

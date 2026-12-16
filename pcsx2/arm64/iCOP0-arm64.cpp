@@ -43,7 +43,7 @@ static void _setupBranchTestBC0()
 	armAsm->Tst(RWARG1, 0x3ff);                             // EQ ⇔ condition true
 }
 
-static a64::Label* s_pBC0Label = nullptr;
+static thread_local a64::Label* s_pBC0Label = nullptr;
 
 static void recSetBranchBC0(bool branchOnTrue)
 {
