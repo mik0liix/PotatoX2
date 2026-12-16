@@ -392,14 +392,15 @@ TEST(EeRecSyscallSeam, DynamicCallSyscallKeepsFullFlushAndReload)
 // when kEEPinTable moves.
 TEST(EeRecSyscallSeam, TableMatchesTheRegistersThisFileHardCodes)
 {
-	for (u32 gpr : {reg::sp, reg::ra, reg::v0, reg::v1, reg::a0, reg::a1, reg::a2, reg::s0, reg::s1})
+	// $s1 is no longer a pin (x23 is the call-ret ring's top); its tests here still run, allocator-resident.
+	for (u32 gpr : {reg::sp, reg::ra, reg::v0, reg::v1, reg::a0, reg::a1, reg::a2, reg::s0})
 		EXPECT_NE(armEEPinForGPR(static_cast<int>(gpr)), nullptr) << "guest r" << gpr << " is not pinned";
-	EXPECT_EQ(std::size(kEEPinTable), 9u);
+	EXPECT_EQ(std::size(kEEPinTable), 8u);
 
 	ASSERT_NE(armEEPinForGPR(reg::v0), nullptr);
-	ASSERT_NE(armEEPinForGPR(reg::s1), nullptr);
+	ASSERT_NE(armEEPinForGPR(reg::ra), nullptr);
 	EXPECT_TRUE(armIsCalleeSavedRegister(static_cast<int>(armEEPinForGPR(reg::v0)->GetCode())));
-	EXPECT_FALSE(armIsCalleeSavedRegister(static_cast<int>(armEEPinForGPR(reg::s1)->GetCode())));
+	EXPECT_FALSE(armIsCalleeSavedRegister(static_cast<int>(armEEPinForGPR(reg::ra)->GetCode())));
 
 	for (u32 gpr : {reg::s2, reg::s3, reg::s4, reg::s5, reg::s6, reg::s7, reg::t8, reg::t6, reg::t7, reg::t9,
 			reg::t0, reg::t1, reg::t2, reg::t3, reg::t4, reg::t5, reg::a3, reg::gp, reg::s8, reg::at, reg::k0,

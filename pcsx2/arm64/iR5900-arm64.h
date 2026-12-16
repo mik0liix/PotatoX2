@@ -147,14 +147,19 @@
 // pre-Arm-D tier-2 homes) are plain allocatable again — S3's 0f16948ae
 // already removed every hardcoded w4-w7 scratch use.
 #define REEPIN_SP vixl::aarch64::x22
-#define REEPIN_RA vixl::aarch64::x23
+#define REEPIN_RA vixl::aarch64::x11
 #define REEPIN_V0 vixl::aarch64::x29
 #define REEPIN_V1 vixl::aarch64::x26
 #define REEPIN_A0 vixl::aarch64::x27
 #define REEPIN_A2 vixl::aarch64::x12
 #define REEPIN_A1 vixl::aarch64::x21
 #define REEPIN_S0 vixl::aarch64::x13
-#define REEPIN_S1 vixl::aarch64::x11
+// x23: the call-ret ring's top (EE2's return stack: a frame pointer kept in a
+// callee-saved register, so a call's push and a return's pop touch no
+// bookkeeping memory). $ra moved from x23 to x11 for it, and $s1, the
+// coldest pin (66k uses/frame in GoW2 against 89k for $ra), lost its home.
+// Loaded from eeCallRetTop at JIT entry, stored back around the event test.
+#define RRETTOP vixl::aarch64::x23
 
 // The static guest→host pin map. Everything pin-related (lookup, reload,
 // flush, write policy) iterates this table; adding a rung = adding a row here,
@@ -176,7 +181,6 @@ static const EEPinnedGPR kEEPinTable[] = {
 	{6, REEPIN_A2},
 	{5, REEPIN_A1},
 	{16, REEPIN_S0},
-	{17, REEPIN_S1},
 };
 
 // Build a MemOperand addressing a cpuRegs field via RSTATE.

@@ -148,6 +148,7 @@ static a64::VRegister cop2VfSlotReg(int slot)
 //   2  status Z/S per op through the lane pack + the denormStatusFlag read-modify-write again, not
 //      collected in q21/q22 over the chain (cop2FlagsMaterialize).
 //   4  every clamp emitted again, not skipped for clean operands (cop2IsClean).
+//   16 every EE FPU op (COP1, LWC1/SWC1) a seam of the VF cache again (cop2EeOpPreservesVfCache).
 //   8  a status chain denormalizes at its start and normalizes at its end again, its FMACs RMW the
 //      denormalized word, instead of the lanes going straight into VI[STATUS] (cop2FlagsMaterializeVI).
 u32 cop2OffBits()
@@ -3960,6 +3961,14 @@ static bool cop2EeOpPreservesVfCache(u32 code)
 		case 0x33:                                                                               // PREF
 		case 0x36: case 0x3E:                                                                    // LQC2 SQC2
 			return true;
+		// The EE FPU (cop2off & 16 off): its NEON comes from the allocator, which skips q16-q26;
+		// its C reaches are the model stubs and islands (EEFPU_MODEL_CALL: q8-q31 spared) and the
+		// GPR-only guard-mask stub, and an interpreter fallback flushes through iFlushCall. So a
+		// COP1 op between two COP2 ops no longer writes the cached VFs back and reloads them.
+		case 0x31: case 0x39:                                                                    // LWC1 SWC1
+			return !(cop2OffBits() & 16);
+		case 021:
+			return !(cop2OffBits() & 16) && ((code >> 21) & 0x1F) != 8; // COP1 but BC1 (a branch)
 		case 022:
 		{
 			const u32 rs = (code >> 21) & 0x1F;

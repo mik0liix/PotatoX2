@@ -51,7 +51,7 @@ constexpr u32 r_t3 = 11;
 constexpr u32 r_s2 = 18; // unpinned
 constexpr u32 r_s3 = 19; // unpinned
 constexpr u32 r_a2 = 6;  // tier-2 pin (caller-saved host reg, lazy-dirty)
-constexpr u32 r_s1 = 17; // tier-2 pin (caller-saved host reg, lazy-dirty)
+constexpr u32 r_s0 = 16; // tier-2 pin ($s1 was, until x23 went to the call-ret ring's top) (caller-saved host reg, lazy-dirty)
 
 // Micro at PC 0: 32 NOP pairs (outlasts the 16-cycle kickstart window), then
 // vf_dst = vf_src + vf_src, then E-bit. Same recipe as the PendingMicroSync
@@ -554,13 +554,13 @@ TEST(EeVu0Cop2TransferResidency, TakenSyncFlushesAndReloadsDirtyLazyPins)
 	h.LoadProgram({
 		VCALLMS(0),
 		DADDU(r_a2, r_t1, r_t2), // dirty lazy pin #1 (memory stale at the seam)
-		DADDU(r_s1, r_a2, r_t2), // dirty lazy pin #2, reads pin #1
+		DADDU(r_s0, r_a2, r_t2), // dirty lazy pin #2, reads pin #1
 		QMFC2(r_t0, 2),          // sync fires here (VPU_STAT set at runtime)
-		DADDU(r_t3, r_a2, r_s1), // consume both pins post-seam
+		DADDU(r_t3, r_a2, r_s0), // consume both pins post-seam
 	});
 	h.Run();
 	h.ExpectGpr64(r_a2, kA + kB);
-	h.ExpectGpr64(r_s1, kA + 2 * kB);
+	h.ExpectGpr64(r_s0, kA + 2 * kB);
 	h.ExpectGpr64(r_t3, 2 * kA + 3 * kB);
 	// Whatever VF2 value the partially drained micro exposes, both engines
 	// must agree on what QMFC2 read.
@@ -597,12 +597,12 @@ TEST(EeVu0Cop2TransferResidency, TakenInterlockedSyncPreservesResidency)
 		DADDU(r_a2, r_t2, r_t1), // dirty lazy pin across the interlocked seam
 		QMTC2_I(r_s3, 5),        // interlocked: exact sync + wait
 		QMFC2_I(r_t0, 2),        // interlocked: exact sync + finish
-		DADDU(r_s1, r_t3, r_a2), // consume both post-seam
+		DADDU(r_s0, r_t3, r_a2), // consume both post-seam
 	});
 	h.Run();
 	h.ExpectGpr64(r_t3, kA + kB);
 	h.ExpectGpr64(r_a2, kA + kB);
-	h.ExpectGpr64(r_s1, 2 * (kA + kB));
+	h.ExpectGpr64(r_s0, 2 * (kA + kB));
 	EXPECT_EQ(h.GetVu0VfBitsJit(5, 'x'), 0x33334444u);
 	EXPECT_EQ(h.GetVu0VfBitsJit(5, 'w'), 0x55556666u);
 	for (char l : {'x', 'y', 'z', 'w'})
@@ -620,12 +620,12 @@ TEST(EeVu0Cop2TransferResidency, TakenInterlockedSyncPreservesResidency)
 // the seam tests above cannot quietly stop covering a lazy pin.
 TEST(EeVu0Cop2TransferResidency, TableMatchesTheRegistersThisFileHardCodes)
 {
-	for (u32 gpr : {r_v0, r_a2, r_s1})
+	for (u32 gpr : {r_v0, r_a2, r_s0})
 		EXPECT_NE(armEEPinForGPR(static_cast<int>(gpr)), nullptr) << "guest r" << gpr << " is not pinned";
 	for (u32 gpr : {r_t0, r_t1, r_t2, r_t3, r_s2, r_s3})
 		EXPECT_EQ(armEEPinForGPR(static_cast<int>(gpr)), nullptr) << "guest r" << gpr << " is pinned";
 	// Tier 2: caller-saved host registers.
-	for (u32 gpr : {r_a2, r_s1})
+	for (u32 gpr : {r_a2, r_s0})
 		EXPECT_FALSE(armIsCalleeSavedRegister(static_cast<int>(armEEPinForGPR(static_cast<int>(gpr))->GetCode())));
 }
 

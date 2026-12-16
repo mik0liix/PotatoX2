@@ -26,7 +26,7 @@ constexpr u32 kPark = RecompilerTestEnvironment::kParkingPc;
 constexpr u32 kFuncA = kProgramPc + 0x100;
 constexpr u32 kFuncB = kProgramPc + 0x200;
 
-constexpr u64 kRingBytes = 0x10000;
+constexpr u64 kRingBytes = 0x100; // 16 frames (EE2's return stack)
 constexpr u64 kOffMask = kRingBytes - 16;
 
 struct RingFrame

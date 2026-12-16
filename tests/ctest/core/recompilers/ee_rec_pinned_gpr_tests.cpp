@@ -31,7 +31,9 @@ constexpr u32 kScratch = RecompilerTestEnvironment::kScratchAddr;
 }
 
 // The tests below name guest registers as pinned by hand ($sp $ra $v0 $v1 $a0
-// $a1 $a2 $s0 $s1), and other test files rely on $k0/$at being allocator-
+// $a1 $a2 $s0; $s1 was one until x23 went to the call-ret ring's top and $ra
+// took $s1's x11, and its tests still run, now allocator-resident), and other
+// test files rely on $k0/$at being allocator-
 // resident. When kEEPinTable changes this fails first and says what moved,
 // instead of the other tests quietly exercising a register that is no longer
 // a pin.
@@ -44,9 +46,9 @@ TEST(EeRecPinnedGpr, TableHoldsTheRegistersTheseTestsExercise)
 		const char* name;
 	};
 	static const Expect kPinned[] = {
-		{reg::sp, 22, "$sp"}, {reg::ra, 23, "$ra"}, {reg::v0, 29, "$v0"},
+		{reg::sp, 22, "$sp"}, {reg::ra, 11, "$ra"}, {reg::v0, 29, "$v0"},
 		{reg::v1, 26, "$v1"}, {reg::a0, 27, "$a0"}, {reg::a2, 12, "$a2"},
-		{reg::a1, 21, "$a1"}, {reg::s0, 13, "$s0"}, {reg::s1, 11, "$s1"},
+		{reg::a1, 21, "$a1"}, {reg::s0, 13, "$s0"},
 	};
 	EXPECT_EQ(std::size(kEEPinTable), std::size(kPinned));
 	for (const Expect& e : kPinned)

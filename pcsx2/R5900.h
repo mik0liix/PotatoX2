@@ -314,8 +314,15 @@ struct cpuRegistersPack
 	// 16-aligned; the ring is exactly 64KB, so the field's own width is the
 	// wrap and the emitted code needs no mask. x86 builds carry the bytes and
 	// never touch them.
+	// eeCallRetTop is the ring's top as one pointer (base | offset: the ring is
+	// 64KB-aligned), so the emitted push/pop load and store one field; its low
+	// 16 bits are eeCallRetOff.
 	alignas(16) u64 eeCallRetBase;
-	u16 eeCallRetOff;
+	union
+	{
+		u64 eeCallRetTop;
+		u16 eeCallRetOff;
+	};
 
 	// COP2 macro-mode constants/scratch — in the pack for the same reason as
 	// the call-ret fields: one [RSTATE, #imm] instruction per access from

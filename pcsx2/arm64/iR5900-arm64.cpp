@@ -512,7 +512,10 @@ static const void* _DynGen_DispatcherEvent()
 	// Store every pin: a savestate save from the host message pump at vsync
 	// reads GPR memory, and recExitExecution leaves with only memory.
 	armFlushEEGPRPins();
+	// The ring's top out for C (a reset refills the ring and puts it back at the start), back in after.
+	armAsm->Str(RRETTOP, armCpuRegMem(&_cpuRegistersPack.eeCallRetTop));
 	armEmitCall(RecEventTestFor(IopThread::GetMode()));
+	armAsm->Ldr(RRETTOP, armCpuRegMem(&_cpuRegistersPack.eeCallRetTop));
 	armReloadCycleDelta();
 	// A normal return means nothing wrote guest GPR memory: interrupt and
 	// exception delivery write only CP0 and pc, and whatever does rewrite GPRs
@@ -575,6 +578,8 @@ static const void* _DynGen_EnterRecompiledCode()
 	// the entire duration of JIT execution, with flush+reload around C
 	// calls that touch cycle/nextEventCycle.
 	armReloadCycleDelta();
+
+	armAsm->Ldr(RRETTOP, armCpuRegMem(&_cpuRegistersPack.eeCallRetTop)); // the call-ret ring's top
 
 	// Load the write-through pin mirrors for every kEEPinTable entry
 	// (see the REEPIN_* doc in iR5900-arm64.h).
@@ -1699,12 +1704,14 @@ void armAssertRawGPRPtrCoherent(const void* field)
 // alignment-checked target; the compare fails before the landing is used).
 namespace
 {
-	constexpr u32 kEECallRetRingBytes = 0x10000; // 4096 x 16-byte frames
+	// EE2's return stack: 16 frames, in L1 for good; RRETTOP (x23) points at the
+	// top frame and wraps by its low byte (bfxil), the ring 64KB-aligned so the
+	// top's low 16 bits are eeCallRetOff.
+	constexpr u32 kEECallRetRingBytes = 0x100; // 16 x 16-byte frames
 	constexpr u64 kEECallRetSentinelRA = 1;
-	static_assert(kEECallRetRingBytes == (1u << 16),
-		"the emitted push and pop wrap the offset in its own 16 bits");
+	static_assert(kEECallRetRingBytes == (1u << 8), "the emitted push and pop wrap the top by its low byte");
 
-	alignas(16) u8 s_eeCallRetRing[kEECallRetRingBytes];
+	alignas(0x10000) u8 s_eeCallRetRing[kEECallRetRingBytes];
 
 	void eeCallRetResetRing()
 	{
@@ -1715,7 +1722,7 @@ namespace
 			p[i + 1] = 0;
 		}
 		_cpuRegistersPack.eeCallRetBase = reinterpret_cast<u64>(s_eeCallRetRing);
-		_cpuRegistersPack.eeCallRetOff = 0;
+		_cpuRegistersPack.eeCallRetTop = reinterpret_cast<u64>(s_eeCallRetRing);
 	}
 
 	// (Push/pop emission is gated off at the recJAL/recJALR/recJR call sites
@@ -1730,14 +1737,12 @@ namespace
 	// tier-2 pins (x11-x13) are untouched.
 	void emitCallRetPush(u32 return_pc, a64::Label* landing)
 	{
+		// The top steps down a frame within the ring (bfxil keeps the base), the frame goes there.
+		armAsm->Sub(a64::x10, RRETTOP, 16);
+		armAsm->Bfxil(RRETTOP, a64::x10, 0, 8);
 		armAsm->Mov(RXSCRATCH, return_pc);
 		armAsm->Adr(RSCRATCHADDR, landing);
-		armAsm->Ldr(a64::x9, armCpuRegMem(&_cpuRegistersPack.eeCallRetBase));
-		armAsm->Ldrh(a64::w10, armCpuRegMem(&_cpuRegistersPack.eeCallRetOff));
-		armAsm->Sub(a64::w10, a64::w10, 16);
-		armAsm->Strh(a64::w10, armCpuRegMem(&_cpuRegistersPack.eeCallRetOff));
-		armAsm->Add(a64::x9, a64::x9, a64::Operand(a64::w10, a64::UXTH));
-		armAsm->Stp(RXSCRATCH, RSCRATCHADDR, a64::MemOperand(a64::x9));
+		armAsm->Stp(RXSCRATCH, RSCRATCHADDR, a64::MemOperand(RRETTOP));
 	}
 } // namespace
 
@@ -1843,7 +1848,7 @@ static void emitCycleUpdateAndEventCheck()
 // (emitColdPcStub), and a block removed since its link was made is entered at
 // its entry stub (BASEBLOCKEX::entry_stub), which stores the block's own pc.
 // DEBUG_ARMSX2_COLDPC=0 / debug.armsx2.coldpc=0: the pc stored on every tail.
-// Bits (test aid): 1 SetBranchImm, 2 the JAL tail, 4 the short block tail; any of them adds the entry stubs.
+// Bits (test aid): 1 SetBranchImm, 2 the JAL tail, 4 the short block tail, 8 a JR $ra return (stores pc only on a miss or an event; the call landings get stubs); any of them adds the entry stubs.
 static u32 recColdPcBits()
 {
 	static const u32 s_bits = [] {
@@ -1854,11 +1859,11 @@ static u32 recColdPcBits()
 		if (__system_property_get("debug.armsx2.coldpc", v) > 0)
 			return static_cast<u32>(std::strtoul(v, nullptr, 0));
 #endif
-		return 7u;
+		return 15u;
 	}();
 	return s_bits;
 }
-static bool recColdPcOn(u32 bit = 7) { return (recColdPcBits() & bit) != 0; }
+static bool recColdPcOn(u32 bit = 15) { return (recColdPcBits() & bit) != 0; }
 // DEBUG_ARMSX2_BLOCKPAD=<n> (test aid): n nops before every block's entry, to move the layout alone.
 static u32 recBlockPad()
 {
@@ -1972,28 +1977,48 @@ void SetBranchReg(EEBranchRegMode mode, u32 call_return_pc, int wbreg, u32 jump_
 	const a64::Register& branch_w = EmuConfig.Gamefixes.GoemonTlbHack ? a64::w0 : target_w;
 	const a64::Register& branch_x = EmuConfig.Gamefixes.GoemonTlbHack ? a64::x0 : target_x;
 
-	// Store to cpuRegs.pc
-	armAsm->Str(branch_w, armCpuRegMem(&cpuRegs.pc));
+	// Store to cpuRegs.pc — a return (cold pc bit 8) only where it leaves for the dispatcher:
+	// a hit RETs to the call's landing, whose B is linked (or its cold-pc stub stores the pc).
+	const bool cold_ret = mode == EEBranchRegMode::Return && recColdPcOn(8);
+	if (!cold_ret)
+		armAsm->Str(branch_w, armCpuRegMem(&cpuRegs.pc));
 
 	// Alignment check
 	a64::Label unaligned;
 	armAsm->Tst(branch_w, 3);
 	armAsm->B(&unaligned, a64::ne);
 
-	if (mode == EEBranchRegMode::Return)
+	if (cold_ret)
+	{
+		// EE2's return: the event check first (out of line: the ring and the predictor both
+		// keep the frame), then pop the top frame into x8/x30 and RET to its landing if it is
+		// this return's. A miss still RETs (into the dispatcher) so the predictor pops with the ring.
+		a64::Label due, miss;
+		emitCycleUpdateAndEventCheckTo(&due);
+		armAsm->Ldp(RXSCRATCH, a64::x30, a64::MemOperand(RRETTOP));
+		armAsm->Add(a64::x10, RRETTOP, 16);
+		armAsm->Bfxil(RRETTOP, a64::x10, 0, 8);
+		armAsm->Cmp(RXSCRATCH, branch_x);
+		armAsm->B(&miss, a64::ne);
+		armAsm->Ret();
+		armAsm->Bind(&miss);
+		armAsm->Str(branch_w, armCpuRegMem(&cpuRegs.pc));
+		armMoveAddressToReg(a64::x30, DispatcherReg);
+		armAsm->Ret();
+		armAsm->Bind(&due);
+		armAsm->Str(branch_w, armCpuRegMem(&cpuRegs.pc));
+		armEmitJmp(DispatcherEvent);
+	}
+	else if (mode == EEBranchRegMode::Return)
 	{
 		// Guest JR-$ra: pop a frame — ALWAYS, before the event check, so an
 		// event detour (which still reaches the return target through the
 		// dispatcher) leaves the ring balanced. Frame regs survive the event
 		// check below: it is flags-only (Adds/Cmp + b.ge).
-		armAsm->Ldr(a64::x9, armCpuRegMem(&_cpuRegistersPack.eeCallRetBase));
-		// The Ldrh zero-extends, so this reads the frame at the offset as it
-		// stands; only the incremented value below has to be narrowed again.
-		armAsm->Ldrh(a64::w10, armCpuRegMem(&_cpuRegistersPack.eeCallRetOff));
-		armAsm->Add(a64::x9, a64::x9, a64::x10);
-		armAsm->Ldp(RXSCRATCH, RSCRATCHADDR, a64::MemOperand(a64::x9));
-		armAsm->Add(a64::w10, a64::w10, 16);
-		armAsm->Strh(a64::w10, armCpuRegMem(&_cpuRegistersPack.eeCallRetOff));
+		// Pop the frame at the top, step the top up 16 within the ring.
+		armAsm->Ldp(RXSCRATCH, RSCRATCHADDR, a64::MemOperand(RRETTOP));
+		armAsm->Add(a64::x10, RRETTOP, 16);
+		armAsm->Bfxil(RRETTOP, a64::x10, 0, 8);
 
 		emitCycleUpdateAndEventCheck();
 
@@ -2026,6 +2051,12 @@ void SetBranchReg(EEBranchRegMode mode, u32 call_return_pc, int wbreg, u32 jump_
 		armEmitCall(DispatcherReg);
 
 		armAsm->Bind(&landing);
+		if (recColdPcOn(8))
+		{
+			a64::Label lstub; // the landing's cold-pc stub: a return that hit stored no pc
+			emitColdPcLink(call_return_pc, &lstub, false);
+		}
+		else
 		{
 			a64::SingleEmissionCheckScope guard(armAsm);
 			u8* patch_site = armGetCurrentCodePointer();
@@ -2043,8 +2074,10 @@ void SetBranchReg(EEBranchRegMode mode, u32 call_return_pc, int wbreg, u32 jump_
 	}
 
 	// recError's arguments. The target it reports is the one stored to
-	// cpuRegs.pc above.
+	// cpuRegs.pc above (a cold-pc return stores it here).
 	armAsm->Bind(&unaligned);
+	if (cold_ret)
+		armAsm->Str(branch_w, armCpuRegMem(&cpuRegs.pc));
 	armAsm->Mov(a64::w1, jump_pc);
 	armAsm->Mov(a64::w2, jump_rs);
 	armAsm->Mov(RWARG1, kRecErrorUnalignedJump);
@@ -2340,6 +2373,12 @@ void SetBranchImmCall(u32 imm, u32 return_pc)
 			armAsm->bl(int64_t{0});
 		}
 		armAsm->Bind(&landing);
+		if (recColdPcOn(8))
+		{
+			a64::Label lstub; // the landing's cold-pc stub: a return that hit stored no pc
+			emitColdPcLink(return_pc, &lstub, false);
+		}
+		else
 		{
 			a64::SingleEmissionCheckScope guard(armAsm);
 			u8* patch_site = armGetCurrentCodePointer();

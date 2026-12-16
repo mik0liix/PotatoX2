@@ -383,9 +383,11 @@ TEST(EeRecEventStub, ResetRegeneratesTheStubByteForByte)
 // kEEPinTable moves.
 TEST(EeRecEventStub, TableMatchesTheRegistersThisFileHardCodes)
 {
-	EXPECT_EQ(std::size(kEEPinTable), std::size(kPinnedOrder));
+	// $s1 (17) stays in kPinnedOrder as a stored register, no longer a pin (x23 is the call-ret ring's top).
+	EXPECT_EQ(std::size(kEEPinTable) + 1, std::size(kPinnedOrder));
 	for (u8 gpr : kPinnedOrder)
-		EXPECT_NE(armEEPinForGPR(gpr), nullptr) << "guest r" << int(gpr) << " is not pinned";
+		if (gpr != 17)
+			EXPECT_NE(armEEPinForGPR(gpr), nullptr) << "guest r" << int(gpr) << " is not pinned";
 	for (u32 gpr : {reg::s2, reg::s3, reg::s4, reg::s5, reg::s6, reg::s7, reg::t8, reg::t7, reg::t6, reg::t9,
 			reg::t0, reg::t1, reg::t2, reg::t3, reg::t4, reg::t5, reg::a3, reg::gp, reg::s8})
 		EXPECT_EQ(armEEPinForGPR(static_cast<int>(gpr)), nullptr) << "guest r" << gpr << " is pinned";

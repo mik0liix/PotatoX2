@@ -1617,14 +1617,14 @@ TEST(EeRecFpuFull, MulDefectRandomisedDifferentialAgainstTheInterpreter)
 // allocator has a reason to hold it across. FPRs and GPRs both, saved by
 // different loops.
 //
-// $a2, $s0 and $s1 are the caller-saved EE pin mirrors rather than allocator
+// $a2 and $s0 are caller-saved EE pin mirrors rather than allocator
 // state: the island flushes them before the call and reloads them after, and a
 // reload without the flush loses the block's writes to them.
 TEST(EeRecFpuFull, MulArrayIslandPreservesTheAllocatorsLiveRegisters)
 {
 	// tail 0x2: below the array's borrow, so this is a row that calls out.
 	constexpr u32 kFs = 0x3F800001u, kFt = 0x3F800002u;
-	static const u32 kPinned[] = {6, 16, 17}; // $a2, $s0, $s1
+	static const u32 kPinned[] = {6, 16}; // $a2, $s0 ($s1 lost its pin to the call-ret ring's top)
 	for (u32 r : kPinned)
 	{
 		const vixl::aarch64::Register* pin = armEEPinForGPR(static_cast<int>(r));

@@ -189,9 +189,13 @@ TEST(EeRecCondVeneer, AVeneerPairLeavesTheBlockEntryAligned)
 {
 	ForcedVeneers forced;
 	EeRecTestHarness h;
-	h.LoadProgram({
+	// A J tail, not the harness's JR-$ra one: a return (cold pc bit 8) takes its event check to
+	// a stub inside the block, which stores the pc first, so it has no veneer to go through.
+	h.LoadProgramNoTerm({
 		ADDIU(reg::v0, reg::zero, 5),
 		ADDIU(reg::v1, reg::zero, 6),
+		J(kPark),
+		NOP,
 	});
 	h.Run();
 	ASSERT_GT(forced.Hops(), 0u) << "nothing was routed through a veneer";
@@ -211,9 +215,13 @@ TEST(EeRecCondVeneer, TheVeneerAnEventCheckHopsThroughBranchesToDispatcherEvent)
 {
 	ForcedVeneers forced;
 	EeRecTestHarness h;
-	h.LoadProgram({
+	// A J tail, not the harness's JR-$ra one: a return (cold pc bit 8) takes its event check to
+	// a stub inside the block, which stores the pc first, so it has no veneer to go through.
+	h.LoadProgramNoTerm({
 		ADDIU(reg::v0, reg::zero, 5),
 		ADDIU(reg::v1, reg::zero, 6),
+		J(kPark),
+		NOP,
 	});
 	h.Run();
 	ASSERT_GT(forced.Hops(), 0u) << "nothing was routed through a veneer";

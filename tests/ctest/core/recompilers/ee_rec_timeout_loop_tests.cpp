@@ -310,43 +310,43 @@ TEST(EeRecWaitLoopDetect, AllNopSelfLoopStillDetected)
 // uya-gameplay — buggy lazy builds finish 600 frames in ~1s (idle collapse),
 // healthy ones pace at the scene's real fps. What this test DOES pin: the
 // detector still classifies the pinned-counter self-loop, the skip's exact
-// full-drain semantics ($s1==0 read back through the pin), and the
+// full-drain semantics ($s0==0 read back through the pin), and the
 // already-compiled static-link re-entry traversal under PreserveCache.
 //
 // Layout: block A at kProgramPc, loop at +0x100, read-back at +0x200.
 TEST(EeRecTimeoutLoop, PinnedCounterWithDirtyPinSkipsExactly)
 {
 	ScopedWaitLoop wl(true);
-	ASSERT_NE(armEEPinForGPR(reg::s1), nullptr) << "$s1 is no longer pinned, so this is not a pinned-counter test";
+	ASSERT_NE(armEEPinForGPR(reg::s0), nullptr) << "$s0 is no longer pinned, so this is not a pinned-counter test";
 	constexpr u32 kProgramPc = RecompilerTestEnvironment::kProgramPc;
 	constexpr u32 kLoopPc = kProgramPc + 0x100;
 	constexpr u32 kAfterPc = kProgramPc + 0x200;
 	EeRecTestHarness h;
 	h.SetGpr64(reg::t0, 3);        // runtime counter value (not const-foldable)
-	h.SetGpr64(reg::s1, 0x7777);   // stale memory value the buggy raw Ldr read
+	h.SetGpr64(reg::s0, 0x7777);   // stale memory value the buggy raw Ldr read
 	h.LoadProgramNoTerm({
-		ee::DADDU(reg::s1, reg::t0, reg::zero), // dirty the $s1 pin
+		ee::DADDU(reg::s0, reg::t0, reg::zero), // dirty the $s0 pin
 		J(kLoopPc),                         // static link, no C seam
 		NOP,
 	});
-	h.WriteU32(kLoopPc + 0x0, ADDIU(reg::s1, reg::s1, -1)); // loop TOP (self-loop)
-	h.WriteU32(kLoopPc + 0x4, BNE(reg::s1, reg::zero, -2)); // -> TOP
+	h.WriteU32(kLoopPc + 0x0, ADDIU(reg::s0, reg::s0, -1)); // loop TOP (self-loop)
+	h.WriteU32(kLoopPc + 0x4, BNE(reg::s0, reg::zero, -2)); // -> TOP
 	h.WriteU32(kLoopPc + 0x8, NOP);                         // delay slot
 	h.WriteU32(kLoopPc + 0xC, J(kAfterPc));                 // loop exit
 	h.WriteU32(kLoopPc + 0x10, NOP);
-	h.WriteU32(kAfterPc + 0x0, ee::DADDU(reg::t2, reg::s1, reg::zero)); // read back
+	h.WriteU32(kAfterPc + 0x0, ee::DADDU(reg::t2, reg::s0, reg::zero)); // read back
 	h.WriteU32(kAfterPc + 0x4, J(RecompilerTestEnvironment::kParkingPc));
 	h.WriteU32(kAfterPc + 0x8, NOP);
 	// Pass 1 compiles and links; it can't trip the bug — compiling the loop
 	// block goes through the dispatcher's C recompile seam, which flushes the
 	// dirty caller-saved pin right before the counter read.
 	h.Run();
-	h.ExpectGpr64(reg::s1, 0ull);
+	h.ExpectGpr64(reg::s0, 0ull);
 	h.ExpectGpr64(reg::t2, 0ull);
 	// Pass 2 re-enters the ALREADY-COMPILED loop block through the patched
 	// static link — no C seam between the pin write and the skip's counter
 	// read. This is the traversal that collapsed UYA.
 	h.Run(EeRecTestHarness::RunMode::PreserveCache);
-	h.ExpectGpr64(reg::s1, 0ull);
+	h.ExpectGpr64(reg::s0, 0ull);
 	h.ExpectGpr64(reg::t2, 0ull);
 }
