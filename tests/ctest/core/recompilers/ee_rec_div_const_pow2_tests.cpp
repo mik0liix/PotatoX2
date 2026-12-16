@@ -20,6 +20,7 @@
 
 using namespace recompiler_tests;
 using namespace mips;
+void recEeTraceDump(const char* path); // the EE rec's full-map trace (DEBUG_ARMSX2_EETRACE)
 namespace e = mips::ee;
 
 extern bool recEeBlockHostInfo(u32 pc_query, uptr* fnptr, u32* host_size, uptr* lut_fnptr);
@@ -515,9 +516,16 @@ void RunStreams(u32 first_op, u64 salt)
 
 		h.LoadProgram(g.prog);
 		h.Run();
+		if (const char* ts = std::getenv("DEBUG_ARMSX2_EETRACE_SEED"); ts && std::strtoul(ts, nullptr, 0) == seed)
+		{
+			char name[64];
+			std::snprintf(name, sizeof(name), "eetrace-%llx.bin", static_cast<unsigned long long>(salt));
+			recEeTraceDump(name); // the map of this seed's run, failing or not
+		}
 		if (::testing::Test::HasFailure())
 		{
 			std::fprintf(stderr, "EEFUZZ FAILING seed=%u prog:\n", seed);
+			recEeTraceDump("eetrace.bin"); // DEBUG_ARMSX2_EETRACE: the run's full map
 			for (size_t i = 0; i < g.prog.size(); ++i)
 				std::fprintf(stderr, "  %3zu: %08x\n", i, g.prog[i]);
 			return;

@@ -229,14 +229,16 @@ public:
 	// `pc`. Patches immediately if a block already exists; otherwise
 	// records the site so New(pc, ...) can patch it later. `call` sites
 	// get BL instead of B (and keep it across every re-patch).
-	void Link(u32 pc, void* patch_site, bool call = false)
+	// `unlinked`: where the site goes while `pc` has no block (a stub that
+	// stores the target pc first: cold-pc tails); 0 = the stale dispatcher.
+	void Link(u32 pc, void* patch_site, bool call = false, uptr unlinked = 0)
 	{
 		pxAssertRel(jitcompile, "SetJITCompile() must be called before Link()");
 		pxAssertRel((reinterpret_cast<uptr>(patch_site) & kLinkSiteCallBit) == 0,
 			"Link patch site must be 4-byte aligned");
 
 		const BASEBLOCKEX* const target = blocks.FindExact(pc);
-		const uptr target_addr = target ? target->fnptr : StaleDispatchTarget();
+		const uptr target_addr = target ? target->fnptr : unlinked ? unlinked : StaleDispatchTarget();
 		// No flush: the site is in the block being emitted right now, and
 		// armEndBlock() range-flushes that buffer. See PatchWord.
 		PatchWord(reinterpret_cast<uptr>(patch_site),
@@ -376,7 +378,7 @@ public:
 
 		const BASEBLOCKEX& block = *blocks.Get(pos);
 		const uptr site = block.fnptr;
-		PatchAtomic(site, EncodeB(site, StaleDispatchTarget()));
+		PatchAtomic(site, EncodeB(site, block.entry_stub ? block.entry_stub : StaleDispatchTarget()));
 
 		if (block.backedge_site)
 			PatchAtomic(block.backedge_site, EncodeB(block.backedge_site, block.backedge_stub));
@@ -444,5 +446,13 @@ public:
 	}
 
 	size_t TotalLinkCount() const { return links.size(); }
+
+	// Every link entry (test aid, the state dump): destination pc, site (call bit in bit 0), owner.
+	template <typename F>
+	void ForEachLink(F&& f) const
+	{
+		for (const auto& [pc, ls] : links)
+			f(pc, ls.site, ls.owner_startpc, ls.owner_fnptr);
+	}
 #endif
 };

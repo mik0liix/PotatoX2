@@ -1837,6 +1837,79 @@ static void emitCycleUpdateAndEventCheck()
 	emitDispatcherCondBranch(a64::ge, DispatcherEvent, s_condVeneerEvent);
 }
 
+// Cold pc (EE2's exits): a linked tail does not store the pc it branches to.
+// Only the ways that go through C need it, and each stores it itself: the
+// event check and a not-yet-compiled target branch to a stub after the tail
+// (emitColdPcStub), and a block removed since its link was made is entered at
+// its entry stub (BASEBLOCKEX::entry_stub), which stores the block's own pc.
+// DEBUG_ARMSX2_COLDPC=0 / debug.armsx2.coldpc=0: the pc stored on every tail.
+// Bits (test aid): 1 SetBranchImm, 2 the JAL tail, 4 the short block tail; any of them adds the entry stubs.
+static u32 recColdPcBits()
+{
+	static const u32 s_bits = [] {
+		if (const char* e = std::getenv("DEBUG_ARMSX2_COLDPC"))
+			return static_cast<u32>(std::strtoul(e, nullptr, 0));
+#if defined(__ANDROID__)
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.coldpc", v) > 0)
+			return static_cast<u32>(std::strtoul(v, nullptr, 0));
+#endif
+		return 7u;
+	}();
+	return s_bits;
+}
+static bool recColdPcOn(u32 bit = 7) { return (recColdPcBits() & bit) != 0; }
+// DEBUG_ARMSX2_BLOCKPAD=<n> (test aid): n nops before every block's entry, to move the layout alone.
+static u32 recBlockPad()
+{
+	static const u32 s_pad = [] {
+		const char* e = std::getenv("DEBUG_ARMSX2_BLOCKPAD");
+		return e ? static_cast<u32>(std::strtoul(e, nullptr, 0)) : 0u;
+	}();
+	return s_pad;
+}
+
+// The stub: cpuRegs.pc = target, then the event test if the flags of the
+// tail's cycle add say one is due (`event`), else the dispatcher.
+static void emitColdPcStub(u32 target, bool event)
+{
+	armAsm->Mov(RWSCRATCH, target);
+	armAsm->Str(RWSCRATCH, armCpuRegMem(&cpuRegs.pc));
+	if (event)
+		emitDispatcherCondBranch(a64::ge, DispatcherEvent, s_condVeneerEvent);
+	armEmitJmp(DispatcherReg);
+}
+
+// emitCycleUpdateAndEventCheck with the due branch to `stub`.
+static void emitCycleUpdateAndEventCheckTo(a64::Label* stub)
+{
+	const u32 cycles = scaleblockcycles_clear(EeChargeForm::AddImm12);
+	if (cycles != 0)
+		armAsm->Adds(RECCYCLE, RECCYCLE, cycles);
+	else
+		armAsm->Cmp(RECCYCLE, 0);
+	recEeNoteChargeSite(EeChargeSite::BlockTail);
+	armAsm->B(stub, a64::ge);
+}
+
+// A linked B (or BL) to `target` with its cold-pc stub right after it.
+static void emitColdPcLink(u32 target, a64::Label* stub, bool event, bool call = false)
+{
+	u8* patch_site;
+	{
+		a64::SingleEmissionCheckScope guard(armAsm);
+		patch_site = armGetCurrentCodePointer();
+		if (call)
+			armAsm->bl(int64_t{0});
+		else
+			armAsm->b(int64_t{0});
+	}
+	armAsm->Bind(stub);
+	const uptr stub_addr = reinterpret_cast<uptr>(armGetCurrentCodePointer());
+	emitColdPcStub(target, event);
+	recBlocks.Link(HWADDR(target), patch_site, call, stub_addr);
+}
+
 void SetBranchReg(EEBranchRegMode mode, u32 call_return_pc, int wbreg, u32 jump_pc, u32 jump_rs)
 {
 	recEeIssueChargeExit(0);
@@ -2170,8 +2243,12 @@ void SetBranchImm(u32 imm)
 	// anyway, address 0 resolves like any other: a block in RAM page 0, or the
 	// unmapped-page handler. (x86's iR5900.cpp asserts here and would abort on
 	// the same ELF.)
-	armAsm->Mov(RWSCRATCH, imm);
-	armAsm->Str(RWSCRATCH, armCpuRegMem(&cpuRegs.pc));
+	const bool waitff = EmuConfig.Speedhacks.WaitLoop && s_nBlockFF && imm == s_branchTo;
+	if (!recColdPcOn(1) || waitff)
+	{
+		armAsm->Mov(RWSCRATCH, imm);
+		armAsm->Str(RWSCRATCH, armCpuRegMem(&cpuRegs.pc));
+	}
 
 	iFlushCall(FLUSH_EVERYTHING);
 
@@ -2181,7 +2258,7 @@ void SetBranchImm(u32 imm)
 	// and jump straight to DispatcherEvent. Saves the dozens of iterations
 	// the loop would otherwise burn waiting for an event to fire. Matches
 	// the x86 path in iR5900.cpp:iBranchTest under Speedhacks.WaitLoop.
-	if (EmuConfig.Speedhacks.WaitLoop && s_nBlockFF && imm == s_branchTo)
+	if (waitff)
 	{
 		const u32 cycles = scaleblockcycles_clear(EeChargeForm::AddImm12);
 		if (cycles != 0)
@@ -2191,6 +2268,14 @@ void SetBranchImm(u32 imm)
 		armAsm->Csel(RECCYCLE, RECCYCLE, a64::xzr, a64::gt);
 		emitNoteFastForward(IopThread::FastForward::WaitLoop); // the flags are dead: DispatcherEvent does not read them
 		armEmitJmp(DispatcherEvent);
+		return;
+	}
+
+	if (recColdPcOn(1))
+	{
+		a64::Label stub;
+		emitCycleUpdateAndEventCheckTo(&stub);
+		emitColdPcLink(imm, &stub, true);
 		return;
 	}
 
@@ -2228,8 +2313,12 @@ void SetBranchImmCall(u32 imm, u32 return_pc)
 	// A zero target is legal and reachable here — see SetBranchImm. This is the
 	// site the PS2SDK `jal 0` lands on.
 
-	armAsm->Mov(RWSCRATCH, imm);
-	armAsm->Str(RWSCRATCH, armCpuRegMem(&cpuRegs.pc));
+	const bool cold = recColdPcOn(2);
+	if (!cold)
+	{
+		armAsm->Mov(RWSCRATCH, imm);
+		armAsm->Str(RWSCRATCH, armCpuRegMem(&cpuRegs.pc));
+	}
 
 	iFlushCall(FLUSH_EVERYTHING);
 
@@ -2238,6 +2327,31 @@ void SetBranchImmCall(u32 imm, u32 return_pc)
 	// this frame. Only the hardware-RAS pairing is lost on that rare path.
 	a64::Label landing;
 	emitCallRetPush(return_pc, &landing);
+
+	if (cold)
+	{
+		// The BL site, the RET landing's linked B, then the callee's cold-pc stub.
+		a64::Label stub;
+		emitCycleUpdateAndEventCheckTo(&stub);
+		u8* call_site;
+		{
+			a64::SingleEmissionCheckScope guard(armAsm);
+			call_site = armGetCurrentCodePointer();
+			armAsm->bl(int64_t{0});
+		}
+		armAsm->Bind(&landing);
+		{
+			a64::SingleEmissionCheckScope guard(armAsm);
+			u8* patch_site = armGetCurrentCodePointer();
+			armAsm->b(int64_t{0});
+			recBlocks.Link(HWADDR(return_pc), patch_site);
+		}
+		armAsm->Bind(&stub);
+		const uptr stub_addr = reinterpret_cast<uptr>(armGetCurrentCodePointer());
+		emitColdPcStub(imm, true);
+		recBlocks.Link(HWADDR(imm), call_site, /*call=*/true, stub_addr);
+		return;
+	}
 
 	emitCycleUpdateAndEventCheck();
 
@@ -3716,9 +3830,127 @@ is_unsafe:
 //  Memory management and block clearing
 // =====================================================================================================
 
+// DEBUG_ARMSX2_EETRACE=1 (test aid): the full map of a run, in order, in a ring —
+// every block entry (pc + the serial of the compile being run), every compile
+// (pc, serial, guest words hash), every recClear (start, words). recEeTraceDump
+// writes it out: {u64 event} each, type in bits 62-63 (0 entry, 1 compile, 2 clear).
+struct EeTraceRing
+{
+	u32 idx;
+	u32 pad;
+	u64 buf[1u << 22];
+};
+static EeTraceRing* s_eeTrace = nullptr;
+static u32 s_eeCompileSerial = 0;
+static bool recEeTraceOn()
+{
+	static const bool s_on = [] {
+		const char* e = std::getenv("DEBUG_ARMSX2_EETRACE");
+		if (!e || e[0] == '0')
+			return false;
+		s_eeTrace = new EeTraceRing{};
+		return true;
+	}();
+	return s_on;
+}
+static void recEeTracePut(u64 ev)
+{
+	if (!recEeTraceOn())
+		return;
+	s_eeTrace->buf[s_eeTrace->idx++ & ((1u << 22) - 1)] = ev;
+}
+// Emitted at a block's entry: x16, x17, x8 (free there) and no flags.
+static void recEeTraceEmitEntry(u32 startpc, u32 serial)
+{
+	static const bool s_entries = [] {
+		const char* e = std::getenv("DEBUG_ARMSX2_EETRACE");
+		return e && e[0] == '2';
+	}();
+	if (!recEeTraceOn() || !s_entries)
+		return;
+	armMoveAddressToReg(a64::x16, s_eeTrace);
+	armAsm->Ldr(a64::w17, a64::MemOperand(a64::x16));
+	armAsm->Add(a64::w8, a64::w17, 1);
+	armAsm->Str(a64::w8, a64::MemOperand(a64::x16));
+	armAsm->And(a64::w17, a64::w17, (1u << 22) - 1);
+	armAsm->Add(a64::x16, a64::x16, 8);
+	armAsm->Mov(a64::x8, (static_cast<u64>(serial & 0x3FFFFFFF) << 32) | startpc);
+	armAsm->Str(a64::x8, a64::MemOperand(a64::x16, a64::x17, a64::LSL, 3));
+}
+static void recEeStateDump(const char* path);
+void recEeTraceDump(const char* path)
+{
+	if (!recEeTraceOn())
+		return;
+	recEeStateDump((std::string(path) + ".state").c_str());
+	std::FILE* f = std::fopen(path, "wb");
+	if (!f)
+		return;
+	const u32 n = s_eeTrace->idx, size = 1u << 22;
+	const u32 first = n > size ? n - size : 0;
+	for (u32 i = first; i < n; i++)
+		std::fwrite(&s_eeTrace->buf[i & (size - 1)], 8, 1, f);
+	std::fclose(f);
+}
+
+// The rec's whole state at a moment (test aid, with the trace dump): sections of
+// {char tag[4]; u32 count; u64 base; payload}: CODE (the hot arena's used bytes),
+// COLD (the cold arena's), BLKS (startpc, size, x86size, pad, fnptr, entry_stub,
+// backedge_site, backedge_stub: u32 x4 + u64 x4), LNKS (pc, owner_startpc, site,
+// owner_fnptr: u32 x2 + u64 x2), LUTS (pc, fnptr: for 0x0-0x40000 and the parking
+// lot), DISP (DispatcherReg, DispatcherEvent, JITCompile).
+static void recEeStateDump(const char* path)
+{
+	std::FILE* f = std::fopen(path, "wb");
+	if (!f)
+		return;
+	auto section = [f](const char* tag, u32 count, u64 base) {
+		std::fwrite(tag, 1, 4, f);
+		std::fwrite(&count, 4, 1, f);
+		std::fwrite(&base, 8, 1, f);
+	};
+	const u8* hot = SysMemory::GetEERec();
+	section("CODE", static_cast<u32>(recPtr - hot), reinterpret_cast<u64>(hot));
+	std::fwrite(hot, 1, recPtr - hot, f);
+	section("COLD", static_cast<u32>(s_coldPtr - s_coldBase), reinterpret_cast<u64>(s_coldBase));
+	std::fwrite(s_coldBase, 1, s_coldPtr - s_coldBase, f);
+	std::vector<u8> blks;
+	for (auto pos = recBlocks.Next(Arm64BlockPageIndex::Invalid()); const BASEBLOCKEX* b = recBlocks[pos]; pos = recBlocks.Next(pos))
+	{
+		const u32 w[4] = {b->startpc, b->size, b->x86size, 0};
+		const u64 q[4] = {b->fnptr, b->entry_stub, b->backedge_site, b->backedge_stub};
+		blks.insert(blks.end(), reinterpret_cast<const u8*>(w), reinterpret_cast<const u8*>(w) + 16);
+		blks.insert(blks.end(), reinterpret_cast<const u8*>(q), reinterpret_cast<const u8*>(q) + 32);
+	}
+	section("BLKS", static_cast<u32>(blks.size() / 48), 0);
+	std::fwrite(blks.data(), 1, blks.size(), f);
+	std::vector<u8> lnks;
+	recBlocks.ForEachLink([&lnks](u32 pc, uptr site, u32 owner_pc, uptr owner_fn) {
+		const u32 w[2] = {pc, owner_pc};
+		const u64 q[2] = {site, owner_fn};
+		lnks.insert(lnks.end(), reinterpret_cast<const u8*>(w), reinterpret_cast<const u8*>(w) + 8);
+		lnks.insert(lnks.end(), reinterpret_cast<const u8*>(q), reinterpret_cast<const u8*>(q) + 16);
+	});
+	section("LNKS", static_cast<u32>(lnks.size() / 24), 0);
+	std::fwrite(lnks.data(), 1, lnks.size(), f);
+	std::vector<u64> luts;
+	for (u32 a = 0; a < 0x40000; a += 4)
+		luts.push_back((static_cast<u64>(a) << 0) | 0), luts.push_back(GETBLOCK(a)->GetFnptr());
+	for (u32 a = 0x1F0000; a < 0x1F0010; a += 4)
+		luts.push_back(a), luts.push_back(GETBLOCK(a)->GetFnptr());
+	section("LUTS", static_cast<u32>(luts.size() / 2), 0);
+	std::fwrite(luts.data(), 8, luts.size(), f);
+	const u64 disp[3] = {reinterpret_cast<u64>(DispatcherReg), reinterpret_cast<u64>(DispatcherEvent), reinterpret_cast<u64>(JITCompile)};
+	section("DISP", 3, 0);
+	std::fwrite(disp, 8, 3, f);
+	std::fclose(f);
+}
+
 static void recClear(u32 addr, u32 size)
 {
 	std::lock_guard<std::recursive_mutex> compile_lock(recEeCompileMutex()); // the garland
+	recEeTracePut((2ull << 62) | (static_cast<u64>(size & 0x3FFFFFFF) << 32) | addr);
+	recEeTracePut((3ull << 62) | (1ull << 61) | (reinterpret_cast<uptr>(__builtin_return_address(0)) & ((1ull << 48) - 1))); // who
 	addr = HWADDR(addr);
 	const u32 end = addr + size * 4;
 
@@ -3912,6 +4144,14 @@ static bool memory_protect_recompiled_code(u32 startpc, u32 size)
 
 		case ProtMode_Manual:
 		{
+			// Cold pc: a linked jump into this block left cpuRegs.pc stale, and both exits
+			// below (DispatchBlockDiscard / DispatchPageReset) go back through DispatcherReg,
+			// which runs cpuRegs.pc: publish the block's own pc first.
+			if (recColdPcOn())
+			{
+				armAsm->Mov(a64::w9, startpc);
+				armAsm->Str(a64::w9, armCpuRegMem(&cpuRegs.pc));
+			}
 			// Set up arguments for DispatchBlockDiscard (w0=addr, w1=size)
 			armAsm->Mov(a64::w0, inpage_ptr);
 			armAsm->Mov(a64::w1, inpage_sz / 4);
@@ -4810,6 +5050,13 @@ static bool recSkipTimeoutLoop(s32 reg, bool is_timeout_loop)
 	// if new_reg > 0, jump to dispatcher (an event interrupted the loop)
 	// else loop finished, continue at s_nEndBlock
 
+	// Cold pc: the event exit below re-enters at cpuRegs.pc, which a linked jump
+	// into this block did not store.
+	if (recColdPcOn())
+	{
+		armAsm->Mov(RWSCRATCH, s_pCurBlockEx->startpc);
+		armAsm->Str(RWSCRATCH, armCpuRegMem(&cpuRegs.pc));
+	}
 	// if (delta >= 0) goto DispatcherEvent
 	armAsm->Cmp(RECCYCLE, 0);
 	armEmitCondBranch(a64::ge, DispatcherEvent);
@@ -4997,6 +5244,24 @@ static void recRecompileBody(const u32 startpc)
 	armStartBlock();
 	emitCondVeneers();
 
+	// Cold pc: the entry stub a removed block's entry is stamped to (see recColdPcOn).
+	uptr entry_stub = 0;
+	for (u32 i = 0; i < recBlockPad(); i++)
+	{
+		a64::SingleEmissionCheckScope guard(armAsm);
+		armAsm->nop();
+	}
+	if (recColdPcOn())
+	{
+		entry_stub = reinterpret_cast<uptr>(armGetCurrentCodePointer());
+		emitColdPcStub(startpc, false);
+		while ((reinterpret_cast<uintptr_t>(armGetCurrentCodePointer()) & 15) != 0)
+		{
+			a64::SingleEmissionCheckScope guard(armAsm);
+			armAsm->nop();
+		}
+	}
+
 	s_pCurBlock = GETBLOCK(startpc);
 	pxAssert(s_pCurBlock->GetFnptr() == (uptr)JITCompile || s_pCurBlock->GetFnptr() == (uptr)UnmappedRecLUTPage);
 
@@ -5032,6 +5297,9 @@ static void recRecompileBody(const u32 startpc)
 	// stale SL-1 back-edge registration from the previous compile.
 	s_pCurBlockEx->backedge_site = 0;
 	s_pCurBlockEx->backedge_stub = 0;
+	s_pCurBlockEx->entry_stub = entry_stub;
+	const u32 serial = ++s_eeCompileSerial;
+	recEeTraceEmitEntry(startpc, serial);
 
 	pc = startpc;
 	g_cpuHasConstReg = g_cpuFlushedConstReg = 1;
@@ -5804,18 +6072,29 @@ StartRecomp:
 			{
 				iFlushCall(FLUSH_EVERYTHING);
 
-				armAsm->Mov(RWSCRATCH, pc);
-				armAsm->Str(RWSCRATCH, armCpuRegMem(&cpuRegs.pc));
+				if (!recColdPcOn(4))
+				{
+					armAsm->Mov(RWSCRATCH, pc);
+					armAsm->Str(RWSCRATCH, armCpuRegMem(&cpuRegs.pc));
+				}
 
 				u32 cycles = scaleblockcycles_clear(EeChargeForm::AddImm12);
 				if (cycles != 0)
 					armAsm->Add(RECCYCLE, RECCYCLE, cycles);
 				recEeNoteChargeSite(EeChargeSite::ShortBlockTail);
 
+				if (recColdPcOn(4))
+				{
+					a64::Label stub;
+					emitColdPcLink(pc, &stub, false);
+				}
+				else
+				{
 				a64::SingleEmissionCheckScope guard(armAsm);
 				u8* patch_site = armGetCurrentCodePointer();
 				armAsm->b(int64_t{0}); // placeholder; recBlocks.Link will overwrite
 				recBlocks.Link(HWADDR(pc), patch_site);
+				}
 			}
 		}
 	}
@@ -6030,10 +6309,32 @@ static void recGarlandPush(u32 pc, u8 depth)
 // DEBUG_ARMSX2_BLOCKLOG=<file> (a test aid): one line per compiled block — what was built, for diffing two runs.
 static void recBlockLog(u32 startpc)
 {
+	// DEBUG_ARMSX2_JITCODE=<file> (a test aid): every block's host code, {u64 addr, u32 size, u32 0} + bytes, for counting host instruction shapes.
+	static std::FILE* const s_code = [] {
+		const char* p = std::getenv("DEBUG_ARMSX2_JITCODE");
+		return p ? std::fopen(p, "wb") : nullptr;
+	}();
+	if (s_code && s_pCurBlockEx)
+	{
+		const u64 addr = s_pCurBlockEx->fnptr;
+		const u32 hdr[2] = {s_pCurBlockEx->x86size, 0};
+		std::fwrite(&addr, 8, 1, s_code);
+		std::fwrite(hdr, 4, 2, s_code);
+		std::fwrite(reinterpret_cast<const void*>(addr), 1, s_pCurBlockEx->x86size, s_code);
+		std::fflush(s_code);
+	}
 	static std::FILE* const s_f = [] {
 		const char* p = std::getenv("DEBUG_ARMSX2_BLOCKLOG");
 		return p ? std::fopen(p, "w") : nullptr;
 	}();
+	if (recEeTraceOn())
+	{
+		u32 hh = 2166136261u;
+		for (u32 a = startpc; a < startpc + s_pCurBlockEx->size * 4; a += 4)
+			hh = (hh ^ memRead32(a)) * 16777619u;
+		recEeTracePut((1ull << 62) | (static_cast<u64>(s_eeCompileSerial & 0x3FFFFFFF) << 32) | startpc);
+		recEeTracePut((3ull << 62) | (static_cast<u64>(s_pCurBlockEx->size) << 32) | hh); // its words: count, hash
+	}
 	if (!s_f)
 		return;
 	u32 h = 2166136261u; // FNV-1a of the emitted code's length and the guest words it covers
@@ -6114,6 +6415,7 @@ static void recGarlandStop()
 static void recRecompile(const u32 startpc)
 {
 	std::lock_guard<std::recursive_mutex> lock(s_recCompileMutex);
+	recEeTracePut(static_cast<u64>(cpuRegs.cycle & 0x3FFFFFFF) << 32 | startpc); // ENTER: a dispatch that compiles (pc, cycle)
 	const uptr fn = GETBLOCK(startpc)->GetFnptr();
 	if (fn != (uptr)JITCompile && fn != (uptr)UnmappedRecLUTPage)
 	{

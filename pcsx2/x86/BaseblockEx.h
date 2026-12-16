@@ -36,6 +36,12 @@ struct BASEBLOCKEX
 	uptr backedge_site;
 	uptr backedge_stub;
 
+	// arm64 EE cold pc (unused by the x86 rec and the IOP, zeroed by insert()):
+	// a stub in front of the block's entry that stores the block's guest pc
+	// and dispatches. Linked tails no longer store the pc they branch to, so
+	// Remove()/Invalidate() stamp a branch to this stub, not to the dispatcher.
+	uptr entry_stub;
+
 #ifdef PCSX2_DEVBUILD
 	// Could be useful to instrument the block
 	//u32 visited; // number of times called
