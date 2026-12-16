@@ -12,6 +12,7 @@
 #include "arm64/iR5900-arm64.h"
 
 #include <cfloat>
+#include "arm64/RecInsnCode.h" // compile-time decode reads the per-thread word (garland)
 
 namespace a64 = vixl::aarch64;
 

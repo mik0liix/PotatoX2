@@ -448,3 +448,43 @@ TEST(EeRecIssueCharge, SwappedCopBranchNotTakenChargesItsPath)
 	h.Run();
 	ExpectCharged(h, ModelCost(prog, {{Range(0, 5), Exit::NotTaken}, {Range(6, 8), Exit::Taken}}));
 }
+
+void recEeSetJumpMergeForTests(int on); // iR5900-arm64.cpp
+u32 recEeJumpMergeCountForTests();
+
+// The jump merge (a J / `b` forward on the page goes on in the same block): the path still ends at
+// the jump in the issue model, so both engines charge the same as with separate blocks.
+TEST(EeRecIssueCharge, MergedJumpsChargeAsSeparateBlocks)
+{
+	const ScopedClean clean;
+	const std::vector<u32> prog = {
+		kRead0,                                     // 0
+		J(At(4)),                                   // 1: merged
+		ADDIU(reg::t3, reg::zero, 3),               // 2: delay slot
+		ADDIU(reg::t3, reg::zero, 0x55),            // 3: jumped over; were it analysed, the slot's t3 would look dead
+		ADDU(reg::t4, reg::t3, reg::t3),            // 4
+		BEQ(reg::zero, reg::zero, Off(5, 8)),       // 5: `b`, merged
+		NOP,                                        // 6
+		kFiller,                                    // 7
+		ADDU(reg::t5, reg::t4, reg::t3),            // 8
+		LUI(reg::t9, At(14) >> 16),                 // 9
+		ORI(reg::t9, reg::t9, At(14) & 0xFFFF),     // 10
+		JR(reg::t9),                                // 11: the block ends here
+		NOP,                                        // 12
+		kFiller,                                    // 13
+		kRead1,                                     // 14
+	};
+	recEeSetJumpMergeForTests(1);
+	const u32 merged_before = recEeJumpMergeCountForTests();
+	EeRecTestHarness h;
+	RunProgram(h, prog);
+	recEeSetJumpMergeForTests(0);
+	EXPECT_GE(recEeJumpMergeCountForTests() - merged_before, 2u) << "both jumps merged";
+	h.ExpectGpr64(reg::t5, 9ull);
+	h.ExpectGpr64(reg::s7, 0ull); // the jumped-over filler never ran
+	ExpectCharged(h, ModelCost(prog, {
+		{Range(0, 2), Exit::Taken},
+		{Range(4, 6), Exit::Taken},
+		{Range(8, 12), Exit::RegisterJump},
+	}));
+}

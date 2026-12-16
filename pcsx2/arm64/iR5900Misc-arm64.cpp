@@ -4,6 +4,7 @@
 #include "arm64/iR5900-arm64.h"
 #include "common/Assertions.h"
 #include "common/Console.h"
+#include "arm64/RecInsnCode.h" // compile-time decode reads the per-thread word (garland)
 
 namespace a64 = vixl::aarch64;
 
@@ -395,7 +396,7 @@ REC_COP2_mVU0_ARM64(ILWR, 0x104);  REC_COP2_mVU0_ARM64(ISWR, 0x100);
 REC_COP2_mVU0_ARM64(RNEXT, 0x104); REC_COP2_mVU0_ARM64(RGET,  0x104);
 REC_COP2_mVU0_ARM64(RINIT, 0x100); REC_COP2_mVU0_ARM64(RXOR,  0x100);
 
-static void rec_C2UNK() { Console.Error("EE: Unrecognized COP2 opcode %08X", cpuRegs.code); }
+static void rec_C2UNK() { Console.Error("EE: Unrecognized COP2 opcode %08X", R5900_INSN_CODE); }
 
 // Dispatch tables — mirror x86 structure
 static void recCOP2_BC2();
@@ -447,13 +448,13 @@ static void (*recCOP2SPECIAL2t[128])() = {
 };
 
 static void recCOP2_BC2()  { recCOP2_BC2t[_Rt_](); }
-static void recCOP2_SPEC1() { recCOP2SPECIAL1t[cpuRegs.code & 0x3f](); }
-static void recCOP2_SPEC2() { recCOP2SPECIAL2t[(cpuRegs.code & 0x3) | ((cpuRegs.code >> 4) & 0x7c)](); }
+static void recCOP2_SPEC1() { recCOP2SPECIAL1t[R5900_INSN_CODE & 0x3f](); }
+static void recCOP2_SPEC2() { recCOP2SPECIAL2t[(R5900_INSN_CODE & 0x3) | ((R5900_INSN_CODE >> 4) & 0x7c)](); }
 
 void recCOP2()
 {
 #ifdef PCSX2_RECOMPILER_TESTS
-	EERecFallback::NoteCop2VuCompiled(cpuRegs.code);
+	EERecFallback::NoteCop2VuCompiled(R5900_INSN_CODE);
 #endif
 	recCOP2t[_Rs_]();
 }
@@ -532,27 +533,27 @@ void recMTSAH()
 
 void recNULL()
 {
-	Console.Error("EE: Unimplemented op %x", cpuRegs.code);
+	Console.Error("EE: Unimplemented op %x", R5900_INSN_CODE);
 }
 
 void recUnknown()
 {
-	Console.Error("EE: Unrecognized op %x", cpuRegs.code);
+	Console.Error("EE: Unrecognized op %x", R5900_INSN_CODE);
 }
 
 void recMMI_Unknown()
 {
-	Console.Error("EE: Unrecognized MMI op %x", cpuRegs.code);
+	Console.Error("EE: Unrecognized MMI op %x", R5900_INSN_CODE);
 }
 
 void recCOP0_Unknown()
 {
-	Console.Error("EE: Unrecognized COP0 op %x", cpuRegs.code);
+	Console.Error("EE: Unrecognized COP0 op %x", R5900_INSN_CODE);
 }
 
 void recCOP1_Unknown()
 {
-	Console.Error("EE: Unrecognized FPU/COP1 op %x", cpuRegs.code);
+	Console.Error("EE: Unrecognized FPU/COP1 op %x", R5900_INSN_CODE);
 }
 
 void recCACHE() {}

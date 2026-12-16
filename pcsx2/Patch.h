@@ -179,6 +179,8 @@ namespace Patch
 	/// Functions for Dynamic EE patching.
 	extern void LoadDynamicPatches(const std::vector<DynamicPatch>& patches);
 	extern void ApplyDynamicPatches(u32 pc);
+	/// Whether any dynamic patch is active (an EE garland builder leaves such games to the EE thread).
+	extern bool HasDynamicPatches();
 
 	/// Apply all loaded patches that should be applied when the entry point is
 	/// being recompiled.

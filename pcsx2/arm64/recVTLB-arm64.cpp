@@ -20,6 +20,7 @@
 #include "Hw.h"
 #include "Memory.h"
 #include "common/Assertions.h"
+#include "arm64/RecInsnCode.h" // compile-time decode reads the per-thread word (garland)
 
 extern void vu0Sync();
 

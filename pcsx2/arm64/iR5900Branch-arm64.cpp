@@ -8,6 +8,7 @@
 #include "Memory.h" // memRead32 — delay-slot decode in the SL-03 continuation guard
 #include "arm64/iR5900-arm64.h"
 #include "common/Assertions.h"
+#include "arm64/RecInsnCode.h" // compile-time decode reads the per-thread word (garland)
 
 namespace a64 = vixl::aarch64;
 
@@ -143,7 +144,7 @@ static void recBindBranchLabel()
 // forever on "Now checking memory cards": the branch at 0x143e9c is
 // `bne v1,s0` with `lw v0,0(v0)` in its delay slot and v0 == 0x10000000
 // (Timer 0 COUNT).
-static bool recSuperblockDelaySlotForcesEventTest()
+bool recSuperblockDelaySlotForcesEventTest()
 {
 	const u32 ds = memRead32(pc);
 	const u32 op = ds >> 26;
@@ -333,6 +334,9 @@ static void recBEQ_process(int process)
 
 void recBEQ()
 {
+	// `b` (BEQ rs==rt): the jump merge, where the scan made it a merge site.
+	if (_Rs_ == _Rt_ && ::recJumpMergeTry(pc - 4))
+		return;
 	if (recTrySuperblockContinueEQ(false))
 		return;
 	if (GPR_IS_CONST2(_Rs_, _Rt_))

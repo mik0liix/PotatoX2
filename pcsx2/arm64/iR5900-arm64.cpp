@@ -6,6 +6,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include <cfloat>
 #include <cstdlib>
 #include <cstring>
@@ -52,6 +56,13 @@
 #include "common/Perf.h"
 
 #include "DebugTools/Breakpoints.h"
+#include "common/Threading.h"
+#include "GS/GSLittleStage.h"
+#if defined(__ANDROID__) || defined(__linux__)
+#include <sched.h>
+#include <sys/resource.h>
+#endif
+#include "arm64/RecInsnCode.h" // compile-time decode reads the per-thread word (garland)
 
 namespace a64 = vixl::aarch64;
 
@@ -157,6 +168,18 @@ void recEeIssueForkRestored()
 {
 	s_eeIssueExitCharged = false;
 }
+
+// The instruction word being compiled, per compiling thread (arm64/RecInsnCode.h).
+thread_local u32 g_recCode = 0;
+
+// The garland (recGarland* below): true on a builder thread while it compiles ahead.
+static thread_local bool t_recBuilder = false;
+static thread_local std::vector<u32> t_builderWords; // the words a builder decoded (to its page end)
+static void recGarlandAfterCompile(u32 startpc, uptr fnptr);
+static void recGarlandStop();
+static void recGarlandForget();
+static u32 recGarlandOff();
+std::recursive_mutex& recEeCompileMutex();
 
 bool g_recompilingDelaySlot = false;
 bool g_cpuFlushedPC = false;
@@ -825,7 +848,7 @@ void iFlushCall(int flushtype)
 
 	if ((flushtype & FLUSH_CODE) && !g_cpuFlushedCode)
 	{
-		armAsm->Mov(RWSCRATCH, cpuRegs.code);
+		armAsm->Mov(RWSCRATCH, R5900_INSN_CODE);
 		armAsm->Str(RWSCRATCH, armCpuRegMem(&cpuRegs.code));
 		g_cpuFlushedCode = true;
 	}
@@ -2327,6 +2350,76 @@ static constexpr u32 kMaxSuperblockInsns = 128;
 static u32 s_contSitePcs[kMaxContSites]; // ascending (scan order)
 static int s_numContSites = 0;
 
+// The jump merge (EE2's trace through unconditional jumps, without its learning): at a J or a
+// `b` (BEQ rs==rt) forward on the same page, to code no block starts at, the scan goes on at the
+// target, and the compile emits the delay slot and carries on there — no pc store, no event
+// check, no link, no next block's head; registers and constants ride through. The words jumped
+// over stay inside the block's range [startpc, end) (one page: protection and recClear of the
+// gap drop the block too, a harmless over-invalidation) but are neither analysed nor compiled:
+// the liveness pass goes from the target straight to the delay slot, and the COP2 passes split
+// at the jump as at a block end. A backward split into the block, or the ends no merge
+// survives, undo the last merge (the jump then ends the block as before). Calls (JAL) are not
+// merged: they stay BL into the callee's own block. Off: DEBUG_ARMSX2_EEMERGE=0 /
+// debug.armsx2.eemerge=0.
+static constexpr int kMaxSkipSites = 4;
+static u32 s_skipSitePcs[kMaxSkipSites]; // the jump's pc, ascending
+static u32 s_skipTo[kMaxSkipSites];       // where the block goes on
+static int s_numSkipSites = 0;
+static u32 s_curStartPc = 0;
+static bool s_blockManual = false; // the block being compiled has inline SMC checks (block log)
+static std::atomic<u32> s_skipMerged{0};
+namespace R5900::Dynarec::OpcodeImpl { bool recSuperblockDelaySlotForcesEventTest(); } // iR5900Branch-arm64.cpp
+
+// Tests: -1 = as configured; the recompiler test environment sets 0 (the shape tests pin the
+// unmerged blocks), the jump-merge tests 1.
+static int s_jumpMergeTestOverride = -1;
+void recEeSetJumpMergeForTests(int on)
+{
+	s_jumpMergeTestOverride = on;
+}
+u32 recEeJumpMergeCountForTests()
+{
+	return s_skipMerged.load();
+}
+
+static bool recJumpMergeOn()
+{
+	if (s_jumpMergeTestOverride >= 0)
+		return s_jumpMergeTestOverride != 0;
+	static const bool s_on = [] {
+		if (const char* e = std::getenv("DEBUG_ARMSX2_EEMERGE"))
+			return e[0] != '0';
+#if defined(__ANDROID__)
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.eemerge", v) > 0)
+			return v[0] != '0';
+#endif
+		return true;
+	}();
+	return s_on;
+}
+
+// The compile side, at a J or `b` whose pc is jpc (pc is past it): a merge site → the delay slot
+// is compiled and the block goes on at the target. False: the jump ends the block as usual.
+bool recJumpMergeTry(u32 jpc)
+{
+	int k = 0;
+	while (k < s_numSkipSites && s_skipSitePcs[k] != jpc)
+		k++;
+	if (k == s_numSkipSites || R5900::Dynarec::OpcodeImpl::recSuperblockDelaySlotForcesEventTest())
+		return false; // a delay slot that ends the block: the jump ends it (see the SL-03 note)
+	recompileNextInstruction(true, false);
+	// The issue model's path ends at the jump as at a block exit (the interpreter charges the
+	// same): the jump's exit cost, and a fresh path from the target.
+	recEeIssueChargeExit(s_skipTo[k]);
+	R5900::Issue::Reset(s_eeIssue);
+	s_eeIssueExitCharged = false;
+	pc = s_skipTo[k];
+	g_pCurInstInfo = s_pInstCache + (pc - s_curStartPc) / 4;
+	s_skipMerged.fetch_add(1, std::memory_order_relaxed);
+	return true;
+}
+
 struct SuperblockSideExit
 {
 	std::unique_ptr<a64::Label> label;
@@ -3168,10 +3261,10 @@ void recompileNextInstruction(bool delayslot, bool swapped_delay_slot)
 	if (EmuConfig.EnablePatches)
 		Patch::ApplyDynamicPatches(pc);
 
-	const u32 old_code = cpuRegs.code;
+	const u32 old_code = R5900_INSN_CODE;
 	EEINST* old_inst_info = g_pCurInstInfo;
 
-	cpuRegs.code = memRead32(pc);
+	R5900_INSN_CODE = memRead32(pc);
 	const bool shift_pair_second = !delayslot && pc == g_eeShiftPairPc;
 	g_eeShiftPairPc = ~0u;
 
@@ -3180,7 +3273,7 @@ void recompileNextInstruction(bool delayslot, bool swapped_delay_slot)
 	// writebacks emit here, before the op's own code). Whitelist over
 	// blocklist: an emitter this policy doesn't know about can never
 	// corrupt or be corrupted by the cache.
-	if (!cop2OpPreservesVfCache(cpuRegs.code))
+	if (!cop2OpPreservesVfCache(R5900_INSN_CODE))
 		cop2VfCacheFlush();
 
 	if (!delayslot)
@@ -3255,7 +3348,7 @@ void recompileNextInstruction(bool delayslot, bool swapped_delay_slot)
 
 		if (check_branch_delay)
 		{
-			DevCon.Warning("Branch %x in delay slot!", cpuRegs.code);
+			DevCon.Warning("Branch %x in delay slot!", R5900_INSN_CODE);
 			_clearNeededArm64GPRregs();
 			_clearNeededNEONregs();
 			pc += 4;
@@ -3283,8 +3376,8 @@ void recompileNextInstruction(bool delayslot, bool swapped_delay_slot)
 	// single hottest state field at 4.2% of ALL emitted EE instructions when
 	// every non-NOP slot paid the 4-insn bracket; the common ALU/move/shift
 	// fillers can't observe it (see delaySlotNeedsBranchBracket).
-	const bool dsExceptionBracket = delayslot && (cpuRegs.code != 0) &&
-		delaySlotNeedsBranchBracket(cpuRegs.code, R5900::GetCurrentInstruction());
+	const bool dsExceptionBracket = delayslot && (R5900_INSN_CODE != 0) &&
+		delaySlotNeedsBranchBracket(R5900_INSN_CODE, R5900::GetInstruction(R5900_INSN_CODE));
 	if (dsExceptionBracket)
 	{
 		armAsm->Mov(RWSCRATCH, 1);
@@ -3294,17 +3387,17 @@ void recompileNextInstruction(bool delayslot, bool swapped_delay_slot)
 	// Every instruction is charged what it adds to its path under the issue
 	// model, NOP (SLL $0, $0, 0) included, as the interpreter charges it. NOP
 	// emits no code.
-	const R5900::OPCODE& opcode = R5900::GetCurrentInstruction();
-	s_nBlockCycles += R5900::Issue::Step(s_eeIssue, delayslot ? pc : pc - 4, cpuRegs.code) * recEeIssueEighths();
+	const R5900::OPCODE& opcode = R5900::GetInstruction(R5900_INSN_CODE);
+	s_nBlockCycles += R5900::Issue::Step(s_eeIssue, delayslot ? pc : pc - 4, R5900_INSN_CODE) * recEeIssueEighths();
 	s_eeIssueExitCharged = false;
-	if (cpuRegs.code != 0)
+	if (R5900_INSN_CODE != 0)
 	{
 		// Guard: branch/jump in a delay slot would cause infinite
 		// compile-time recursion. Use interpreter for the instruction.
 		const bool isBranchInDelaySlot = delayslot && (opcode.flags & IS_BRANCH);
 #ifdef PCSX2_RECOMPILER_TESTS
 		// Harness-only: --rec-fallback bisect switch (see EERecFallback).
-		const bool forcedInterp = EERecFallback::Selected(cpuRegs.code);
+		const bool forcedInterp = EERecFallback::Selected(R5900_INSN_CODE);
 #else
 		constexpr bool forcedInterp = false;
 #endif
@@ -3359,7 +3452,7 @@ void recompileNextInstruction(bool delayslot, bool swapped_delay_slot)
 	// Matches x86 at iR5900.cpp:1918-1921.
 	if (swapped_delay_slot)
 	{
-		cpuRegs.code = old_code;
+		R5900_INSN_CODE = old_code;
 		g_pCurInstInfo = old_inst_info;
 	}
 }
@@ -3625,6 +3718,7 @@ is_unsafe:
 
 static void recClear(u32 addr, u32 size)
 {
+	std::lock_guard<std::recursive_mutex> compile_lock(recEeCompileMutex()); // the garland
 	addr = HWADDR(addr);
 	const u32 end = addr + size * 4;
 
@@ -4008,6 +4102,8 @@ static u64 s_lastResetRawTicks = 0;
 
 static void recResetRaw()
 {
+	std::lock_guard<std::recursive_mutex> compile_lock(recEeCompileMutex()); // the garland
+	recGarlandForget();
 	const u64 reset_t0 = GetCPUTicks();
 
 	Console.WriteLn(Color_Green, "iR5900-ARM64 Recompiler reset.");
@@ -4409,6 +4505,7 @@ bool recEeRepatchCycleCharges(s8 new_selector)
 
 static void recShutdown()
 {
+	recGarlandStop();
 #ifdef PCSX2_RECOMPILER_TESTS
 	// The only dump a short run reaches: every reset it saw came before the
 	// first block compiled.
@@ -4833,6 +4930,24 @@ static bool eeScanContinuable(u32 startpc, u32 i, u32 target)
 // short tail is an unconditional self-linked B with no event check, i.e. a
 // hard wedge. Skipping the split is always correct (the target simply gets
 // its own block when branched to), so fall back to ending at the branch.
+// Scanner-side gate of the jump merge for a J / `b` at `i` to `target`.
+static bool eeScanMergeable(u32 startpc, u32 i, u32 target)
+{
+	return recJumpMergeOn() && !EmuConfig.Gamefixes.GoemonTlbHack &&
+		   s_numSkipSites < kMaxSkipSites &&
+		   target > i + 8 && (target & ~0xfffu) == (i & ~0xfffu) && (target & 3) == 0 &&
+		   ((target - startpc) / 4) < kMaxSuperblockInsns &&
+		   !eeScanInsnIsBranchClass(memRead32(i + 4)) &&
+		   ((recGarlandOff() & 2) || GETBLOCK(target)->GetFnptr() == (uptr)JITCompile); // bit 2: layout by start pcs alone
+}
+
+static void eeScanAddMerge(u32 i, u32 target)
+{
+	s_skipSitePcs[s_numSkipSites] = i;
+	s_skipTo[s_numSkipSites] = target;
+	s_numSkipSites++;
+}
+
 static u32 eeSuperblockClampSplit(u32 startpc, u32 branch_i, u32 target)
 {
 	for (int k = 0; k < s_numContSites; k++)
@@ -4847,7 +4962,7 @@ static u32 eeSuperblockClampSplit(u32 startpc, u32 branch_i, u32 target)
 	return target;
 }
 
-static void recRecompile(const u32 startpc)
+static void recRecompileBody(const u32 startpc)
 {
 	u32 i;
 
@@ -4896,13 +5011,18 @@ static void recRecompile(const u32 startpc)
 	// straddled recClear is retargeted at the new code rather than left with
 	// a stale fnptr. It also publishes the block as the owner of every link
 	// site the emission below registers.
-	s_pCurBlockEx = recBlocks.New(HWADDR(startpc), block_fnptr);
+	//
+	// A garland builder compiles while the EE runs: its block is reachable (links, recLUT) only
+	// once its code is complete — recGarlandPublish at the end.
+	s_pCurBlockEx = t_recBuilder ? recBlocks.NewQuiet(HWADDR(startpc), block_fnptr)
+	                             : recBlocks.New(HWADDR(startpc), block_fnptr);
 
 	g_branch = 0;
 	cop2VfCacheReset();
 	cop2ClampConstsInvalidate(); // SL-13: q25/q26 state unknown at block entry
 
-	s_pCurBlock->SetFnptr(block_fnptr);
+	if (!t_recBuilder)
+		s_pCurBlock->SetFnptr(block_fnptr);
 	s_nBlockCycles = 0;
 	R5900::Issue::Reset(s_eeIssue);
 	s_eeIssueExitCharged = false;
@@ -5045,6 +5165,17 @@ static void recRecompile(const u32 startpc)
 	s_branchTo = -1;
 	s_branchLoopable = false;
 	s_numContSites = 0;
+	s_numSkipSites = 0;
+	s_curStartPc = startpc;
+	// A garland builder decodes while the EE runs: the words as read, checked again before the
+	// block is published (recGarlandAfterCompile). The page is protected only once the scan is
+	// done, so a write in between would otherwise leave a block built from old code.
+	if (t_recBuilder)
+	{
+		t_builderWords.clear();
+		for (u32 a = startpc; a < ((startpc | 0xfff) + 1); a += 4)
+			t_builderWords.push_back(memRead32(a));
+	}
 #ifdef PCSX2_RECOMPILER_TESTS
 	s_curBlockContSites.clear();
 #endif
@@ -5058,7 +5189,9 @@ static void recRecompile(const u32 startpc)
 	while (1)
 	{
 		BASEBLOCK* pblock = GETBLOCK(i);
-		if (i != startpc && pblock->GetFnptr() != (uptr)JITCompile)
+		// garlandoff bit 2 (a test aid): blocks do not end at other blocks' starts, so the block
+		// layout depends on the start pcs alone, not on which blocks happen to exist already.
+		if (i != startpc && pblock->GetFnptr() != (uptr)JITCompile && !(recGarlandOff() & 2))
 		{
 			s_nEndBlock = i;
 			break;
@@ -5071,12 +5204,12 @@ static void recRecompile(const u32 startpc)
 			break;
 		}
 
-		cpuRegs.code = memRead32(i);
+		R5900_INSN_CODE = memRead32(i);
 
 		// Timeout loop pattern matching
 		if (is_timeout_loop)
 		{
-			if ((cpuRegs.code >> 26) == 8 || (cpuRegs.code >> 26) == 9)
+			if ((R5900_INSN_CODE >> 26) == 8 || (R5900_INSN_CODE >> 26) == 9)
 			{
 				// addi/addiu — must be first non-nop, decrementing same reg
 				if (timeout_reg >= 0 || _Rs_ != _Rt_ || _Imm_ >= 0)
@@ -5084,7 +5217,7 @@ static void recRecompile(const u32 startpc)
 				else
 					timeout_reg = _Rs_;
 			}
-			else if ((cpuRegs.code >> 26) == 5)
+			else if ((R5900_INSN_CODE >> 26) == 5)
 			{
 				// bne — must branch back using the timeout reg vs zero
 				if (timeout_reg != static_cast<s32>(_Rs_) || _Rt_ != 0 || memRead32(i + 4) != 0)
@@ -5092,13 +5225,13 @@ static void recRecompile(const u32 startpc)
 				else
 					timeout_has_bne = true;
 			}
-			else if (cpuRegs.code != 0)
+			else if (R5900_INSN_CODE != 0)
 			{
 				is_timeout_loop = false;
 			}
 		}
 
-		switch (cpuRegs.code >> 26)
+		switch (R5900_INSN_CODE >> 26)
 		{
 			case 0: // SPECIAL
 				if (_Funct_ == 8 || _Funct_ == 9) // JR, JALR
@@ -5143,7 +5276,17 @@ static void recRecompile(const u32 startpc)
 				break;
 
 			case 2: case 3: // J, JAL
-				s_branchLoopable = (cpuRegs.code >> 26) == 2; // JAL = call tail
+				if ((R5900_INSN_CODE >> 26) == 2)
+				{
+					const u32 t = (_InstrucTarget_ << 2) | ((i + 4) & 0xf0000000);
+					if (eeScanMergeable(startpc, i, t))
+					{
+						eeScanAddMerge(i, t);
+						i = t;
+						continue;
+					}
+				}
+				s_branchLoopable = (R5900_INSN_CODE >> 26) == 2; // JAL = call tail
 				s_branchTo = (_InstrucTarget_ << 2) | ((i + 4) & 0xf0000000);
 				s_nEndBlock = i + 8;
 				goto StartRecomp;
@@ -5152,8 +5295,14 @@ static void recRecompile(const u32 startpc)
 				// SL-03: forward conditionals become continuation sites — scan
 				// on at the fallthrough. BEQ rs==rt is the unconditional-`b`
 				// idiom (always taken: everything after is unreachable on the
-				// fallthrough) and keeps ending the block.
-				if (!((cpuRegs.code >> 26) == 4 && _Rs_ == _Rt_) &&
+				// fallthrough): it keeps ending the block, or is a jump merge.
+				if ((R5900_INSN_CODE >> 26) == 4 && _Rs_ == _Rt_ && eeScanMergeable(startpc, i, _Imm_ * 4 + i + 4))
+				{
+					eeScanAddMerge(i, _Imm_ * 4 + i + 4);
+					i = _Imm_ * 4 + i + 4;
+					continue;
+				}
+				if (!((R5900_INSN_CODE >> 26) == 4 && _Rs_ == _Rt_) &&
 					eeScanContinuable(startpc, i, _Imm_ * 4 + i + 4))
 				{
 					s_contSitePcs[s_numContSites++] = i;
@@ -5207,6 +5356,16 @@ static void recRecompile(const u32 startpc)
 
 StartRecomp:
 
+	// Jump merge: an end at or before the last merge's target (a backward split into the block, a
+	// page end right at it) leaves that merge nothing to go on to: undo it, the jump ends the block.
+	while (s_numSkipSites > 0 && s_nEndBlock <= s_skipTo[s_numSkipSites - 1])
+	{
+		const int k = --s_numSkipSites;
+		s_nEndBlock = s_skipSitePcs[k] + 8;
+		s_branchTo = s_skipTo[k];
+		s_branchLoopable = true;
+	}
+
 	// SL-03: a backward-split can truncate s_nEndBlock below already-recorded
 	// continuation sites — drop any site whose branch+delay-slot pair no longer
 	// fits inside [startpc, s_nEndBlock). (Sites are ascending; the compile
@@ -5222,6 +5381,7 @@ StartRecomp:
 
 	// Self-modifying code detection: generate inline memory checks for manual blocks.
 	const bool is_manual_block = memory_protect_recompiled_code(startpc, (s_nEndBlock - startpc) >> 2);
+	s_blockManual = is_manual_block;
 
 	// Infinite (wait) loop detection — verbatim port of the x86 hazard
 	// tracker (ix86-32/iR5900.cpp:2438-2515), replacing the old all-NOP-only
@@ -5234,7 +5394,7 @@ StartRecomp:
 	// NOP-only scan never matched. The last-pair skip (i == s_nEndBlock - 8)
 	// excludes the backward branch + its delay slot.
 	s_nBlockFF = false;
-	if (s_branchTo == startpc)
+	if (s_branchTo == startpc && s_numSkipSites == 0)
 	{
 		s_nBlockFF = true;
 
@@ -5244,9 +5404,9 @@ StartRecomp:
 		{
 			if (i == s_nEndBlock - 8)
 				continue;
-			cpuRegs.code = memRead32(i);
+			R5900_INSN_CODE = memRead32(i);
 			// nop
-			if (cpuRegs.code == 0)
+			if (R5900_INSN_CODE == 0)
 				continue;
 			// cache, sync
 			else if (_Opcode_ == 057 || (_Opcode_ == 0 && _Funct_ == 017))
@@ -5351,7 +5511,21 @@ StartRecomp:
 		bool has_cop2_instructions = false;
 		for (i = s_nEndBlock; i > startpc; i -= 4)
 		{
-			cpuRegs.code = memRead32(i - 4);
+			// Jump merge: from a merge's target straight back to its delay slot; the words jumped
+			// over get empty entries (nothing compiles them).
+			for (int k = s_numSkipSites - 1; k >= 0; k--)
+			{
+				if (i != s_skipTo[k])
+					continue;
+				EEINST* const to = s_pInstCache + (s_skipSitePcs[k] + 8 - startpc) / 4;
+				*to = *pcur;
+				for (EEINST* g = to + 1; g <= pcur; g++)
+					_recClearInst(g);
+				pcur = to;
+				i = s_skipSitePcs[k] + 8;
+				break;
+			}
+			R5900_INSN_CODE = memRead32(i - 4);
 			// SL-03: at a continuation site the taken path leaves the block
 			// after the delay slot — merge "everything live" (the block-end
 			// init state) into the out-state of both the branch and its delay
@@ -5365,7 +5539,7 @@ StartRecomp:
 				memset(pcur->viregs, EEINST_LIVE, sizeof(pcur->viregs));
 			}
 			pcur[-1] = pcur[0];
-			recBackpropBSC(cpuRegs.code, pcur - 1, pcur);
+			recBackpropBSC(R5900_INSN_CODE, pcur - 1, pcur);
 			pcur--;
 
 			has_cop2_instructions |= (_Opcode_ == 022 || _Opcode_ == 066 || _Opcode_ == 076);
@@ -5380,12 +5554,34 @@ StartRecomp:
 		// semantics at each former boundary.
 		if (has_cop2_instructions)
 		{
-			u32 seg_start = startpc;
-			for (int k = 0; k <= s_numContSites; k++)
+			// Segment ends: the continuation sites (the next segment follows on) and the jump
+			// merges (the next one starts at the target), in pc order, then the block end.
+			u32 seg_ends[kMaxContSites + kMaxSkipSites + 1], seg_next[kMaxContSites + kMaxSkipSites + 1];
+			int nseg = 0;
+			for (int a = 0, b = 0; a < s_numContSites || b < s_numSkipSites;)
 			{
-				const u32 seg_end = (k < s_numContSites) ? (s_contSitePcs[k] + 8) : s_nEndBlock;
+				if (b >= s_numSkipSites || (a < s_numContSites && s_contSitePcs[a] < s_skipSitePcs[b]))
+				{
+					seg_ends[nseg] = s_contSitePcs[a] + 8;
+					seg_next[nseg++] = s_contSitePcs[a++] + 8;
+				}
+				else
+				{
+					seg_ends[nseg] = s_skipSitePcs[b] + 8;
+					seg_next[nseg++] = s_skipTo[b++];
+				}
+			}
+			seg_ends[nseg] = s_nEndBlock;
+			seg_next[nseg++] = s_nEndBlock;
+			u32 seg_start = startpc;
+			for (int k = 0; k < nseg; k++)
+			{
+				const u32 seg_end = seg_ends[k];
 				if (seg_end <= seg_start)
+				{
+					seg_start = std::max(seg_start, seg_next[k]);
 					continue;
+				}
 				EEINST* const seg_inst = s_pInstCache + 1 + (seg_start - startpc) / 4;
 				R5900::COP2MicroFinishPass().Run(seg_start, seg_end, seg_inst);
 
@@ -5397,7 +5593,7 @@ StartRecomp:
 					g_cop2FlagPassExact = false;
 				}
 
-				seg_start = seg_end;
+				seg_start = seg_next[k];
 			}
 		}
 	}
@@ -5647,8 +5843,285 @@ StartRecomp:
 
 	pxAssert((g_cpuHasConstReg & g_cpuFlushedConstReg) == g_cpuHasConstReg);
 
+	// The garland: the block's successors to build ahead, and a builder's block published now
+	// that its code (hot and cold) is finished and flushed.
+	recGarlandAfterCompile(startpc, block_fnptr);
+
 	s_pCurBlock = NULL;
 	s_pCurBlockEx = NULL;
+}
+
+// =====================================================================================================
+//  The garland: blocks built ahead on the little cores
+// =====================================================================================================
+// EE2 built its blocks on builder threads on the little cluster while the EE ran. The old EE compiler
+// decodes one block start to end with one register allocation, so a block cannot be cut into
+// portions; instead builders build the blocks the EE is about to reach — the static successors of
+// every block compiled (branch target, fall-through, side exits), up to three steps ahead — so the
+// EE finds them built instead of stopping to compile.
+//
+// One compile at a time: s_recCompileMutex (recursive — recClear and recResetRaw also run inside a
+// compile). The EE takes it on a miss, recClear, recResetRaw and a fastmem backpatch take it, and a
+// builder takes it per block. The compiler decodes out of its own per-thread word (RecInsnCode.h),
+// never cpuRegs.code. A builder's block becomes reachable only when complete (NewQuiet, then
+// recGarlandAfterCompile publishes its links and its recLUT entry).
+//
+// A builder declines what only the EE thread may compile: the ELF entry and EELOAD hook points, the
+// boot before the ELF, pcs with dynamic patches active, anything outside main RAM, and
+// anything near a full code cache. Blocks with COP2 macro ops build too: their compile shares
+// microVU0's compile state with VU0 micro compiles, so mVUcompile for VU0 takes the same lock
+// (garlandoff bit 1 leaves them to the EE thread instead). Builders sleep in the OS between jobs (a spinning one holds a
+// little core GS back needs) and run at nice 10.
+//
+// debug.armsx2.garland / DEBUG_ARMSX2_GARLAND: 0 off, 1 (default) on the little cluster (only where it
+// has 3+ cores; elsewhere off), 2 on and unpinned (the PC polygon, whose cores are all alike).
+
+static std::recursive_mutex s_recCompileMutex;
+
+std::recursive_mutex& recEeCompileMutex()
+{
+	return s_recCompileMutex;
+}
+
+namespace
+{
+	struct GarlandJob
+	{
+		u32 pc;
+		u8 depth;
+	};
+
+	constexpr u8 kGarlandDepth = 3;
+	constexpr size_t kGarlandQueueMax = 512;
+
+	std::mutex s_garlandMu;
+	std::condition_variable s_garlandCv;
+	std::deque<GarlandJob> s_garlandQueue;
+	std::unordered_set<u32> s_garlandQueued; // pcs queued since the last reset, so none twice
+	std::thread s_garlandThread;
+	bool s_garlandStop = false;
+	thread_local u8 t_garlandDepth = 0;
+
+	std::atomic<u32> s_garlandBuilt{0}, s_garlandDeclined{0}, s_garlandFound{0}, s_garlandMisses{0}, s_garlandStale{0};
+} // namespace
+
+static int recGarlandMode()
+{
+	static const int s_mode = [] {
+		if (const char* e = std::getenv("DEBUG_ARMSX2_GARLAND"))
+			return std::atoi(e);
+#if defined(__ANDROID__)
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.garland", v) > 0)
+			return std::atoi(v);
+#endif
+		return 1; // on where there is a little cluster of three or more
+	}();
+	// 1 needs a little cluster of three or more; without one there is no builder.
+	static const int s_effective = (s_mode == 1 && !GSLittleStage::BuilderMask()) ? 0 : s_mode;
+	return s_effective;
+}
+
+// DEBUG_ARMSX2_GARLANDOFF / debug.armsx2.garlandoff, bits: 1 = leave blocks with COP2 to the EE thread;
+// 2 = (test aid) blocks do not end at other blocks' starts — the garland is then exact, frame hashes
+// with and without it match (a builder's block start would otherwise move the EE's block ends).
+static u32 recGarlandOff()
+{
+	static const u32 s_off = [] {
+		if (const char* e = std::getenv("DEBUG_ARMSX2_GARLANDOFF"))
+			return static_cast<u32>(std::strtoul(e, nullptr, 0));
+#if defined(__ANDROID__)
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.garlandoff", v) > 0)
+			return static_cast<u32>(std::strtoul(v, nullptr, 0));
+#endif
+		return 0u;
+	}();
+	return s_off;
+}
+
+// Under s_recCompileMutex: may a builder compile `startpc` now?
+static bool recGarlandCanBuild(u32 startpc)
+{
+	if (eeRecNeedsReset || recPtr + _256kb >= recPtrEnd || s_coldPtr + _64kb >= s_coldPtrEnd)
+		return false;
+	if (HWADDR(startpc) >= Ps2MemSize::ExposedRam || (startpc & 3))
+		return false;
+	if (!VMManager::Internal::HasBootedELF() || VMManager::Internal::IsFastBootInProgress())
+		return false;
+	if (HWADDR(startpc) == VMManager::Internal::GetCurrentELFEntryPoint() ||
+		(g_eeloadMain && HWADDR(startpc) == HWADDR(g_eeloadMain)) ||
+		(g_eeloadExec && HWADDR(startpc) == HWADDR(g_eeloadExec)))
+		return false;
+	if (EmuConfig.EnablePatches && Patch::HasDynamicPatches())
+		return false;
+	if (!(recGarlandOff() & 1))
+		return GETBLOCK(startpc)->GetFnptr() == (uptr)JITCompile;
+	if (GETBLOCK(startpc)->GetFnptr() != (uptr)JITCompile)
+		return false;
+
+	// No COP2 up to the end of the page (the block cannot run past it).
+	const u32 page_end = (startpc | 0xfff) + 1;
+	for (u32 a = startpc; a < page_end; a += 4)
+	{
+		const u32 op = memRead32(a) >> 26;
+		if (op == 022 || op == 066 || op == 076) // COP2, LQC2, SQC2
+			return false;
+	}
+	return true;
+}
+
+static void recGarlandThread(u64 mask)
+{
+	Threading::SetNameOfCurrentThread("EE Builder");
+#if defined(__ANDROID__) || defined(__linux__)
+	if (mask)
+	{
+		cpu_set_t set;
+		CPU_ZERO(&set);
+		for (int c = 0; c < 64; c++)
+			if (mask & (u64{1} << c))
+				CPU_SET(c, &set);
+		sched_setaffinity(0, sizeof(set), &set);
+	}
+	setpriority(PRIO_PROCESS, 0, 10);
+#endif
+	for (;;)
+	{
+		GarlandJob job;
+		{
+			std::unique_lock<std::mutex> lk(s_garlandMu);
+			s_garlandCv.wait(lk, [] { return s_garlandStop || !s_garlandQueue.empty(); });
+			if (s_garlandStop)
+				return;
+			job = s_garlandQueue.front();
+			s_garlandQueue.pop_front();
+		}
+		std::lock_guard<std::recursive_mutex> lock(s_recCompileMutex);
+		if (!recGarlandCanBuild(job.pc))
+		{
+			s_garlandDeclined.fetch_add(1, std::memory_order_relaxed);
+			continue;
+		}
+		t_recBuilder = true;
+		t_garlandDepth = job.depth;
+		recRecompileBody(job.pc);
+		t_recBuilder = false;
+		s_garlandBuilt.fetch_add(1, std::memory_order_relaxed);
+	}
+}
+
+static void recGarlandPush(u32 pc, u8 depth)
+{
+	if (pc == static_cast<u32>(-1) || HWADDR(pc) >= Ps2MemSize::ExposedRam || (pc & 3))
+		return;
+	std::lock_guard<std::mutex> lk(s_garlandMu);
+	if (s_garlandStop || s_garlandQueue.size() >= kGarlandQueueMax || !s_garlandQueued.insert(pc).second)
+		return;
+	s_garlandQueue.push_back({pc, depth});
+	if (!s_garlandThread.joinable())
+	{
+		const u64 mask = recGarlandMode() == 1 ? GSLittleStage::BuilderMask() : 0;
+		s_garlandThread = std::thread(recGarlandThread, mask);
+	}
+	s_garlandCv.notify_one();
+}
+
+// DEBUG_ARMSX2_BLOCKLOG=<file> (a test aid): one line per compiled block — what was built, for diffing two runs.
+static void recBlockLog(u32 startpc)
+{
+	static std::FILE* const s_f = [] {
+		const char* p = std::getenv("DEBUG_ARMSX2_BLOCKLOG");
+		return p ? std::fopen(p, "w") : nullptr;
+	}();
+	if (!s_f)
+		return;
+	u32 h = 2166136261u; // FNV-1a of the emitted code's length and the guest words it covers
+	for (u32 a = startpc; a < startpc + s_pCurBlockEx->size * 4; a += 4)
+		h = (h ^ memRead32(a)) * 16777619u;
+	std::fprintf(s_f, "%08x end=%08x n=%u cont=%d merge=%d hostsize=%u builder=%d manual=%d words=%08x\n", startpc, s_nEndBlock,
+		s_pCurBlockEx->size, s_numContSites, s_numSkipSites, s_pCurBlockEx->x86size, t_recBuilder ? 1 : 0, s_blockManual ? 1 : 0, h);
+	std::fflush(s_f);
+}
+
+static void recGarlandAfterCompile(u32 startpc, uptr fnptr)
+{
+	recBlockLog(startpc);
+	if (t_recBuilder)
+	{
+		// Built from the words still in memory? Else (written while it was being built) drop it.
+		bool stale = false;
+		for (u32 k = 0; k < s_pCurBlockEx->size && k < t_builderWords.size(); k++)
+			stale |= memRead32(startpc + k * 4) != t_builderWords[k];
+		if (stale)
+		{
+			const u32 size = s_pCurBlockEx->size;
+			s_pCurBlock = nullptr;
+			s_pCurBlockEx = nullptr;
+			recClear(startpc, size);
+			s_garlandStale.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		// Complete: now reachable from the links waiting on it and from the recLUT.
+		recBlocks.PatchWaitingLinks(HWADDR(startpc), fnptr);
+		std::atomic_thread_fence(std::memory_order_release);
+		s_pCurBlock->SetFnptr(fnptr);
+	}
+	if (!recGarlandMode())
+		return;
+	const u8 depth = t_recBuilder ? static_cast<u8>(t_garlandDepth + 1) : 1;
+	if (depth > kGarlandDepth)
+		return;
+	recGarlandPush(s_branchTo, depth);
+	// The fall-through, unless the block ends in a jump that never comes back to it.
+	const u32 last = memRead32(s_nEndBlock - 8);
+	const bool jump = (last >> 26) == 2 || ((last >> 26) == 0 && (last & 0x3f) == 8); // J, JR
+	if (!jump)
+		recGarlandPush(s_nEndBlock, depth);
+	for (int i = 0; i < s_numSideExits; i++)
+		recGarlandPush(s_sideExits[i].branchTo, depth);
+}
+
+// The queue goes with the code cache (recResetRaw, under s_recCompileMutex: no builder is compiling).
+static void recGarlandForget()
+{
+	std::lock_guard<std::mutex> lk(s_garlandMu);
+	s_garlandQueue.clear();
+	s_garlandQueued.clear();
+}
+
+static void recGarlandStop()
+{
+	{
+		std::lock_guard<std::mutex> lk(s_garlandMu);
+		s_garlandStop = true;
+		s_garlandQueue.clear();
+		s_garlandQueued.clear();
+	}
+	s_garlandCv.notify_all();
+	if (s_garlandThread.joinable())
+		s_garlandThread.join();
+	if (s_garlandMisses.load())
+		Console.WriteLn("EE garland: built %u, declined %u, stale dropped %u, EE found built %u, EE compiled %u",
+			s_garlandBuilt.load(), s_garlandDeclined.load(), s_garlandStale.load(), s_garlandFound.load(), s_garlandMisses.load());
+	if (s_skipMerged.load())
+		Console.WriteLn("EE jump merge: %u jumps merged", s_skipMerged.load());
+	std::lock_guard<std::mutex> lk(s_garlandMu);
+	s_garlandStop = false;
+}
+
+// The EE's miss: compile `startpc` unless a builder already has.
+static void recRecompile(const u32 startpc)
+{
+	std::lock_guard<std::recursive_mutex> lock(s_recCompileMutex);
+	const uptr fn = GETBLOCK(startpc)->GetFnptr();
+	if (fn != (uptr)JITCompile && fn != (uptr)UnmappedRecLUTPage)
+	{
+		s_garlandFound.fetch_add(1, std::memory_order_relaxed);
+		return; // built meanwhile: the dispatcher re-reads the recLUT
+	}
+	s_garlandMisses.fetch_add(1, std::memory_order_relaxed);
+	recRecompileBody(startpc);
 }
 
 // =====================================================================================================
@@ -5657,6 +6130,8 @@ StartRecomp:
 
 u8* recBeginThunk()
 {
+	// Held until recEndThunk: the thunk is emitted at recPtr, which a garland builder also emits at.
+	recEeCompileMutex().lock();
 	// Check for recompiler cache overflow
 	if (recPtr >= recPtrEnd)
 		eeRecNeedsReset = true;
@@ -5675,7 +6150,9 @@ u8* recEndThunk()
 {
 	recPtr = armEndBlock();
 	pxAssert(recPtr < SysMemory::GetEERecEnd());
-	return recPtr;
+	u8* const end = recPtr;
+	recEeCompileMutex().unlock();
+	return end;
 }
 
 // =====================================================================================================

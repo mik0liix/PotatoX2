@@ -7,6 +7,7 @@
 #include "Config.h"
 #include "vtlb.h"
 #include "common/Console.h"
+#include "arm64/RecInsnCode.h" // compile-time decode reads the per-thread word (garland)
 
 namespace a64 = vixl::aarch64;
 
@@ -25,6 +26,9 @@ namespace Interp = R5900::Interpreter::OpcodeImpl;
 //// J
 void recJ()
 {
+	// The jump merge: the block goes on at the target (the scan made this J a merge site).
+	if (::recJumpMergeTry(pc - 4))
+		return;
 	u32 newpc = (_InstrucTarget_ << 2) + (pc & 0xf0000000);
 	recompileNextInstruction(true, false);
 	if (EmuConfig.Gamefixes.GoemonTlbHack)

@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <mutex>
 #include "Config.h"
 #include "R5900.h"
 #include "R5900OpcodeTables.h"
@@ -669,7 +670,7 @@ void recEeIssueForkRestored();
 		/* Delete destination register's const/alloc state before interpreter call. \
 		 * The interpreter writes directly to cpuRegs, making any cached const or \
 		 * allocated register stale. SPECIAL ops (Rd), loads/COP (Rt). */ \
-		const u32 _op = cpuRegs.code >> 26; \
+		const u32 _op = R5900_INSN_CODE >> 26; \
 		const int _dest = (_op == 0 || _op == 0x1C) ? _Rd_ : _Rt_; \
 		if (_dest > 0) \
 			_deleteEEreg(_dest, 1); \
@@ -738,6 +739,9 @@ void LoadBranchState();
 // where each restores its snapshot, compiles the taken-path delay slot, and
 // emits the normal flush + event-check + linked-B tail.
 bool recSuperblockIsContSite(u32 branch_pc);
+// The jump merge (iR5900-arm64.cpp): at a J / `b` the scan made a merge site, compile its delay
+// slot and go on at the target; false: the jump ends the block as usual.
+bool recJumpMergeTry(u32 jpc);
 vixl::aarch64::Label* recSuperblockAddSideExit(u32 branch_target, bool need_delay_slot);
 
 // B.cond to an island whose body is emitted in the cold arena at block end.
@@ -933,6 +937,8 @@ void cop2VfCacheFlush();                              // emit dirty writebacks +
 Cop2VfCacheState cop2VfCacheGetState();               // fork-tail peek support
 void cop2VfCacheSetState(const Cop2VfCacheState&);
 bool cop2OpPreservesVfCache(u32 code);                // classifier for recompileNextInstruction
+// One EE (and VU0) compile at a time: the EE thread and the garland builders (iR5900-arm64.cpp).
+std::recursive_mutex& recEeCompileMutex();
 u32 cop2OffBits();                                    // debug.armsx2.cop2off / DEBUG_ARMSX2_COP2OFF
 bool cop2WideCache();                                 // the cache rides through plain EE ops (cop2off & 1 off)
 bool cop2IsVfCacheReg(int hostreg);                   // q16-q20 under the wide cache, q21-q24 under the flag lanes (the NEON allocator skips them)

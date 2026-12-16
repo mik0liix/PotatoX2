@@ -254,19 +254,26 @@ struct tlbs
 
 #define _PC_       cpuRegs.pc       // The next PC to be executed - only used in this header and R3000A.h
 
-#define _Funct_          ((cpuRegs.code      ) & 0x3F)  // The funct part of the instruction register
-#define _Rd_             ((cpuRegs.code >> 11) & 0x1F)  // The rd part of the instruction register
-#define _Rt_             ((cpuRegs.code >> 16) & 0x1F)  // The rt part of the instruction register
-#define _Rs_             ((cpuRegs.code >> 21) & 0x1F)  // The rs part of the instruction register
-#define _Sa_             ((cpuRegs.code >>  6) & 0x1F)  // The sa part of the instruction register
-#define _Im_             ((u16)cpuRegs.code) // The immediate part of the instruction register
-#define _InstrucTarget_  (cpuRegs.code & 0x03ffffff)    // The target part of the instruction register
+// The instruction word the field macros below read. The interpreter's is cpuRegs.code; the arm64
+// EE recompiler reads its own per-thread copy (arm64/RecInsnCode.h), so a compile on another
+// thread never touches the word the interpreter is executing.
+#ifndef R5900_INSN_CODE
+#define R5900_INSN_CODE cpuRegs.code
+#endif
 
-#define _Imm_	((s16)cpuRegs.code) // sign-extended immediate
-#define _ImmU_	(cpuRegs.code&0xffff) // zero-extended immediate
-#define _ImmSB_	(cpuRegs.code&0x8000) // gets the sign-bit of the immediate value
+#define _Funct_          ((R5900_INSN_CODE      ) & 0x3F)  // The funct part of the instruction register
+#define _Rd_             ((R5900_INSN_CODE >> 11) & 0x1F)  // The rd part of the instruction register
+#define _Rt_             ((R5900_INSN_CODE >> 16) & 0x1F)  // The rt part of the instruction register
+#define _Rs_             ((R5900_INSN_CODE >> 21) & 0x1F)  // The rs part of the instruction register
+#define _Sa_             ((R5900_INSN_CODE >>  6) & 0x1F)  // The sa part of the instruction register
+#define _Im_             ((u16)R5900_INSN_CODE) // The immediate part of the instruction register
+#define _InstrucTarget_  (R5900_INSN_CODE & 0x03ffffff)    // The target part of the instruction register
 
-#define _Opcode_ (cpuRegs.code >> 26 )
+#define _Imm_	((s16)R5900_INSN_CODE) // sign-extended immediate
+#define _ImmU_	(R5900_INSN_CODE&0xffff) // zero-extended immediate
+#define _ImmSB_	(R5900_INSN_CODE&0x8000) // gets the sign-bit of the immediate value
+
+#define _Opcode_ (R5900_INSN_CODE >> 26 )
 
 #define _JumpTarget_     ((_InstrucTarget_ << 2) + (_PC_ & 0xf0000000))   // Calculates the target during a jump instruction
 #define _BranchTarget_   (((s32)(s16)_Im_ * 4) + _PC_)                 // Calculates the target during a branch instruction

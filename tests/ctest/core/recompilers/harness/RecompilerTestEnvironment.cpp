@@ -23,6 +23,8 @@
 #include <cstdio>
 #include <cstdlib>
 
+void recEeSetJumpMergeForTests(int on); // iR5900-arm64.cpp
+
 extern s32 psxNextDeltaCounter;
 extern u64 psxNextStartCounter;
 extern s32 nextDeltaCounter;
@@ -125,6 +127,8 @@ ScopedFpEnv::~ScopedFpEnv()
 
 bool RecompilerTestEnvironment::Initialize()
 {
+	// The suite pins the unmerged block shapes; the jump-merge tests turn the merge on themselves.
+	::recEeSetJumpMergeForTests(0);
 	if (s_ready)
 		return true;
 

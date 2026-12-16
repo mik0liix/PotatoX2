@@ -8,6 +8,7 @@
 #endif
 #include "Memory.h"
 #include "DebugTools/Debug.h"
+#include "arm64/RecInsnCode.h" // compile-time decode reads the per-thread word (garland)
 
 // Exact mode of COP2FlagHackPass (set by the recompiler around Run): every status write is kept, so the sticky bits
 // are exact, and only what is exact to drop is dropped -- MAC writes no reader can see (MAC is a plain overwrite) and
@@ -33,7 +34,7 @@ void __fi AnalysisPass::ForEachInstruction(u32 start, u32 end, EEINST* inst_cach
 	EEINST* eeinst = inst_cache;
 	for (u32 apc = start; apc < end; apc += 4, eeinst++)
 	{
-		cpuRegs.code = memRead32(apc);
+		R5900_INSN_CODE = memRead32(apc);
 		if (!func(apc, eeinst))
 			break;
 	}
@@ -127,14 +128,14 @@ void COP2FlagHackPass::Run(u32 start, u32 end, EEINST* inst_cache)
 			}
 		}
 
-		if (((cpuRegs.code >> 25 & 1) == 1) && ((cpuRegs.code >> 2 & 15) == 14))
+		if (((R5900_INSN_CODE >> 25 & 1) == 1) && ((R5900_INSN_CODE >> 2 & 15) == 14))
 		{
 			// VCALLMS, everything needs to be up to date
 			CommitAllFlags();
 		}
 
 		// 1 - status, 2 - mac, 3 - clip
-		const int flags = cop2flags(cpuRegs.code);
+		const int flags = cop2flags(R5900_INSN_CODE);
 		if (flags == 0)
 			return true;
 
@@ -149,7 +150,7 @@ void COP2FlagHackPass::Run(u32 start, u32 end, EEINST* inst_cache)
 
 			// If we're still behind the next CFC2 after the sticky bits got cleared, we need to update flags.
 			// Also do this if we're a vsqrt/vrsqrt/vdiv, these update status unconditionally.
-			const u32 sub_opcode = (cpuRegs.code & 3) | ((cpuRegs.code >> 4) & 0x7c);
+			const u32 sub_opcode = (R5900_INSN_CODE & 3) | ((R5900_INSN_CODE >> 4) & 0x7c);
 			if (g_cop2FlagPassExact || apc < m_cfc2_pc || (_Rs_ >= 020 && _Funct_ >= 074 && sub_opcode >= 070 && sub_opcode <= 072))
 				inst->info |= EEINST_COP2_STATUS_FLAG;
 
@@ -239,7 +240,7 @@ void COP2MicroFinishPass::Run(u32 start, u32 end, EEINST* inst_cache)
 	// First pass through the block to find out if it's interlocked or not. If it is, we need to use tighter
 	// synchronization on all COP2 instructions, otherwise Crash Twinsanity breaks.
 	ForEachInstruction(start, end, inst_cache, [&block_interlocked](u32 apc, EEINST* inst) {
-		if (_Opcode_ == 022 && (_Rs_ == 001 || _Rs_ == 002 || _Rs_ == 005 || _Rs_ == 006) && cpuRegs.code & 1)
+		if (_Opcode_ == 022 && (_Rs_ == 001 || _Rs_ == 002 || _Rs_ == 005 || _Rs_ == 006) && R5900_INSN_CODE & 1)
 		{
 			block_interlocked = true;
 			return false;
@@ -269,7 +270,7 @@ void COP2MicroFinishPass::Run(u32 start, u32 end, EEINST* inst_cache)
 		// chain, so that we can preserve the cached registers and not need to reload them.
 		//
 		const bool is_lqc_sqc = (_Opcode_ == 066 || _Opcode_ == 076);
-		const bool is_non_interlocked_move = (_Opcode_ == 022 && _Rs_ < 020 && ((cpuRegs.code & 1) == 0));
+		const bool is_non_interlocked_move = (_Opcode_ == 022 && _Rs_ < 020 && ((R5900_INSN_CODE & 1) == 0));
 		// Moving zero to the VU registers, so likely removing a loop/lock.
 		const bool likely_clear = _Opcode_ == 022 && _Rs_ < 020 && _Rs_ > 004 && _Rt_ == 000;
 		if ((needs_vu0_sync && (is_lqc_sqc || is_non_interlocked_move)) || likely_clear)

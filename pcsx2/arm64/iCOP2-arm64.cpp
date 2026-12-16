@@ -20,6 +20,7 @@
 #include <sys/system_properties.h>
 #include <cstdlib>
 #endif
+#include "arm64/RecInsnCode.h" // compile-time decode reads the per-thread word (garland)
 
 namespace a64 = vixl::aarch64;
 
@@ -36,18 +37,18 @@ namespace a64 = vixl::aarch64;
 #define _Fs_cop2  _Rd_
 #define _Fd_cop2  _Sa_
 
-#define _X_cop2  ((cpuRegs.code >> 24) & 0x1)
-#define _Y_cop2  ((cpuRegs.code >> 23) & 0x1)
-#define _Z_cop2  ((cpuRegs.code >> 22) & 0x1)
-#define _W_cop2  ((cpuRegs.code >> 21) & 0x1)
-#define _XYZW_cop2 ((cpuRegs.code >> 21) & 0xF)
+#define _X_cop2  ((R5900_INSN_CODE >> 24) & 0x1)
+#define _Y_cop2  ((R5900_INSN_CODE >> 23) & 0x1)
+#define _Z_cop2  ((R5900_INSN_CODE >> 22) & 0x1)
+#define _W_cop2  ((R5900_INSN_CODE >> 21) & 0x1)
+#define _XYZW_cop2 ((R5900_INSN_CODE >> 21) & 0xF)
 
 // Broadcast field for bc variants (bits 1-0 of function code)
-#define _bc_cop2 (cpuRegs.code & 0x3)
+#define _bc_cop2 (R5900_INSN_CODE & 0x3)
 
 // Fsf/Ftf fields for scalar source selection
-#define _Fsf_cop2 ((cpuRegs.code >> 21) & 0x3)
-#define _Ftf_cop2 ((cpuRegs.code >> 23) & 0x3)
+#define _Fsf_cop2 ((R5900_INSN_CODE >> 21) & 0x3)
+#define _Ftf_cop2 ((R5900_INSN_CODE >> 23) & 0x3)
 
 // ========================================================================
 //  NEON scratch register assignments for COP2
@@ -1990,7 +1991,7 @@ namespace OpcodeImpl {
 // GPR<->memory round-trips these seams forced).
 void recCOP2_QMFC2()
 {
-	cop2EmitConditionalSync(cpuRegs.code & 1, _vu0FinishMicro);
+	cop2EmitConditionalSync(R5900_INSN_CODE & 1, _vu0FinishMicro);
 
 	if (_Rt_ == 0) return;
 
@@ -2032,7 +2033,7 @@ void recCOP2_QMFC2()
 // unconditional alloc grew several UYA physics blocks up to +120 B.
 void recCOP2_QMTC2()
 {
-	cop2EmitConditionalSync(cpuRegs.code & 1, _vu0WaitMicro);
+	cop2EmitConditionalSync(R5900_INSN_CODE & 1, _vu0WaitMicro);
 
 	if (_Rd_ == 0) return; // VF[0] is read-only
 
@@ -2073,7 +2074,7 @@ void recCOP2_QMTC2()
 // write needs an explicit per-register flush.
 void recCOP2_CFC2()
 {
-	cop2EmitConditionalSync(cpuRegs.code & 1, _vu0FinishMicro);
+	cop2EmitConditionalSync(R5900_INSN_CODE & 1, _vu0FinishMicro);
 
 	if (_Rt_ == 0) return;
 
@@ -2126,7 +2127,7 @@ void recCOP2_CTC2()
 		// vi00 is hardwired read-only, so there is nothing to write — but the
 		// interlock still applies. Matches x86, which returns after
 		// COP2_Interlock(1) and therefore skips the non-interlock sync below.
-		if (cpuRegs.code & 1)
+		if (R5900_INSN_CODE & 1)
 			cop2EmitConditionalSync(true, _vu0WaitMicro);
 		return;
 	}
@@ -2143,7 +2144,7 @@ void recCOP2_CTC2()
 	// block-wide flush — the body reads rt coherently via _eeMoveGPRtoR
 	// (const/scalar/quad/pin aware) and writes only VU0 state; its raw w1/w2/
 	// w3/w9 scratch is outside the EE allocator pool by the GE-M2 carve-out.
-	cop2EmitConditionalSync(cpuRegs.code & 1, _vu0WaitMicro);
+	cop2EmitConditionalSync(R5900_INSN_CODE & 1, _vu0WaitMicro);
 
 	// Read-only registers — the sync above is the whole effect; no write. (x86
 	// likewise falls through to its switch and breaks, after the sync.)

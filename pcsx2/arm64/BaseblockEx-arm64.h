@@ -260,12 +260,25 @@ public:
 	// so links and later invalidations use the current code address.
 	BASEBLOCKEX* New(u32 startpc, uptr fnptr)
 	{
+		BASEBLOCKEX* const block = NewQuiet(startpc, fnptr);
+		PatchWaitingLinks(startpc, fnptr);
+		return block;
+	}
+
+	// New() without repointing the links waiting on this PC: a block built on a garland builder
+	// while the EE runs must not be reachable before its code is complete. PatchWaitingLinks()
+	// then publishes it, once the code is finished and flushed.
+	BASEBLOCKEX* NewQuiet(u32 startpc, uptr fnptr)
+	{
 		// Published for Link() to stamp onto the sites this block emits.
 		emitting_startpc = startpc;
 		emitting_fnptr = fnptr;
 
-		BASEBLOCKEX* const block = blocks.UpdateOrInsert(startpc, fnptr);
+		return blocks.UpdateOrInsert(startpc, fnptr);
+	}
 
+	void PatchWaitingLinks(u32 startpc, uptr fnptr)
+	{
 		// Repoint the links waiting on this PC at the new code, dropping any
 		// left behind by a block that has since been removed or recompiled.
 		// Those sites are unreachable code; patching them is pure waste, and
@@ -292,7 +305,6 @@ public:
 		}
 
 		FlushPatchedSites(patched, npatched);
-		return block;
 	}
 
 	Position AtOrBefore(u32 startpc) const

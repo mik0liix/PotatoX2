@@ -22,6 +22,7 @@ bool cop2FlagPassOn(); // iCOP2-arm64.cpp
 #include "SaveState.h"
 #include "VU1Trace.h"
 #include "vu_capture.h"
+#include "arm64/RecInsnCode.h" // macro-mode decode (_cX..) reads the per-thread word (garland)
 
 // Program-cache telemetry. Uncomment and rebuild to enable; off in
 // shipped builds. Same pattern as mVUlogProg / mVUprofileProg in microVU.h.
@@ -2653,7 +2654,7 @@ void mVUmacroSetupCOP2State(int mode, u32 eeinstInfo)
 	microVU0.regAlloc->reset(true);
 	microVU0.cop2 = 1;
 	microVU0.prog.IRinfo.curPC = 0;
-	microVU0.code = cpuRegs.code;
+	microVU0.code = R5900_INSN_CODE;
 	std::memset(&microVU0.prog.IRinfo.info[0], 0, sizeof(microVU0.prog.IRinfo.info[0]));
 
 	if ((mode & 0x08) && (!cop2FlagPassOn() || (eeinstInfo & EEINST_COP2_CLIP_FLAG)))

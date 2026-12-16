@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <bit>
+#include "arm64/RecInsnCode.h" // compile-time decode reads the per-thread word (garland)
 
 namespace a64 = vixl::aarch64;
 
@@ -184,7 +185,7 @@ bool recShiftPairLead()
 		return false;
 #endif
 	ShiftPairField f;
-	if (!shiftPairField(cpuRegs.code, second, &f))
+	if (!shiftPairField(R5900_INSN_CODE, second, &f))
 		return false;
 
 	const bool andi = _Opcode_ == 0x0c;
