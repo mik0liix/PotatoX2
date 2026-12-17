@@ -1266,12 +1266,14 @@ static vuaot::MvuEmitEnv mVUbuildEmitEnv(microVU& mVU)
 	e.offNeonBackup = static_cast<s32>(reinterpret_cast<const u8*>(&mVU.neonBackup[0][0]) - base);
 	e.xgkickFn = reinterpret_cast<const void*>(&mVU_XGKICK_);
 	e.vifTop = &mVU.getVifRegs().top;
+	e.vuState = &mVU.regs();
 	e.vifItop = &mVU.getVifRegs().itop;
 	e.clampOverflow = CHECK_VU_OVERFLOW(mVU.index);
 	e.clampExtra = CHECK_VU_EXTRA_OVERFLOW(mVU.index);
 	e.clampSign = CHECK_VU_SIGN_OVERFLOW(mVU.index);
 	e.clampExact = CHECK_VU_EXACT(mVU.index);
 	e.softwareFlush = mVUneedsSoftwareFlush(mVU);
+	e.roundZero = (isVU0 ? EmuConfig.Cpu.VU0FPCR : EmuConfig.Cpu.VU1FPCR).GetRoundMode() == FPRoundMode::ChopZero;
 	e.xgkickHack = CHECK_XGKICKHACK;
 	e.ibitHack = EmuConfig.Gamefixes.IbitHack;
 	e.overflowHack = CHECK_VUOVERFLOWHACK;

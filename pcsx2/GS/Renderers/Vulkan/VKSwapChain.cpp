@@ -23,6 +23,13 @@
 
 // Bench telemetry: the image count of the last swap chain made (PerformanceMetrics, ARMSX2PERF).
 std::atomic<int> g_bench_vk_images{0};
+// Bench telemetry: the present mode of the last swap chain made (VkPresentModeKHR; ARMSX2PERF pmode).
+std::atomic<int> g_bench_vk_pmode{-1};
+// Mailbox with 3 images unless the menu's FIFO switch (EmuCore/GS/DisableMailboxPresentation) or debug.armsx2.vkpmode /
+// vkimages say otherwise (2026-12-16 user decision: FIFO slows the weak phones this fork is for, the Helio G80 friend's
+// phone fell from 48 to 39 vps with FIFO forced; it stays a choice for phones faster than their screen).
+std::atomic<int> g_vk_auto_images{3}; // the image count when debug.armsx2.vkimages is unset
+std::atomic<int> g_vk_auto_pmode{1}; // the present mode when debug.armsx2.vkpmode is unset, as it spells it: 1 mailbox, 2 fifo
 
 #if defined(VK_USE_PLATFORM_XLIB_KHR)
 #include <X11/Xlib.h>
@@ -729,6 +736,34 @@ bool VKSwapChain::SelectPresentMode(VkSurfaceKHR surface, GSVSyncMode* vsync_mod
 			jNO_DEFAULT
 	}
 
+#if defined(__ANDROID__)
+	// Bench (debug.armsx2.vkpmode): force a present mode, if the surface has it -- 1 mailbox, 2 fifo, 3 fifo relaxed.
+	// Mailbox keeps only the newest image per refresh, so frames finished in a burst are made and never shown.
+	{
+		// Unset: the menu's choice, FIFO if its switch is on, else Mailbox (g_vk_auto_pmode). 1-3 force a mode;
+		// 0 = the app's own choice.
+		char value[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.vkpmode", value) <= 0)
+		{
+			value[0] = GSConfig.DisableMailboxPresentation ? '2' : static_cast<char>('0' + g_vk_auto_pmode.load(std::memory_order_relaxed));
+			value[1] = 0;
+			if (GSConfig.LsfgEnabled)
+				value[0] = '0'; // frame generation needs FIFO (above)
+		}
+		if (value[0] >= '1' && value[0] <= '3')
+		{
+			static constexpr VkPresentModeKHR modes[] = {VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_FIFO_KHR,
+				VK_PRESENT_MODE_FIFO_RELAXED_KHR};
+			const VkPresentModeKHR want = modes[value[0] - '1'];
+			if (CheckForMode(want))
+			{
+				*present_mode = want;
+				*vsync_mode = (want == VK_PRESENT_MODE_MAILBOX_KHR) ? GSVSyncMode::Mailbox : GSVSyncMode::FIFO;
+			}
+		}
+	}
+#endif
+
 	return true;
 }
 
@@ -830,8 +865,11 @@ bool VKSwapChain::CreateSwapChain()
 	// Bench switch: adb shell setprop debug.armsx2.vkimages <2-4> asks for that many images (still within the
 	// surface's limits). GSDeviceVK rebuilds the swap chain when the property changes.
 	{
+		// 3 by default (g_vk_auto_images); 0 = the app's own count.
 		char value[PROP_VALUE_MAX] = {};
-		if (__system_property_get("debug.armsx2.vkimages", value) > 0 && value[0] >= '2' && value[0] <= '4')
+		if (__system_property_get("debug.armsx2.vkimages", value) <= 0)
+			value[0] = static_cast<char>('0' + g_vk_auto_images.load(std::memory_order_relaxed)), value[1] = 0;
+		if (value[0] >= '2' && value[0] <= '4')
 			desired_image_count = static_cast<u32>(value[0] - '0');
 	}
 #endif
@@ -840,6 +878,7 @@ bool VKSwapChain::CreateSwapChain()
 		desired_image_count, surface_capabilities.minImageCount,
 		(surface_capabilities.maxImageCount == 0) ? std::numeric_limits<u32>::max() : surface_capabilities.maxImageCount);
 	g_bench_vk_images.store(static_cast<int>(image_count), std::memory_order_relaxed);
+	g_bench_vk_pmode.store(static_cast<int>(m_present_mode), std::memory_order_relaxed);
 	Console.WriteLn("VK: swap chain with %u images (min %u, max %u), present mode %s", image_count,
 		surface_capabilities.minImageCount, surface_capabilities.maxImageCount, PresentModeToString(m_present_mode));
 

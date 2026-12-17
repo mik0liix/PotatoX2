@@ -4,6 +4,7 @@
 #include "common/Threading.h"
 #include "common/Assertions.h"
 #include "common/HostSys.h"
+#include "common/WaitMap.h"
 
 #ifdef _WIN32
 #include "common/RedtapeWindows.h"
@@ -44,6 +45,7 @@ bool Threading::WorkSema::CheckForWork()
 
 void Threading::WorkSema::WaitForWork()
 {
+	WAITMAP_SCOPE();
 	// State change:
 	// SLEEPING, SPINNING: This is the worker thread and it's clearly not asleep or spinning, so these states should be impossible
 	// RUNNING_0: Change state to SLEEPING, wake up thread if WAITING_EMPTY
@@ -64,6 +66,7 @@ void Threading::WorkSema::WaitForWork()
 
 void Threading::WorkSema::WaitForWorkWithSpin(u32 spin_ns)
 {
+	WAITMAP_SCOPE();
 	if (spin_ns == 0)
 		spin_ns = SPIN_TIME_NS;
 	s32 value = m_state.load(std::memory_order_relaxed);
@@ -97,6 +100,7 @@ void Threading::WorkSema::WaitForWorkWithSpin(u32 spin_ns)
 
 bool Threading::WorkSema::WaitForEmpty()
 {
+	WAITMAP_SCOPE();
 	s32 value = m_state.load(std::memory_order_acquire);
 	while (true)
 	{
@@ -113,6 +117,7 @@ bool Threading::WorkSema::WaitForEmpty()
 
 bool Threading::WorkSema::WaitForEmptyWithSpin()
 {
+	WAITMAP_SCOPE();
 	s32 value = m_state.load(std::memory_order_acquire);
 	u32 waited = 0;
 	while (true)
@@ -143,6 +148,7 @@ void Threading::WorkSema::Reset()
 
 void Threading::UserspaceSemaphore::WaitWithSpin()
 {
+	WAITMAP_SCOPE();
 	// See header for rationale. The peek-and-CAS spin path is the win — when
 	// the producer is about to Post (within ~50µs), we acquire in user space
 	// and skip the futex syscall entirely.
@@ -199,6 +205,7 @@ void Threading::KernelSemaphore::Post()
 
 void Threading::KernelSemaphore::Wait()
 {
+	WAITMAP_SCOPE();
 #ifdef _WIN32
 	WaitForSingleObject(m_sema, INFINITE);
 #else
@@ -208,6 +215,7 @@ void Threading::KernelSemaphore::Wait()
 
 bool Threading::KernelSemaphore::TimedWait(u32 microseconds)
 {
+	WAITMAP_SCOPE();
 #ifdef _WIN32
 	return WaitForSingleObject(m_sema, (microseconds + 999) / 1000) == WAIT_OBJECT_0;
 #else

@@ -80,7 +80,8 @@ enum GIF_REG_COMPLEX
 	GIF_REG_UVXYZF2 = 0x07,
 	GIF_REG_NOPSTQRGBAXYZ2 = 0x08,
 	GIF_REG_RGBAQXYZF2 = 0x09,
-	GIF_REG_COMPLEX_COUNT = 0x0A,
+	GIF_REG_XYZ2ONLY = 0x0A,
+	GIF_REG_COMPLEX_COUNT = 0x0B,
 };
 
 enum GIF_A_D_REG
@@ -1178,6 +1179,9 @@ struct alignas(32) GIFPath
 		TYPE_NOPSTQRGBAXYZ2,
 		// {RGBAQ, XYZF2}, contiguous or NOP-padded: ST and the latched Q are carried.
 		TYPE_RGBAQXYZF2,
+		// {XYZ2} alone (NREG 1): ST, colour, Q, UV and fog all carried. GoW2's untextured strips and fans,
+		// about 11,600 vertices a vsync that went through the per-qword replay (garland 2, vertices).
+		TYPE_XYZ2ONLY,
 	};
 
 	static_assert(TYPE_STQRGBAXYZF2 - TYPE_STQRGBAXYZF2 == GIF_REG_STQRGBAXYZF2);
@@ -1190,6 +1194,7 @@ struct alignas(32) GIFPath
 	static_assert(TYPE_UVXYZF2 - TYPE_STQRGBAXYZF2 == GIF_REG_UVXYZF2);
 	static_assert(TYPE_NOPSTQRGBAXYZ2 - TYPE_STQRGBAXYZF2 == GIF_REG_NOPSTQRGBAXYZ2);
 	static_assert(TYPE_RGBAQXYZF2 - TYPE_STQRGBAXYZF2 == GIF_REG_RGBAQXYZF2);
+	static_assert(TYPE_XYZ2ONLY - TYPE_STQRGBAXYZF2 == GIF_REG_XYZ2ONLY);
 
 	__forceinline void SetTag(const void* mem)
 	{
@@ -1236,6 +1241,12 @@ struct alignas(32) GIFPath
 				switch (nreg)
 				{
 					case 1:
+						// {XYZ2}: every other field is what the previous writes latched, as for the pairs.
+						if (regs.U32[0] == 0x00000005)
+						{
+							type = TYPE_XYZ2ONLY;
+							layout = {1, 0, 0, 0};
+						}
 						break;
 					case 2:
 						// {STQ, XYZ2}, {UV, XYZ2} and {RGBAQ, XYZ2}. A layout

@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "name": "malisx2 0.6.1 (built-in, cut bef5dfe + pass trim)",
+  "description": "malisx2 0.6.1 cut for the PS2 emulator (bef5dfe) with the render pass trim, carried by this APK and used by default on the Mali GPUs it drives.",
+  "author": "malisx2",
+  "packageVersion": "0.6.1+bef5dfe-trim",
+  "vendor": "malisx2",
+  "driverVersion": "44.1.0",
+  "minApi": 29,
+  "libraryName": "libvulkan_malisx2.so"
+}

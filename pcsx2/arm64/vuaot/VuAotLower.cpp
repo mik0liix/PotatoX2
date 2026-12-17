@@ -14,9 +14,11 @@
 #include "common/Assertions.h"
 #include "arm64/AsmHelpers.h"
 #include "arm64/microVU_Misc-arm64.h"
+#include "arm64/VuOff-arm64.h"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 
 namespace vuaot
@@ -299,6 +301,11 @@ namespace vuaot
 			bool hasLeave2_ = false;
 		public:
 			void SetLiveOut(const LiveSet* live) { liveOut_ = live; }
+			// The clean-value rule (see the clamp analysis) applies in this environment.
+			static bool CleanRule(const LowerEnv& env)
+			{
+				return env.clampOverflow && !env.clampExtra && !env.clampSign && env.roundZero && !(vuOffBits() & 4);
+			}
 			// Whether the node can be lowered at all, without the analysis.
 			static bool CheckShape(const Function& f_, const LowerEnv& env_, std::string& why);
 		private:
@@ -499,8 +506,8 @@ namespace vuaot
 					return; // a region's clamped copy: it outlives the node
 				slotBusy_[s] = 0;
 			}
-			void SlotStore(bool vec, int r, int s);
-			void SlotLoad(bool vec, int r, int s);
+			void SlotStore(bool vec, int r, int s, bool wide = false);
+			void SlotLoad(bool vec, int r, int s, bool wide = false);
 			u32 pos_ = 0;
 
 			// Final value per variable (Leave), for home preference.
@@ -624,6 +631,10 @@ namespace vuaot
 			// folded into it: the later update ORs every pack of the chain into
 			// the sticky bits at once.
 			std::vector<std::pair<std::pair<ValueId, int>, ValueId>> zsOf_; // (result, lane or -1) -> its sign/zero vector
+			// Broadcasts made once per node: ((scalar value, lane or -1), kind) -> its vector, kind 0 / 1
+			// an FMAC's Ft unclamped / clamped, 2 / 3 a CLIP's |w| / -|w| (BcastKey).
+			std::vector<std::pair<std::pair<std::pair<ValueId, int>, int>, ValueId>> bcOf_;
+			std::pair<std::pair<ValueId, int>, int> FmacBcastKey(const Inst& in) const;
 			std::vector<std::pair<const void*, ValueId>> globOf_;            // mVUglob address -> its constant value
 			std::vector<std::pair<u32, ValueId>> fcorConst_;                 // FCOR mask (shifted down) -> its constant value
 			template <typename T, typename K>
@@ -666,7 +677,21 @@ namespace vuaot
 			int ClampE(int src) { return env_.clampSign ? SignClampInto(src) : ClampInto(src); } // clampE operand clamp
 			bool ResultClamp() const { return env_.clampExtra && !env_.clampSign; }              // mVUclamp4
 			void KeepOnly(u32 before, int t);
-			void MemAddr(ValueId addrV, s32 imm, int& base, int& idx); // idx < 0: constant address, offset memOff_
+			// idx < 0: a constant or shared address, offset memOff_
+			void MemAddr(ValueId op, ValueId addrV, s32 imm, int& base, int& idx);
+			// Memory operations of a node whose addresses are one VI value plus constants share a
+			// pointer to the lowest of them (a 64-bit pseudo value), made at the first one; needs
+			// LowerEnv::vuMemMirrored.
+			struct PtrUse
+			{
+				ValueId op;   // the memory operation
+				ValueId ptr;  // its pointer
+				s32 toLow;    // the lowest address minus this operation's own VI value
+				s32 off;      // this operation's address above the lowest, in quadwords
+			};
+			std::vector<PtrUse> ptrUses_;
+			bool IsPtr(ValueId c) const { return cls_[c] == Cls::G && remat_[c] == Remat::None && c >= analysisN_; }
+			void SharePointers();
 			s32 memOff_ = 0;
 			// base + index as one pointer register and an offset
 			void MemPtr(int base, int idx, int& ptr, s32& off)
@@ -694,6 +719,7 @@ namespace vuaot
 			void Opmul(ValueId id);
 			void Fmac2(ValueId id);
 			void ClipBits(ValueId id);
+			void ClipJudge(ValueId id, int fs, int w, int nw);
 			void FlagRead(ValueId id);
 			void Div(ValueId id);
 			void DivFlags(ValueId id);
@@ -736,38 +762,38 @@ namespace vuaot
 			return 0;
 		}
 
-		void Lowerer::SlotStore(bool vec, int r, int s)
+		void Lowerer::SlotStore(bool vec, int r, int s, bool wide)
 		{
 			if (s < kSlots)
 			{
 				if (vec)
 					armAsm->Str(Q(r), SlotMem(s));
 				else
-					armAsm->Str(W(r), SlotMem(s));
+					armAsm->Str(wide ? X(r) : W(r), SlotMem(s));
 				return;
 			}
 			armMoveAddressToReg(a64::x16, s_overflow + (s - kSlots) * 16);
 			if (vec)
 				armAsm->Str(Q(r), a64::MemOperand(a64::x16));
 			else
-				armAsm->Str(W(r), a64::MemOperand(a64::x16));
+				armAsm->Str(wide ? X(r) : W(r), a64::MemOperand(a64::x16));
 		}
 
-		void Lowerer::SlotLoad(bool vec, int r, int s)
+		void Lowerer::SlotLoad(bool vec, int r, int s, bool wide)
 		{
 			if (s < kSlots)
 			{
 				if (vec)
 					armAsm->Ldr(Q(r), SlotMem(s));
 				else
-					armAsm->Ldr(W(r), SlotMem(s));
+					armAsm->Ldr(wide ? X(r) : W(r), SlotMem(s));
 				return;
 			}
 			armMoveAddressToReg(a64::x16, s_overflow + (s - kSlots) * 16);
 			if (vec)
 				armAsm->Ldr(Q(r), a64::MemOperand(a64::x16));
 			else
-				armAsm->Ldr(W(r), a64::MemOperand(a64::x16));
+				armAsm->Ldr(wide ? X(r) : W(r), a64::MemOperand(a64::x16));
 		}
 
 		bool Lowerer::HomeIsMem(u32 v) const
@@ -880,7 +906,7 @@ namespace vuaot
 				if (slot_[c] < 0)
 				{
 					slot_[c] = static_cast<s16>(AllocSlot());
-					SlotStore(cls_[c] == Cls::V, reg_[c], slot_[c]);
+					SlotStore(cls_[c] == Cls::V, reg_[c], slot_[c], IsPtr(c));
 				}
 			}
 			Unbind(c);
@@ -944,7 +970,7 @@ namespace vuaot
 		{
 			if (slot_[c] >= 0)
 			{
-				SlotLoad(cls_[c] == Cls::V, r, slot_[c]);
+				SlotLoad(cls_[c] == Cls::V, r, slot_[c], IsPtr(c));
 				return;
 			}
 			if (remat_[c] == Remat::MemBase)
@@ -1501,6 +1527,24 @@ namespace vuaot
 					out.push_back(c);
 		}
 
+		// The key of an FMAC's broadcast Ft (kinds other than the multiplies, scalar forms), or
+		// value 0 when it has none.
+		std::pair<std::pair<ValueId, int>, int> Lowerer::FmacBcastKey(const Inst& in) const
+		{
+			if (in.op != Op::Fmac || (in.imm & 1))
+				return {{0, 0}, 0};
+			const UpperInst u = DecodeUpper(in.word);
+			if (u.kind == FmacKind::Mul || u.kind == FmacKind::Madd || u.kind == FmacKind::Msub)
+				return {{0, 0}, 0};
+			if (u.form != FtForm::Bc && u.form != FtForm::I && u.form != FtForm::Q)
+				return {{0, 0}, 0};
+			const bool E = env_.clampExtra;
+			const bool arith = u.kind != FmacKind::Max && u.kind != FmacKind::Mini;
+			const int ct = (env_.clampOverflow && !E) ? ClampType(u) : 0;
+			const bool ftClamp = (E && arith) || (ct & 1);
+			return {{C(in.args[4]), u.form == FtForm::Bc ? static_cast<int>(in.lane) : -1}, ftClamp ? 1 : 0};
+		}
+
 		void Lowerer::ClampKind(int dst, int src)
 		{
 			if (env_.clampSign)
@@ -1531,14 +1575,28 @@ namespace vuaot
 				return UseReg(pid);
 			}
 			const int src = fetch();
+			// Profile mode: the clamp's instructions are tagged with what made the value it clamps
+			// (kClampMark | the defining op, or LiveIn's); the op's own tag resumes after it.
+			const auto mark = [&](bool begin) {
+				if (!g_lowerMarks)
+					return;
+				u32 why = c ? static_cast<u32>(I(c).op) : 0xffu;
+				if (c && I(c).op == Op::LiveIn && VecHomeOf(I(c).var))
+					why |= VecHomeOf(I(c).var) << 8;
+				g_lowerMarks->push_back({armGetCurrentCodePointer(), begin ? (kClampMark | why) : order_[pos_]});
+			};
 			if (!pid)
 			{
 				const int t = TempV();
+				mark(true);
 				ClampKind(t, src);
+				mark(false);
 				return t;
 			}
 			const int r = AllocReg(Cls::V, pid);
+			mark(true);
 			ClampKind(r, src);
+			mark(false);
 			clampLane_[pid] = static_cast<s8>(lane ? *lane : 0);
 			return r;
 		}
@@ -1560,8 +1618,31 @@ namespace vuaot
 
 		// mVUaddrFix + mVUmemAtIndex on VU1: ((vi + imm) & 0x3ff) * 16 from the
 		// VU1 memory base.
-		void Lowerer::MemAddr(ValueId addrV, s32 imm, int& base, int& idx)
+		void Lowerer::MemAddr(ValueId op, ValueId addrV, s32 imm, int& base, int& idx)
 		{
+			for (const PtrUse& u : ptrUses_)
+			{
+				if (u.op != op)
+					continue;
+				idx = -1;
+				memOff_ = u.off * 16;
+				if (reg_[u.ptr] >= 0 || slot_[u.ptr] >= 0)
+				{
+					base = UseReg(u.ptr);
+					return;
+				}
+				const int a = IntOperand(addrV);
+				const int mem = UseReg(memBase_);
+				const int r = AllocReg(Cls::G, u.ptr);
+				if (u.toLow > 0)
+					armAsm->Add(W(r), W(a), static_cast<u32>(u.toLow));
+				else if (u.toLow < 0)
+					armAsm->Sub(W(r), W(a), static_cast<u32>(-u.toLow));
+				armAsm->Ubfiz(W(r), W(u.toLow ? r : a), 4, 10);
+				armAsm->Add(X(r), X(mem), X(r));
+				base = r;
+				return;
+			}
 			u32 cv;
 			if (ConstOf(C(addrV), cv))
 			{
@@ -1683,7 +1764,9 @@ namespace vuaot
 			const ValueId gpid = Find(globOf_, addr);
 			int w;
 			bool wOwned = false;
-			if (gpid)
+			if (hm_ && hm_->wtReg >= 0 && addr == MacWeightsXYZW())
+				w = hm_->wtReg; // the map keeps it in a register
+			else if (gpid)
 				w = UseReg(gpid);
 			else
 			{
@@ -2321,6 +2404,121 @@ namespace vuaot
 				idx[order_[i]] = -1;
 		}
 
+		void Lowerer::SharePointers()
+		{
+			ptrUses_.clear();
+			if (!env_.vuMemMirrored)
+				return;
+			struct Access
+			{
+				u32 pos;
+				ValueId root;
+				s32 own;   // the operation's VI value minus the root
+				s32 total; // its address minus the root
+				u8 now;    // instructions its address takes on its own
+				u8 split;  // instructions more from a shared pointer
+			};
+			static thread_local std::vector<Access> acc;
+			acc.clear();
+			for (u32 p = 0; p < order_.size(); p++)
+			{
+				const ValueId v = order_[p];
+				const Inst& in = I(v);
+				if (!emit_[v] || !(in.op == Op::LoadQ || in.op == Op::LoadI || in.op == Op::StoreQ || in.op == Op::StoreI))
+					continue;
+				ValueId root = C(in.args[1]);
+				u32 cv;
+				if (ConstOf(root, cv))
+					continue;
+				s32 own = 0;
+				while (root < f_.insts.size())
+				{
+					const Inst& x = I(root);
+					if (x.op == Op::IncVI)
+						own += x.imm > 0 ? 1 : -1;
+					else if (x.op == Op::IAlu && (static_cast<LOp>(x.sub) == LOp::IADDI || static_cast<LOp>(x.sub) == LOp::IADDIU))
+						own += x.imm;
+					else if (x.op == Op::IAlu && static_cast<LOp>(x.sub) == LOp::ISUBIU)
+						own -= x.imm;
+					else
+						break;
+					root = C(x.args[0]);
+				}
+				const bool part = in.op == Op::StoreQ && in.mask != 0xf;
+				const bool xyz = part && in.mask == 0xe;
+				acc.push_back({p, root, own, own + in.imm, static_cast<u8>((in.imm ? 2 : 1) + ((part || in.op == Op::LoadI || in.op == Op::StoreI) ? 1 : 0)),
+					static_cast<u8>(xyz ? 1 : 0)});
+			}
+			std::vector<u8> done(acc.size(), 0);
+			std::vector<u32> uses;
+			bool any = false;
+			for (size_t i = 0; i < acc.size(); i++)
+			{
+				if (done[i])
+					continue;
+				s32 lo = acc[i].total, hi = lo, now = 0, shared = 2;
+				for (size_t k = i; k < acc.size(); k++)
+					if (!done[k] && acc[k].root == acc[i].root && std::max(hi, acc[k].total) - std::min(lo, acc[k].total) < 1024)
+					{
+						done[k] = 2;
+						lo = std::min(lo, acc[k].total);
+						hi = std::max(hi, acc[k].total);
+						now += acc[k].now;
+						shared += acc[k].split;
+					}
+				shared += lo != acc[i].own ? 1 : 0;
+				uses.clear();
+				const bool take = shared < now;
+				for (size_t k = i; k < acc.size(); k++)
+					if (done[k] == 2)
+					{
+						done[k] = 1;
+						if (take)
+							uses.push_back(acc[k].pos);
+						else if (k != i)
+							done[k] = 0; // another access may start a group that pays
+					}
+				if (!take)
+					continue;
+				const ValueId ptr = NewPseudo(Cls::G, Remat::None, uses);
+				for (const u32 p : uses)
+				{
+					const Access* a = nullptr;
+					for (const Access& x : acc)
+						if (x.pos == p)
+							a = &x;
+					ptrUses_.push_back({order_[p], ptr, lo - a->own, a->total - lo});
+					if (p == uses.front())
+						continue;
+					// only the first reads the VI value
+					const Inst& in = I(order_[p]);
+					const ValueId av = C(in.args[1]);
+					bool other = false;
+					for (size_t k = 2; k < in.args.size(); k++)
+						other = other || (in.args[k] && C(in.args[k]) == av);
+					auto& u = uses_[av];
+					if (!other)
+						u.erase(std::remove(u.begin(), u.end(), p), u.end());
+					any = true;
+				}
+			}
+			// VI steps nothing reads any more
+			for (u32 p = static_cast<u32>(order_.size()); any && p-- > 0;)
+			{
+				const ValueId v = order_[p];
+				const Inst& in = I(v);
+				if (!emit_[v] || canon_[v] != v || !uses_[v].empty() || !(in.op == Op::IncVI || in.op == Op::IAlu))
+					continue;
+				emit_[v] = 0;
+				for (const ValueId a : in.args)
+					if (a)
+					{
+						auto& u = uses_[C(a)];
+						u.erase(std::remove(u.begin(), u.end(), p), u.end());
+					}
+			}
+		}
+
 		ValueId Lowerer::NewPseudo(Cls k, Remat r, const std::vector<u32>& uses)
 		{
 			const ValueId pid = static_cast<ValueId>(canon_.size());
@@ -2392,6 +2590,11 @@ namespace vuaot
 			// clamped like any Ft.
 			int ft = -1, ftLane = -1;
 			const bool ftClamp = step || (ct & 1);
+			const ValueId bcPid = bcOf_.empty() ? 0 : Find(bcOf_, FmacBcastKey(in));
+			const bool bcHave = bcPid && (reg_[bcPid] >= 0 || slot_[bcPid] >= 0);
+			if (bcHave)
+				ft = UseReg(bcPid);
+			else
 			switch (u.form)
 			{
 				case FtForm::Reg:
@@ -2418,12 +2621,12 @@ namespace vuaot
 					break;
 				}
 			}
-			if (ftClamp)
+			if (ftClamp && !bcHave)
 				KeepOnly(l1, ft);
 			const bool mulKind = u.kind == FmacKind::Mul || u.kind == FmacKind::Madd || u.kind == FmacKind::Msub;
 			if (ftLane >= 0 && !mulKind)
 			{
-				const int t = TempV();
+				const int t = bcPid ? AllocReg(Cls::V, bcPid) : TempV();
 				armAsm->Dup(V(t).V4S(), V(ft).V4S(), ftLane);
 				ft = t;
 				ftLane = -1;
@@ -2487,9 +2690,23 @@ namespace vuaot
 					// Against VF0 (every word non-negative) the sign-magnitude
 					// order is the raw signed order: one SMAX / SMIN, as microVU.
 					const bool isMax = u.kind == FmacKind::Max;
-					const auto isVf0 = [&](ValueId v) { return v && I(v).op == Op::Const && I(v).type == Type::Vec; };
+					// The same for any operand known to hold no negative word: a finite constant
+					// without its sign bit, or a VF the region checks (LowerEnv::nonNegVF).
+					const auto isVf0 = [&](ValueId v) {
+						if (!v)
+							return false;
+						const Inst& x = I(v);
+						if (x.op == Op::Const && x.type == Type::Vec)
+							return true;
+						if (vuOffBits() & 32)
+							return false;
+						if (x.op == Op::Const && x.type == Type::Float)
+							return !(static_cast<u32>(x.imm) >> 31);
+						return x.op == Op::LiveIn && VecHomeOf(x.var) && VecHomeOf(x.var) < 32 && ((env_.nonNegVF >> VecHomeOf(x.var)) & 1);
+					};
 					const bool vf0 = isVf0(SingleSource(in.args, 0)) ||
-									 (u.form == FtForm::Reg ? isVf0(SingleSource(in.args, 4)) : (u.form == FtForm::Bc && isVf0(C(in.args[4]))));
+									 (u.form == FtForm::Reg ? isVf0(SingleSource(in.args, 4)) :
+															  ((u.form == FtForm::Bc || u.form == FtForm::I || u.form == FtForm::Q) && isVf0(C(in.args[4]))));
 					const int d = DefV(id);
 					if (vf0)
 					{
@@ -2626,7 +2843,46 @@ namespace vuaot
 					// mVU_FTOIx: scale, NaN lanes saturate by sign, Fcvtzs.
 					const int k = static_cast<int>(op) - static_cast<int>(UOp::FTOI0);
 					int x = fs;
+					// A clamped or clean operand holds no NaN: FCVTZS alone (its saturation is the
+					// FMUL path's for an infinity or an overflow). vuoff bit 128: the NaN fix always.
+					const ValueId src = SingleSource(in.args, 0);
+					if (!(vuOffBits() & 128) && src && src < clampFixed_.size() && clampFixed_[src])
+					{
+						const int fb = vuFixedPointBits(k);
+						if (!fb && ftoi[k])
+						{
+							const int c = TempV();
+							x = TempV();
+							armAsm->Ldr(V(c), a64::MemOperand(xGlob, G(ftoi[k])));
+							armAsm->Fmul(V(x).V4S(), V(fs).V4S(), V(c).V4S());
+						}
+						const int d = DefV(id);
+						if (fb)
+							armAsm->Fcvtzs(V(d).V4S(), V(fs).V4S(), fb);
+						else
+							armAsm->Fcvtzs(V(d).V4S(), V(x).V4S());
+						break;
+					}
 					const int c = TempV();
+					if (const int fb = vuFixedPointBits(k))
+					{
+						// One fixed-point FCVTZS: x * 2^fb exactly, truncated, saturating as the
+						// FMUL path's does (an RZ overflow there is FLT_MAX, which saturates too).
+						// NaN and the sign are the input's, as they are its exact scaled copy's.
+						const int nn = TempV(), sat = TempV();
+						armAsm->Fcmeq(V(nn).V4S(), V(fs).V4S(), V(fs).V4S());
+						armAsm->Sshr(V(sat).V4S(), V(fs).V4S(), 31);
+						int ca = c;
+						if (const ValueId gp = Find(globOf_, static_cast<const void*>(&mVUglob.absclip[0])))
+							ca = UseReg(gp); // shared by the node's FTOIs
+						else
+							armAsm->Ldr(V(c), a64::MemOperand(xGlob, G(&mVUglob.absclip[0])));
+						armAsm->Eor(V(sat).V16B(), V(sat).V16B(), V(ca).V16B());
+						const int d = DefV(id);
+						armAsm->Fcvtzs(V(d).V4S(), V(fs).V4S(), fb);
+						armAsm->Bif(V(d).V16B(), V(sat).V16B(), V(nn).V16B());
+						break;
+					}
 					if (ftoi[k])
 					{
 						x = TempV();
@@ -2646,7 +2902,14 @@ namespace vuaot
 				default:
 				{
 					const int k = static_cast<int>(op) - static_cast<int>(UOp::ITOF0);
-					if (itof[k])
+					if (const int fb = vuFixedPointBits(k))
+					{
+						// One fixed-point SCVTF: the int rounded once (FPCR) and scaled by 2^-fb,
+						// which is exact: bit for bit SCVTF then FMUL by the ITOF constant.
+						const int d = DefV(id);
+						armAsm->Scvtf(V(d).V4S(), V(fs).V4S(), fb);
+					}
+					else if (itof[k])
 					{
 						const int c = TempV(), t = TempV();
 						armAsm->Scvtf(V(t).V4S(), V(fs).V4S());
@@ -2664,12 +2927,60 @@ namespace vuaot
 			}
 		}
 
+		// The judgement of the shorter CLIP: fs against |w| and -|w| (registers), into the CLIP's
+		// bits. The denormal flush is a test of the exponent and the negative judgement an
+		// unsigned compare against -|w|; the two constants are shared by the node's CLIPs.
+		void Lowerer::ClipJudge(ValueId id, int fs, int w, int nw)
+		{
+			const auto glob = [&](const void* addr) {
+				if (const ValueId gp = Find(globOf_, addr))
+					return UseReg(gp);
+				const int r = TempV();
+				armAsm->Ldr(Q(r), a64::MemOperand(xGlob, G(addr)));
+				return r;
+			};
+			const int t = TempV(), neg = TempV();
+			const int ce = glob(&mVUglob.exponent[0]);
+			armAsm->Cmtst(V(t).V4S(), V(fs).V4S(), V(ce).V4S());
+			armAsm->And(V(t).V16B(), V(fs).V16B(), V(t).V16B());
+			armAsm->Cmhi(V(neg).V4S(), V(t).V4S(), V(nw).V4S());
+			armAsm->Cmgt(V(t).V4S(), V(t).V4S(), V(w).V4S());
+			const int cw = glob(&mVUglob.clipWeights[0]);
+			armAsm->Uzp1(V(t).V8H(), V(t).V8H(), V(neg).V8H());
+			armAsm->And(V(t).V16B(), V(t).V16B(), V(cw).V16B());
+			armAsm->Addv(H(t), V(t).V8H());
+			const int d = DefG(id);
+			armAsm->Umov(W(d), V(t).V8H(), 0);
+		}
+
 		void Lowerer::ClipBits(ValueId id)
 		{
 			// mVU_CLIP
 			const Inst& in = I(id);
 			const ArgVec fsArgs = {in.args[0], in.args[1], in.args[2], 0};
 			const int fs = VecOperand(fsArgs, 0);
+			if (!(vuOffBits() & 16))
+			{
+				// |w| and -|w| by the sign bit alone (FABS / FNEG change only that bit), made once
+				// per node for a w several CLIPs judge against.
+				const ValueId pa = bcOf_.empty() ? 0 : Find(bcOf_, std::make_pair(std::make_pair(C(in.args[3]), -2), 2));
+				const ValueId pn = bcOf_.empty() ? 0 : Find(bcOf_, std::make_pair(std::make_pair(C(in.args[3]), -2), 3));
+				if (pa && pn && (reg_[pa] >= 0 || slot_[pa] >= 0))
+				{
+					const int w = UseReg(pa), nw = UseReg(pn);
+					ClipJudge(id, fs, w, nw);
+					return;
+				}
+				int lane;
+				const int ftw = ScalarV(in.args[3], &lane);
+				const int w = pa ? AllocReg(Cls::V, pa) : TempV();
+				armAsm->Dup(V(w).V4S(), V(ftw).V4S(), I(C(in.args[3])).type == Type::Vec ? 3 : lane);
+				armAsm->Fabs(V(w).V4S(), V(w).V4S());
+				const int nw = pn ? AllocReg(Cls::V, pn) : TempV();
+				armAsm->Fneg(V(nw).V4S(), V(w).V4S());
+				ClipJudge(id, fs, w, nw);
+				return;
+			}
 			int lane;
 			const int ftw = ScalarV(in.args[3], &lane);
 			const int c = TempV(), t2 = TempV(), t1 = TempV(), t0 = TempV();
@@ -2757,6 +3068,23 @@ namespace vuaot
 				case LOp::FMEQ:
 				case LOp::FMOR:
 				{
+					u32 cv;
+					if (!(vuOffBits() & 1024) && ConstOf(C(in.args[1]), cv))
+					{
+						// a constant VI: the immediate forms (vuoff bit 1024: the VI in a register)
+						const int d = DefG(id);
+						if (op == LOp::FMAND)
+							armAsm->And(W(d), W(src), cv);
+						else if (op == LOp::FMOR)
+							armAsm->Orr(W(d), W(src), cv);
+						else
+						{
+							armAsm->Eor(W(d), W(src), cv);
+							armAsm->Sub(W(d), W(d), 1);
+							armAsm->Lsr(W(d), W(d), 31);
+						}
+						break;
+					}
 					const int vi = IntOperand(in.args[1]);
 					const int d = DefG(id);
 					if (op == LOp::FMAND)
@@ -3360,6 +3688,8 @@ namespace vuaot
 					savedV |= 1u << hm_->clampHome[r];
 			if (hm_->vf0Reg >= 0)
 				savedV |= 1u << hm_->vf0Reg;
+			if (hm_->wtReg >= 0)
+				savedV |= 1u << hm_->wtReg;
 			// the sticky chain's register and accumulators ride through the call too
 			if (hm_->saZ >= 0)
 				savedV |= 1u << hm_->saZ;
@@ -3367,13 +3697,32 @@ namespace vuaot
 				savedV |= 1u << hm_->saS;
 			if (hm_->stkReg >= 0)
 				savedG |= 1u << hm_->stkReg;
+			// A home nothing after the kick reads (not in the node, not past its end) is not kept
+			// (vuoff bit 524288: every home is).
+			u32 readV = ~0u, readG = ~0u;
+			if (liveOut_ && !(vuOffBits() & 524288))
+			{
+				readV = readG = 0;
+				for (ValueId c = 1; c < reg_.size(); c++)
+					if (reg_[c] >= 0 && LiveAfter(c))
+						(cls_[c] == Cls::V ? readV : readG) |= 1u << reg_[c];
+			}
 			for (u32 v = 0; v < var::Count; v++)
 			{
 				const Home& h = hm_->home[v];
 				if (h.kind == HomeKind::VReg && VecHomeOf(v) && (v & 3) == 0)
-					savedV |= 1u << h.reg;
+				{
+					bool out = !liveOut_;
+					for (u32 l = 0; l < 4 && !out; l++)
+						out = liveOut_->test(v + l);
+					if (out || (readV & (1u << h.reg)))
+						savedV |= 1u << h.reg;
+				}
 				else if (h.kind == HomeKind::GReg && (kGCallerSaved & (1u << h.reg)))
-					savedG |= 1u << h.reg;
+				{
+					if (!liveOut_ || liveOut_->test(v) || (readG & (1u << h.reg)))
+						savedG |= 1u << h.reg;
+				}
 			}
 			const auto homeOfReg = [&](bool vec, int r) -> s32 {
 				for (u32 v = 0; v < var::Count; v++)
@@ -3389,6 +3738,46 @@ namespace vuaot
 			// final value computed in place. Save by register through the
 			// spill area rather than to the variable's boundary location.
 			std::vector<std::pair<int, int>> sv, sg;
+			// One stack frame, filled and emptied in pairs (vuoff bit 262144: a store and a load
+			// each, in the spill slots, those past the backup area at an absolute address).
+			if (!(vuOffBits() & 262144))
+			{
+				savedV |= 1u << kPQ; // caller-saved as well
+				const auto each = [&](bool store) {
+					s32 off = 0;
+					const auto run = [&](u32 m, bool vec) {
+						const s32 size = vec ? 16 : 4;
+						while (m)
+						{
+							const int a = Ctz(m);
+							m &= m - 1;
+							const a64::CPURegister ra = vec ? a64::CPURegister(Q(a)) : a64::CPURegister(W(a));
+							if (!m)
+							{
+								store ? armAsm->Str(ra, a64::MemOperand(a64::sp, off)) : armAsm->Ldr(ra, a64::MemOperand(a64::sp, off));
+								off += size;
+								break;
+							}
+							const int b = Ctz(m);
+							m &= m - 1;
+							const a64::CPURegister rb = vec ? a64::CPURegister(Q(b)) : a64::CPURegister(W(b));
+							store ? armAsm->Stp(ra, rb, a64::MemOperand(a64::sp, off)) : armAsm->Ldp(ra, rb, a64::MemOperand(a64::sp, off));
+							off += 2 * size;
+						}
+					};
+					run(savedV, true);
+					run(savedG, false);
+				};
+				const s32 frame = (__builtin_popcount(savedV) * 16 + __builtin_popcount(savedG) * 4 + 15) & ~15;
+				armAsm->Sub(a64::sp, a64::sp, frame);
+				each(true);
+				armEmitCall(env_.xgkickFn);
+				each(false);
+				armAsm->Add(a64::sp, a64::sp, frame);
+				if (env_.clampOverflow)
+					armAsm->Ldp(Q(kCMin), Q(kCMax), a64::MemOperand(xGlob, G(&mVUglob.minvals[0])));
+				return;
+			}
 			for (u32 m = savedV; m; m &= m - 1)
 			{
 				const int r = Ctz(m);
@@ -3529,6 +3918,11 @@ namespace vuaot
 		// The end of the node: every variable's final value to its home.
 		void Lowerer::Leave(ValueId id)
 		{
+			// profile mode: the parts of the node end, each under its own tag
+			const auto subMark = [](u32 k) {
+				if (g_lowerMarks)
+					g_lowerMarks->push_back({armGetCurrentCodePointer(), kSubMark | k});
+			};
 			(void)id;
 			const Inst& in = LeaveInst();
 			// A final value that is the variable's own incoming value (directly,
@@ -3546,6 +3940,7 @@ namespace vuaot
 				return hm_->home[vr ? VecVar(vr) : v].kind;
 			};
 
+			subMark(0);
 			// The branch condition / jump target, first, while its register is
 			// certainly valid.
 			const ValueId cond = in.args[var::Count];
@@ -3579,6 +3974,7 @@ namespace vuaot
 			}
 			ReleaseLocks();
 
+			subMark(1);
 			// The status chain's last word becomes the next node's incoming word.
 			if (acc_ && finalBase_)
 			{
@@ -3600,6 +3996,7 @@ namespace vuaot
 					memWritten[vr ? VecVar(vr) : v] = 1;
 				}
 			}
+			subMark(2);
 			// An incoming value read through another variable is captured
 			// while its memory home still holds it (the VI backup slot carries
 			// the old value of the VI the delay slot overwrites), and so is a
@@ -3629,6 +4026,7 @@ namespace vuaot
 			}
 			ReleaseLocks();
 
+			subMark(3);
 			for (u32 r = 1; r <= 32; r++)
 			{
 				const u32 v0 = VecVar(r);
@@ -3708,6 +4106,7 @@ namespace vuaot
 				const MemLoc m = BoundaryLoc(v, env_);
 				if (!m.base)
 					continue;
+				subMark(v >= var::VI(0) && v < var::QL0 ? 4 : 5);
 				const int r = IntOperand(a);
 				if (TruncFor(v, C(a)))
 					armAsm->Uxth(W(r), W(r)); // (the VI's own home: its low half is unchanged)
@@ -3718,6 +4117,7 @@ namespace vuaot
 				ReleaseLocks();
 			}
 
+			subMark(6);
 			// Register homes: full moves as one parallel move (the status ring
 			// renames, the VI backup of a register-homed VI), then lane inserts.
 			struct Move
@@ -3728,6 +4128,7 @@ namespace vuaot
 				int src;     // register, or -1 when the source must be produced
 				ValueId val; // when src < 0
 				bool trunc16;
+				u8 kind = 6; // profile sub-tag (kSubMarkNames)
 			};
 			// (buffers kept per thread: a region lowers hundreds of node ends)
 			static thread_local std::vector<Move> moves;
@@ -3747,6 +4148,7 @@ namespace vuaot
 				mv.dstV = false;
 				mv.dst = dst;
 				mv.trunc16 = TruncFor(v, c);
+				mv.kind = IsStatus(v) ? 10 : (v >= var::VI(0) && v < var::QL0) ? 11 : 12;
 				if (reg_[c] >= 0)
 				{
 					mv.srcV = cls_[c] == Cls::V;
@@ -3791,6 +4193,7 @@ namespace vuaot
 				return false;
 			};
 			const auto emitMove = [&](const Move& mv) {
+				subMark(mv.dstV ? 13 : mv.kind);
 				if (mv.src < 0)
 				{
 					// produce straight into the destination
@@ -3807,7 +4210,13 @@ namespace vuaot
 					}
 					else
 					{
-						if (cls_[c] == Cls::G)
+						u32 cv;
+						if (!(vuOffBits() & 1024) && ConstOf(c, cv) && reg_[c] < 0)
+						{
+							// a constant straight into the home (vuoff bit 1024: through a temp)
+							armAsm->Mov(W(mv.dst), mv.trunc16 ? (cv & 0xffff) : cv);
+						}
+						else if (cls_[c] == Cls::G)
 						{
 							const int r = UseReg(c);
 							if (mv.trunc16)
@@ -3883,6 +4292,7 @@ namespace vuaot
 			for (const Move& mv : late)
 				emitMove(mv);
 
+			subMark(7);
 			// Partial vector homes: insert the changed lanes.
 			for (u32 r = 1; r <= 32; r++)
 			{
@@ -3975,6 +4385,7 @@ namespace vuaot
 				}
 			}
 
+			subMark(8);
 			// Q/P lanes of q28.
 			for (u32 k = 0; k < 4; k++)
 			{
@@ -3992,6 +4403,42 @@ namespace vuaot
 				else
 					armAsm->Ins(V(kPQ).V4S(), static_cast<int>(k), W(UseReg(c)));
 				ReleaseLocks();
+			}
+
+			subMark(9);
+			// Clamped copies of vector registers the node changed (a region may give one a clamped
+			// home although it writes the register): made again from the final value, which is in
+			// its home now. Nothing here sets flags.
+			if (mode_ == LowerMode::Region)
+			{
+				for (u32 r = 1; r <= 32; r++)
+				{
+					const int ch = hm_->clampHome[r];
+					const int cs = hm_->clampSlot[r];
+					if (ch < 0 && cs < 0)
+						continue;
+					const u32 v0 = VecVar(r);
+					bool changed = false;
+					for (u32 l = 0; l < 4; l++)
+					{
+						const ValueId a = in.args[v0 + l];
+						if (a && !ownLiveIn(v0 + l, a))
+							changed = true;
+					}
+					if (!changed)
+						continue;
+					const Home& h = hm_->home[v0];
+					const int dst = ch >= 0 ? ch : TempV();
+					int src = dst;
+					if (h.kind == HomeKind::VReg)
+						src = h.reg;
+					else
+						armAsm->Ldr(Q(dst), a64::MemOperand(xState, BoundaryLoc(v0, env_).off));
+					ClampKind(dst, src);
+					if (ch < 0)
+						armAsm->Str(Q(dst), a64::MemOperand(xFlag, env_.offNeonBackup + (kClampSlot0 + cs) * 16));
+					ReleaseLocks();
+				}
 			}
 		}
 
@@ -4189,7 +4636,7 @@ namespace vuaot
 				case Op::LoadQ:
 				{
 					int base, idx;
-					MemAddr(in.args[1], in.imm, base, idx);
+					MemAddr(id, in.args[1], in.imm, base, idx);
 					const int d = DefV(id);
 					armAsm->Ldr(Q(d), MemAt(base, idx));
 					break;
@@ -4198,7 +4645,7 @@ namespace vuaot
 				{
 					int base, idx, ptr;
 					s32 off;
-					MemAddr(in.args[1], in.imm, base, idx);
+					MemAddr(id, in.args[1], in.imm, base, idx);
 					MemPtr(base, idx, ptr, off);
 					const int d = DefG(id);
 					armAsm->Ldrh(W(d), a64::MemOperand(X(ptr), off + static_cast<s32>(VuIlwLaneOffset(in.word))));
@@ -4208,7 +4655,7 @@ namespace vuaot
 				{
 					const int src = VecOperand(in.args, 2);
 					int base, idx;
-					MemAddr(in.args[1], in.imm, base, idx);
+					MemAddr(id, in.args[1], in.imm, base, idx);
 					if (in.mask == 0xf)
 						armAsm->Str(Q(src), MemAt(base, idx));
 					else
@@ -4216,6 +4663,15 @@ namespace vuaot
 						int pr;
 						s32 po;
 						MemPtr(base, idx, pr, po);
+						// x, y and z at a computed address (a temp): D with post-increment, then the
+						// z lane straight from the register (vuoff bit 256: D, lane move, S).
+						if (!(vuOffBits() & 256) && idx >= 0 && po == 0 && MaskLane(in.mask, 0) && MaskLane(in.mask, 1) &&
+							MaskLane(in.mask, 2) && !MaskLane(in.mask, 3))
+						{
+							armAsm->Str(D(src), a64::MemOperand(X(pr), 8, a64::PostIndex));
+							armAsm->St1(V(src).V4S(), 2, a64::MemOperand(X(pr)));
+							break;
+						}
 						// contiguous lane groups: D / S stores
 						int l = 0;
 						while (l < 4)
@@ -4258,7 +4714,7 @@ namespace vuaot
 					const int val = IntOperand(in.args[2]);
 					int base, idx, pr;
 					s32 po;
-					MemAddr(in.args[1], in.imm, base, idx);
+					MemAddr(id, in.args[1], in.imm, base, idx);
 					MemPtr(base, idx, pr, po);
 					const int t = TempG();
 					armAsm->Uxth(W(t), W(val));
@@ -4766,6 +5222,82 @@ namespace vuaot
 						clampFixed_[canon_[v]] = 1;
 				}
 			}
+			// Mode 1 under round-toward-zero: clean values (finite, not NaN), which the operand clamp
+			// leaves as they are (a denormal it flushes, every arithmetic reader flushes too). An
+			// ADD / SUB / MUL / MADD / MSUB whose operands are each clamped or clean is clean (no
+			// overflow to infinity in RZ, so no NaN either); ITOF is; ABS, MAX and MINI of clean
+			// operands are; a finite scalar constant is. Copies of clean values are (vuoff bit 4).
+			if (CleanRule(env_))
+			{
+				const auto clean = [&](ValueId a) { return !a || clampFixed_[C(a)]; };
+				const auto cleanLanes = [&](const ArgVec& args, int at) {
+					for (int l = 0; l < 4; l++)
+						if (!clean(args[at + l]))
+							return false;
+					return true;
+				};
+				for (size_t v = 1; v < f_.insts.size(); v++)
+				{
+					const Inst& in = f_.insts[v];
+					if (clampFixed_[canon_[v]])
+						continue;
+					bool fixed = false;
+					switch (in.op)
+					{
+						case Op::Const:
+							fixed = in.type == Type::Float && ((static_cast<u32>(in.imm) >> 23) & 0xff) != 0xff;
+							break;
+						case Op::Phi:
+						{
+							fixed = !in.dead && !in.args.empty();
+							for (ValueId a : in.args)
+								fixed = fixed && clean(a);
+							break;
+						}
+						case Op::Fmac:
+						{
+							if (in.imm & 1)
+							{
+								fixed = true; // doSafeSub's +0
+								break;
+							}
+							const UpperInst u = DecodeUpper(in.word);
+							if (u.kind == FmacKind::Max || u.kind == FmacKind::Mini)
+							{
+								fixed = cleanLanes(in.args, 0) &&
+										(u.form == FtForm::Reg ? cleanLanes(in.args, 4) : clean(in.args[4]));
+								break;
+							}
+							const int ct = ClampType(u);
+							const bool fsOk = (ct & 2) || cleanLanes(in.args, 0);
+							const bool ftOk = (ct & 1) || (u.form == FtForm::Reg ? cleanLanes(in.args, 4) : clean(in.args[4]));
+							const bool accOk = !(u.kind == FmacKind::Madd || u.kind == FmacKind::Msub) || cleanLanes(in.args, 8);
+							fixed = fsOk && ftOk && accOk;
+							break;
+						}
+						case Op::Fmac2:
+						{
+							const UOp op = static_cast<UOp>(in.sub);
+							if (op == UOp::ITOF0 || op == UOp::ITOF4 || op == UOp::ITOF12 || op == UOp::ITOF15)
+								fixed = true;
+							else if (op == UOp::ABS)
+								fixed = cleanLanes(in.args, 0);
+							break;
+						}
+						case Op::Move:
+						case Op::Mr32:
+						{
+							const ValueId src = SingleSource(in.args, 0);
+							fixed = src && clampFixed_[src];
+							break;
+						}
+						default:
+							break;
+					}
+					if (fixed)
+						clampFixed_[canon_[v]] = 1;
+				}
+			}
 
 			// Clamped copies: one pseudo value per value clamped whole, live
 			// across its clamped uses.
@@ -4829,6 +5361,18 @@ namespace vuaot
 					};
 					if (in.op == Op::MacFlags || (in.op == Op::StatusUpd && !MacOf(v) && !(acc_ && AccCand(in) && !chainReal_[v])))
 						pack(in);
+					if (in.op == Op::Fmac2 && !(vuOffBits() & 2048) && static_cast<UOp>(in.sub) >= UOp::FTOI0 &&
+						static_cast<UOp>(in.sub) <= UOp::FTOI15 && vuFixedPointBits(static_cast<int>(in.sub) - static_cast<int>(UOp::FTOI0)))
+					{
+						const ValueId src = SingleSource(in.args, 0);
+						if (!(src && src < clampFixed_.size() && clampFixed_[src] && !(vuOffBits() & 128)))
+							note(slotOf(glT, ngl, static_cast<const void*>(&mVUglob.absclip[0])), p);
+					}
+					if (in.op == Op::ClipBits && !(vuOffBits() & 16))
+					{
+						note(slotOf(glT, ngl, static_cast<const void*>(&mVUglob.exponent[0])), p);
+						note(slotOf(glT, ngl, static_cast<const void*>(&mVUglob.clipWeights[0])), p);
+					}
 					const auto ch = statusChain_.find(v);
 					if (ch != statusChain_.end())
 						for (ValueId m : ch->second)
@@ -4848,6 +5392,47 @@ namespace vuaot
 					}
 				clampLane_.resize(canon_.size(), 0);
 			}
+			// Broadcasts used more than once in the node (vuoff bit 64: each made where it is used).
+			if (!(vuOffBits() & 64))
+			{
+				static thread_local std::vector<std::pair<std::pair<std::pair<ValueId, int>, int>, std::vector<u32>>> bt;
+				size_t nb = 0;
+				const auto use = [&](const std::pair<std::pair<ValueId, int>, int>& key, u32 p) {
+					size_t i = 0;
+					while (i < nb && bt[i].first != key)
+						i++;
+					if (i == nb)
+					{
+						if (bt.size() <= nb)
+							bt.emplace_back();
+						bt[nb].first = key;
+						bt[nb].second.clear();
+						nb++;
+					}
+					if (bt[i].second.empty() || bt[i].second.back() != p)
+						bt[i].second.push_back(p);
+				};
+				for (u32 p = 0; p < order_.size(); p++)
+				{
+					const ValueId v = order_[p];
+					if (!emit_[v] || folded_[v] || canon_[v] != v)
+						continue;
+					const Inst& in = I(v);
+					const auto key = FmacBcastKey(in);
+					if (key.first.first)
+						use(key, p);
+					if (in.op == Op::ClipBits && !(vuOffBits() & 16))
+					{
+						const ValueId c = C(in.args[3]);
+						use({{c, -2}, 2}, p);
+						use({{c, -2}, 3}, p);
+					}
+				}
+				for (size_t i = 0; i < nb; i++)
+					if (bt[i].second.size() >= 2)
+						bcOf_.push_back({bt[i].first, NewPseudo(Cls::V, Remat::None, bt[i].second)});
+			}
+
 			// FCOR masks used more than once
 			{
 				static thread_local std::vector<std::pair<u32, std::vector<u32>>> fc;
@@ -4885,6 +5470,8 @@ namespace vuaot
 					}
 				clampLane_.resize(canon_.size(), 0);
 			}
+			SharePointers();
+			clampLane_.resize(canon_.size(), 0);
 			analysisN_ = static_cast<u32>(N);
 			return BindHomes(why);
 		}
@@ -5023,7 +5610,8 @@ namespace vuaot
 			{
 				const u32 nv = static_cast<u32>(__builtin_popcount(vPool_));
 				const u32 ng = static_cast<u32>(__builtin_popcount(gPool_));
-				if (nv < 12 || ng < 8)
+				// (vuoff bit 16384: at least 8 general registers in the pool, not 6)
+				if (nv < 12 || ng < ((vuOffBits() & 16384) ? 8u : 6u))
 				{
 					why = "register pressure";
 					return false;
@@ -5089,7 +5677,7 @@ namespace vuaot
 				// Spill slots are shared; every instruction needs a few temps.
 				const u32 overV = maxV + 6 > nv ? maxV + 6 - nv : 0;
 				const u32 overG = maxG + 5 > ng ? maxG + 5 - ng : 0;
-				if (overV + overG > kSlots + kOverflowSlots - 16 || nv < 12 || ng < 8)
+				if (overV + overG > kSlots + kOverflowSlots - 16 || nv < 12 || ng < ((vuOffBits() & 16384) ? 8u : 6u))
 				{
 					why = "register pressure";
 					return false;
@@ -5174,9 +5762,13 @@ namespace vuaot
 		}
 	} // namespace
 
+	const void* MacWeightsXYZW() { return &mVUglob.macWeights.byMask[0][1][0xf][0]; }
+
 	u32 HomeMap::VRegMask() const
 	{
 		u32 m = vf0Reg >= 0 ? (1u << vf0Reg) : 0;
+		if (wtReg >= 0)
+			m |= 1u << wtReg;
 		if (saZ >= 0)
 			m |= 1u << saZ;
 		if (saS >= 0)
@@ -5252,6 +5844,8 @@ namespace vuaot
 			armAsm->Ldr(W(homes.cycles), a64::MemOperand(xFlag, cyclesOff));
 		if (homes.vf0Reg >= 0)
 			armAsm->Ldr(Q(homes.vf0Reg), a64::MemOperand(xState, kOffVF));
+		if (homes.wtReg >= 0)
+			armAsm->Ldr(Q(homes.wtReg), a64::MemOperand(xGlob, G(MacWeightsXYZW())));
 	}
 
 	// The clamped copy of VF r (from its home in `homes`) into register dst.
@@ -5401,6 +5995,14 @@ namespace vuaot
 			else
 				loadVf0 = true;
 		}
+		bool loadWt = false;
+		if (to.wtReg >= 0 && from.wtReg != to.wtReg)
+		{
+			if (from.wtReg >= 0)
+				moves.push_back({true, from.wtReg, to.wtReg});
+			else
+				loadWt = true;
+		}
 		// parallel register moves, cycles broken through v0 / w16
 		while (!moves.empty())
 		{
@@ -5446,6 +6048,8 @@ namespace vuaot
 		}
 		if (loadVf0)
 			armAsm->Ldr(Q(to.vf0Reg), a64::MemOperand(xState, kOffVF));
+		if (loadWt)
+			armAsm->Ldr(Q(to.wtReg), a64::MemOperand(xGlob, G(MacWeightsXYZW())));
 		// A register that held a HomeMap::wMem home and now holds a full one: its w
 		// lane from microVU's location (valid: the region never writes it).
 		for (u32 r = 1; r <= 32; r++)
@@ -5480,6 +6084,30 @@ namespace vuaot
 				armAsm->Fmaxnm(V(ch).V4S(), V(ch).V4S(), V(kCMin).V4S());
 			}
 		}
+	}
+
+	void EmitNonNegGuard(u32 vfs, const u8 lanes[32], const LowerEnv& env, a64::Label* bail)
+	{
+		bool first = true;
+		for (u32 r = 1; r < 32; r++)
+		{
+			if (!((vfs >> r) & 1))
+				continue;
+			const int t = first ? 1 : 0;
+			armAsm->Ldr(Q(t), a64::MemOperand(xState, BoundaryLoc(VecVar(r), env).off));
+			for (int l = 0; l < 4; l++)
+				if (!((lanes[r] >> l) & 1))
+					armAsm->Mov(V(t).V4S(), l, a64::wzr);
+			if (!first)
+				armAsm->Orr(a64::v1.V16B(), a64::v1.V16B(), a64::v0.V16B());
+			first = false;
+		}
+		if (first)
+			return;
+		armAsm->Cmlt(a64::v1.V4S(), a64::v1.V4S(), 0);
+		armAsm->Umaxv(a64::s1, a64::v1.V4S());
+		armAsm->Fmov(a64::w16, a64::s1);
+		armAsm->Cbnz(a64::w16, bail);
 	}
 
 	struct NodeLowering::Impl
@@ -5543,6 +6171,12 @@ namespace vuaot
 		impl_->lw.SetDirtyIn(dirty);
 	}
 
+	bool NodeLowering::Fits(const HomeMap& homes)
+	{
+		std::string why;
+		return impl_->lw.Rebind(homes, why);
+	}
+
 	LowerResult NodeLowering::Emit(const HomeMap& homes)
 	{
 		LowerResult r;
@@ -5557,7 +6191,7 @@ namespace vuaot
 		return r;
 	}
 
-	void EmitStoreHomes(const HomeMap& homes, const LowerEnv& env, s32 cyclesOff)
+	void EmitStoreHomes(const HomeMap& homes, const LowerEnv& env, s32 cyclesOff, const std::bitset<var::Count>* written)
 	{
 		for (u32 v = 0; v < var::Count; v++)
 		{
@@ -5567,6 +6201,8 @@ namespace vuaot
 			const u32 vr = VecHomeOf(v);
 			if (vr && (v & 3) != 0)
 				continue;
+			if (written && !(written->test(v) || (vr && (written->test(v + 1) || written->test(v + 2) || written->test(v + 3)))))
+				continue; // the region never changes it: its location holds it still
 			const MemLoc m = BoundaryLoc(v, env);
 			if (h.kind == HomeKind::VReg)
 				StoreVecHome(homes, vr, h.reg, m.off);

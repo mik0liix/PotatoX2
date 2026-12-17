@@ -323,6 +323,8 @@ extern int g_android_affinity_mode;
 extern std::atomic<u64> g_bench_gs_present_wait_ns;
 extern std::atomic<int> g_bench_vk_present_thread;
 extern std::atomic<int> g_bench_vk_images;
+extern std::atomic<int> g_bench_vk_pmode;
+extern std::atomic<u64> g_bench_gsb_spin_ns;
 extern std::atomic<u64> g_bench_present_thread_ns;
 extern std::atomic<u64> g_bench_split_prims[7];
 extern std::atomic<u64> g_bench_split_draws[7];
@@ -608,6 +610,7 @@ void PerformanceMetrics::Update(bool gs_register_write, bool fb_blit, bool is_sk
 	// tools/perfcap. Per-frame costs in ms are device-independent enough to compare builds; the IOP wait is how
 	// long the EE thread stalled per frame waiting for the IOP thread to catch up (lag spins + emulation holds).
 	AdpfUpdateHeadroom(s_maximum_frame_time);
+#if !defined(ARMSX2_RELEASE) // the release build has no telemetry line and no Documents perf log
 	{
 		static IopThread::Stats s_bench_last_iop = {};
 		double iop_wait_us = 0.0, iop_waits = 0.0;
@@ -702,16 +705,31 @@ void PerformanceMetrics::Update(bool gs_register_write, bool fb_blit, bool is_sk
 			g_perfmon.Get(GSPerfMon::TextureUploads), g_perfmon.Get(GSPerfMon::Barriers),
 			g_perfmon.Get(GSPerfMon::Readbacks), g_perfmon.Get(GSPerfMon::GpuBlockingWaits),
 			g_perfmon.Get(GSPerfMon::PipelineSwitches));
-		char line[1700];
+		// Frames handed to the present path per second (not skipped as duplicates, by the FPS cap or the throttle),
+		// the swap chain's present mode, and the GS back thread's CPU time per frame spent watching its queue
+		// (counted in gsb_ms, but not work).
+		double gsb_spin_ms = 0.0;
+		{
+			static u64 s_last_spin = 0;
+			const u64 now_ns = g_bench_gsb_spin_ns.load(std::memory_order_relaxed);
+			gsb_spin_ms = static_cast<double>(now_ns >= s_last_spin ? now_ns - s_last_spin : now_ns) / 1e6 /
+						  std::max<double>(s_frames_since_last_update, 1.0);
+			s_last_spin = now_ns;
+		}
+		char present_info[160];
+		std::snprintf(present_info, sizeof(present_info), " pres=%.2f pmode=%d gsb_spin_ms=%.3f",
+			static_cast<double>(s_unskipped_frames_since_last_update) / std::max<double>(time, 1e-6),
+			g_bench_vk_pmode.load(std::memory_order_relaxed), gsb_spin_ms);
+		char line[1800];
 		std::snprintf(line, sizeof(line),
 			"fps=%.2f vps=%.2f ft_min=%.2f ft_avg=%.2f ft_max=%.2f ee_ms=%.3f gs_ms=%.3f gsb_ms=%.3f vu_ms=%.3f iop_ms=%.3f "
 			"gpu_ms=%.3f ee_pct=%.1f gs_pct=%.1f vu_pct=%.1f iop_pct=%.1f iopwait_us=%.1f iopwaits=%.2f ee_gswait_ms=%.3f ee_vuwait_ms=%.3f "
-			"gs_present_ms=%.3f vkpt=%d vkimg=%d affinity=%d adpf=%.2f frame=%llu%s%s",
+			"gs_present_ms=%.3f vkpt=%d vkimg=%d affinity=%d adpf=%.2f frame=%llu%s%s%s",
 			s_internal_fps, s_fps, s_minimum_frame_time, s_average_frame_time, s_maximum_frame_time, s_cpu_thread_time,
 			s_gs_thread_time, s_gs_back_thread_time, s_vu_thread_time, s_iop_thread_time, s_average_gpu_time,
 			s_cpu_thread_usage, s_gs_thread_usage, s_vu_thread_usage, s_iop_thread_usage, iop_wait_us, iop_waits,
 			ee_gswait_ms, ee_vuwait_ms, gs_present_ms, g_bench_vk_present_thread.load(std::memory_order_relaxed),
-			g_bench_vk_images.load(std::memory_order_relaxed), g_android_affinity_mode, adpf_headroom, static_cast<unsigned long long>(s_frame_number), gpu_work, split);
+			g_bench_vk_images.load(std::memory_order_relaxed), g_android_affinity_mode, adpf_headroom, static_cast<unsigned long long>(s_frame_number), present_info, gpu_work, split);
 		__android_log_print(ANDROID_LOG_INFO, "ARMSX2PERF", "%s", line);
 		PerfFileAppendWindow(line);
 		{
@@ -736,6 +754,8 @@ void PerformanceMetrics::Update(bool gs_register_write, bool fb_blit, bool is_sk
 			}
 		}
 	}
+#endif
+
 #endif
 
 	// Rolling perf log (uses this window's frame count before it resets).

@@ -1912,6 +1912,13 @@ TEST(GifSetTag, ContiguousTriplesAreUnchanged)
 	EXPECT_EQ(ClassifyTag({0xE, 0xE, 0xE, 0xE}).type, static_cast<u32>(GIFPath::TYPE_ADONLY));
 }
 
+TEST(GifSetTag, SinglePositionLayout)
+{
+	const GIFPath p = ClassifyTag({5});
+	EXPECT_EQ(p.type, static_cast<u32>(GIFPath::TYPE_XYZ2ONLY));
+	EXPECT_EQ(p.nreg, 1u);
+}
+
 TEST(GifSetTag, TwoRegisterLayouts)
 {
 	// spiderman3's 2:1,5 and stuntman's / sotc's siblings.
@@ -2118,7 +2125,6 @@ TEST(GifSetTag, LayoutsThatMustStayUnknown)
 		{0xE, 0xE, 0xE, 0xE, 2, 1, 5, 2, 1, 5, 2, 1, 5, 2, 1, 5}, // spiderman3
 		{0xE, 0xE, 0xE, 0xE, 0xE, 0xF, 0xF},         // mgs3
 		{0xF},                                       // outrun-b, mgs3
-		{5},                                         // spiderman3
 		{4},                                         // outrun-b
 	};
 	for (const std::vector<u8>& d : unknown)

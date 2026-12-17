@@ -27,6 +27,8 @@
 #include <cstring>
 #include <set>
 #include <algorithm>
+#include <cstdlib>
+#include <thread>
 #ifdef __ANDROID__
 #include <sys/system_properties.h>
 #endif
@@ -650,9 +652,37 @@ s64 GSDeviceVK::RunFuseProof(const std::string& src, u32 groups)
 	if (vkCreateShaderModule(dev, &smci, nullptr, &mod) != VK_SUCCESS)
 		return -1;
 	s64 result = -1;
-	VkBuffer vals = VK_NULL_HANDLE, res = VK_NULL_HANDLE;
-	VmaAllocation vals_a = VK_NULL_HANDLE, res_a = VK_NULL_HANDLE;
-	VmaAllocationInfo vals_i = {}, res_i = {};
+	// Plain host-coherent memory, not VMA: the allocator is externally synchronized and this runs on the
+	// fused-shader worker too.
+	struct HostBuf
+	{
+		VkBuffer buf = VK_NULL_HANDLE;
+		VkDeviceMemory mem = VK_NULL_HANDLE;
+		void* ptr = nullptr;
+	};
+	HostBuf vb, rb;
+	auto make_buf = [&](HostBuf& h, VkDeviceSize size, VkBufferUsageFlags usage) {
+		const VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, size, usage, VK_SHARING_MODE_EXCLUSIVE};
+		if (vkCreateBuffer(dev, &bci, nullptr, &h.buf) != VK_SUCCESS)
+			return false;
+		VkMemoryRequirements req;
+		vkGetBufferMemoryRequirements(dev, h.buf, &req);
+		VkPhysicalDeviceMemoryProperties mp;
+		vkGetPhysicalDeviceMemoryProperties(m_physical_device, &mp);
+		const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+		u32 type = UINT32_MAX;
+		for (u32 i = 0; i < mp.memoryTypeCount && type == UINT32_MAX; i++)
+			if ((req.memoryTypeBits >> i & 1) && (mp.memoryTypes[i].propertyFlags & want) == want)
+				type = i;
+		if (type == UINT32_MAX)
+			return false;
+		const VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, req.size, type};
+		if (vkAllocateMemory(dev, &mai, nullptr, &h.mem) != VK_SUCCESS || vkBindBufferMemory(dev, h.buf, h.mem, 0) != VK_SUCCESS)
+			return false;
+		return vkMapMemory(dev, h.mem, 0, VK_WHOLE_SIZE, 0, &h.ptr) == VK_SUCCESS;
+	};
+	VkBuffer& vals = vb.buf;
+	VkBuffer& res = rb.buf;
 	VkBufferView view = VK_NULL_HANDLE;
 	VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
 	VkPipelineLayout pl = VK_NULL_HANDLE;
@@ -662,20 +692,13 @@ s64 GSDeviceVK::RunFuseProof(const std::string& src, u32 groups)
 	VkFence fence = VK_NULL_HANDLE;
 	do
 	{
-		const VmaAllocationCreateInfo aci = {VMA_ALLOCATION_CREATE_MAPPED_BIT, VMA_MEMORY_USAGE_CPU_ONLY, 0, 0};
-		const VkBufferCreateInfo vbci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, 1024,
-			VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT, VK_SHARING_MODE_EXCLUSIVE};
-		const VkBufferCreateInfo rbci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, 16,
-			VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_SHARING_MODE_EXCLUSIVE};
-		if (vmaCreateBuffer(m_allocator, &vbci, &aci, &vals, &vals_a, &vals_i) != VK_SUCCESS ||
-			vmaCreateBuffer(m_allocator, &rbci, &aci, &res, &res_a, &res_i) != VK_SUCCESS)
+		if (!make_buf(vb, 1024, VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT) ||
+			!make_buf(rb, 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT))
 			break;
 		// Texel v of the value buffer is (v, v, v, v): a texel read of byte v, converted by the hardware.
 		for (u32 v = 0; v < 256; v++)
-			std::memset(static_cast<u8*>(vals_i.pMappedData) + v * 4, static_cast<int>(v), 4);
-		std::memset(res_i.pMappedData, 0, 16);
-		vmaFlushAllocation(m_allocator, vals_a, 0, VK_WHOLE_SIZE);
-		vmaFlushAllocation(m_allocator, res_a, 0, VK_WHOLE_SIZE);
+			std::memset(static_cast<u8*>(vb.ptr) + v * 4, static_cast<int>(v), 4);
+		std::memset(rb.ptr, 0, 16);
 
 		const VkBufferViewCreateInfo bvci = {VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, nullptr, 0, vals,
 			VK_FORMAT_R8G8B8A8_UNORM, 0, 1024};
@@ -731,14 +754,31 @@ s64 GSDeviceVK::RunFuseProof(const std::string& src, u32 groups)
 		const VkFenceCreateInfo fci = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
 		if (vkCreateFence(dev, &fci, nullptr, &fence) != VK_SUCCESS)
 			break;
-		const VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cb, 0, nullptr};
-		WaitPresentIdle(); // the present thread may present on this queue
-		if (vkQueueSubmit(m_graphics_queue, 1, &si, fence) != VK_SUCCESS)
-			break;
-		if (vkWaitForFences(dev, 1, &fence, VK_TRUE, 10'000'000'000ull) != VK_SUCCESS)
-			break;
-		vmaInvalidateAllocation(m_allocator, res_a, 0, VK_WHOLE_SIZE);
-		const u32* r = static_cast<const u32*>(res_i.pMappedData);
+		if (std::this_thread::get_id() == m_fuse_thread.get_id())
+		{
+			// The GS back thread owns the queue: it submits this after its next frame's submit.
+			{
+				std::unique_lock lock(m_fuse_mutex);
+				m_fuse_submits.push_back({cb, fence});
+				m_fuse_submits_waiting.store(true, std::memory_order_release);
+			}
+			if (vkWaitForFences(dev, 1, &fence, VK_TRUE, 10'000'000'000ull) != VK_SUCCESS)
+			{
+				// Not run in time (no frames): the command buffer may still be waiting in the list, so everything
+				// it uses is left alive rather than freed under the queue. Unproven: S stays fetched.
+				return -1;
+			}
+		}
+		else
+		{
+			const VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cb, 0, nullptr};
+			WaitPresentIdle(); // the present thread may present on this queue
+			if (vkQueueSubmit(m_graphics_queue, 1, &si, fence) != VK_SUCCESS)
+				break;
+			if (vkWaitForFences(dev, 1, &fence, VK_TRUE, 10'000'000'000ull) != VK_SUCCESS)
+				break;
+		}
+		const u32* r = static_cast<const u32*>(rb.ptr);
 		result = r[0];
 		if (r[0])
 			Console.WriteLn("Fused proof: first differing case %08x", r[1]);
@@ -751,9 +791,27 @@ s64 GSDeviceVK::RunFuseProof(const std::string& src, u32 groups)
 	if (pl) vkDestroyPipelineLayout(dev, pl, nullptr);
 	if (dsl) vkDestroyDescriptorSetLayout(dev, dsl, nullptr);
 	if (view) vkDestroyBufferView(dev, view, nullptr);
-	if (vals) vmaDestroyBuffer(m_allocator, vals, vals_a);
-	if (res) vmaDestroyBuffer(m_allocator, res, res_a);
+	for (HostBuf* h : {&vb, &rb})
+	{
+		if (h->buf) vkDestroyBuffer(dev, h->buf, nullptr);
+		if (h->mem) vkFreeMemory(dev, h->mem, nullptr);
+	}
 	return result;
+}
+
+static bool FuseAsyncOn()
+{
+	static const bool on = [] {
+		if (const char* e = std::getenv("DEBUG_ARMSX2_FUSEASYNC"))
+			return std::atoi(e) != 0;
+#ifdef __ANDROID__
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.fuseasync", v) > 0)
+			return std::atoi(v) != 0;
+#endif
+		return true;
+	}();
+	return on;
 }
 
 u8 GSDeviceVK::CreateFusedShader(const FuseProgram& prog)
@@ -772,11 +830,84 @@ u8 GSDeviceVK::CreateFusedShader(const FuseProgram& prog)
 	}
 	for (const GSVector4i& v : prog.inst)
 		put(&v, sizeof(v));
+
+	std::unique_lock lock(m_fuse_mutex);
 	if (const auto it = m_fused_ids.find(key); it != m_fused_ids.end())
 		return it->second;
-	if (m_fused_modules.size() >= 255)
+	if (m_fused_pending.count(key))
+		return 0; // being built: this chain draws in order
+	if (m_fused_count.load(std::memory_order_relaxed) + m_fused_pending.size() >= m_fused_modules.size())
 		return 0;
+	if (!FuseAsyncOn())
+	{
+		lock.unlock();
+		const u8 id = BuildFusedShader(prog);
+		lock.lock();
+		m_fused_ids.emplace(std::move(key), id);
+		return id;
+	}
+	m_fused_pending.insert(key);
+	m_fuse_jobs.emplace_back(std::move(key), prog);
+	if (!m_fuse_thread.joinable())
+	{
+		m_fuse_stop = false;
+		m_fuse_thread = std::thread(&GSDeviceVK::FuseWorker, this);
+	}
+	m_fuse_cv.notify_one();
+	return 0;
+}
 
+void GSDeviceVK::FuseWorker()
+{
+	std::unique_lock lock(m_fuse_mutex);
+	for (;;)
+	{
+		m_fuse_cv.wait(lock, [this] { return m_fuse_stop || !m_fuse_jobs.empty(); });
+		if (m_fuse_stop)
+			return;
+		auto job = std::move(m_fuse_jobs.front());
+		m_fuse_jobs.pop_front();
+		lock.unlock();
+		const u8 id = BuildFusedShader(job.second);
+		lock.lock();
+		m_fused_pending.erase(job.first);
+		m_fused_ids.emplace(std::move(job.first), id);
+	}
+}
+
+void GSDeviceVK::StopFuseWorker()
+{
+	if (!m_fuse_thread.joinable())
+		return;
+	// A proof the worker waits on is submitted first, so that it does not wait out its timeout.
+	SubmitFuseProofs();
+	{
+		std::unique_lock lock(m_fuse_mutex);
+		m_fuse_stop = true;
+		m_fuse_jobs.clear();
+	}
+	m_fuse_cv.notify_all();
+	m_fuse_thread.join();
+	SubmitFuseProofs();
+}
+
+void GSDeviceVK::SubmitFuseProofs()
+{
+	std::vector<FuseSubmit> subs;
+	{
+		std::unique_lock lock(m_fuse_mutex);
+		subs.swap(m_fuse_submits);
+		m_fuse_submits_waiting.store(false, std::memory_order_release);
+	}
+	for (const FuseSubmit& s : subs)
+	{
+		const VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &s.cb, 0, nullptr};
+		vkQueueSubmit(m_graphics_queue, 1, &si, s.fence);
+	}
+}
+
+u8 GSDeviceVK::BuildFusedShader(const FuseProgram& prog)
+{
 	u8 id = 0;
 	FuseGenOpt gen;
 	gen.s_dead = ProveSourceDead(prog);
@@ -811,7 +942,7 @@ u8 GSDeviceVK::CreateFusedShader(const FuseProgram& prog)
 	if (!src.empty())
 	{
 #ifdef __ANDROID__
-		if (FILE* f = std::fopen(fmt::format("/sdcard/Android/data/com.armsx2/files/fused_{}.glsl", m_fused_modules.size() + 1).c_str(), "w"))
+		if (FILE* f = std::fopen(fmt::format("/sdcard/Android/data/com.armsx2/files/fused_{}.glsl", m_fused_count.load() + 1).c_str(), "w"))
 		{
 			std::fwrite(src.data(), 1, src.size(), f);
 			std::fclose(f);
@@ -819,13 +950,20 @@ u8 GSDeviceVK::CreateFusedShader(const FuseProgram& prog)
 #endif
 		if (VkShaderModule mod = g_vulkan_shader_cache->GetFragmentShader(src))
 		{
-			m_fused_modules.push_back(mod);
-			id = static_cast<u8>(m_fused_modules.size());
-			Console.WriteLn("Fused shader %u built (%zu steps, %zu instances)", id, prog.steps.size(), prog.inst.size());
+			std::unique_lock lock(m_fuse_mutex);
+			const u32 n = m_fused_count.load(std::memory_order_relaxed);
+			if (n < m_fused_modules.size())
+			{
+				m_fused_modules[n] = mod;
+				m_fused_count.store(n + 1, std::memory_order_release);
+				id = static_cast<u8>(n + 1);
+				Console.WriteLn("Fused shader %u built (%zu steps, %zu instances)", id, prog.steps.size(), prog.inst.size());
+			}
+			else
+				vkDestroyShaderModule(m_device, mod, nullptr);
 		}
 		else
 			Console.Error("Fused shader: compile failed");
 	}
-	m_fused_ids.emplace(std::move(key), id);
 	return id;
 }

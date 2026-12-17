@@ -479,6 +479,15 @@ fun RendererTab(state: MutableState<Settings>) {
             }
             SettingsDivider()
             ToggleRow(
+                str("renderer.fifo.label"),
+                s.display.presentFifo,
+                description = str("renderer.fifo.description"),
+                field = "presentFifo",
+            ) {
+                apply(s.copy(display = s.display.copy(presentFifo = it)))
+            }
+            SettingsDivider()
+            ToggleRow(
                 str("renderer.shadeboost.label"),
                 s.graphics.shadeBoost,
                 description = str("renderer.shadeboost.description"),

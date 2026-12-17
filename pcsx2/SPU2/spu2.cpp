@@ -292,6 +292,7 @@ void SPU2::UpdateOutputPaused()
 void SPU2::InternalReset(bool psxmode)
 {
 	spu2Mix = MULTI_ISA_SELECT(spu2Mix);
+	spu2MixBlock = MULTI_ISA_SELECT(spu2MixBlock);
 	ReverbDownsample = MULTI_ISA_SELECT(ReverbDownsample);
 	ReverbUpsample = MULTI_ISA_SELECT(ReverbUpsample);
 
@@ -463,6 +464,8 @@ void SPU2::CheckForConfigChanges(const Pcsx2Config& old_config)
 void SPU2async()
 {
 	IOP_SIDE_ASSERT();
+	if (SPU2MayWait(psxRegs.cycle))
+		return;
 	TimeUpdate(psxRegs.cycle);
 }
 
@@ -483,6 +486,9 @@ u16 SPU2read(u32 rmem)
 
 	if (omem == 0x1f9001AC)
 	{
+		// Reads SPU2 RAM, so the samples that were let wait come first.
+		if (psxRegs.cycle - lClocks >= 2 * 768 && psxRegs.cycle > lClocks)
+			TimeUpdate(psxRegs.cycle);
 		Cores[core].ActiveTSA = Cores[core].TSA;
 		for (int i = 0; i < 2; i++)
 		{

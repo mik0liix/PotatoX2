@@ -100,8 +100,6 @@ set(pcsx2Sources
 	LayeredSettingsInterface.cpp
 	INISettingsInterface.cpp
 	Interpreter.cpp
-	ee2/Ee2.cpp
-	ee2/Ee2Vu.cpp
 	IopBios.cpp
 	IopCounters.cpp
 	IopDma.cpp
@@ -113,6 +111,8 @@ set(pcsx2Sources
 	IopThread/IopLagControl.cpp
 	IopThread/IopLagRules.cpp
 	IopThread/IopPlacement.cpp
+	AutoPlace/CoreMap.cpp
+	AutoPlace/Trials.cpp
 	IopThread/IopThread.cpp
 	IopThread/IopThreadMode.cpp
 	IopThread/IopThreadVm.cpp
@@ -223,6 +223,8 @@ set(pcsx2Headers
 	IopThread/EeBridge.h
 	IopThread/IopBridge.h
 	IopThread/IopPlacement.h
+	AutoPlace/CoreMap.h
+	AutoPlace/Trials.h
 	IopThread/IopThread.h
 	IopThread/IopThreadMode.h
 	IopThread/IopThreadVm.h
@@ -652,6 +654,7 @@ set(pcsx2GSSources
 	GS/Renderers/HW/GSRendererHWBurstMemo.cpp
 	GS/Renderers/HW/GSRendererHWCopyRuns.cpp
 	GS/Renderers/HW/GSTextureCache.cpp
+	GS/Renderers/HW/GSHashPlate.cpp
 	GS/Renderers/HW/GSTextureReplacementLoaders.cpp
 	GS/Renderers/HW/GSTextureReplacements.cpp
 	GS/Renderers/HW/GSTextureUpscaler.cpp
@@ -765,6 +768,7 @@ set(pcsx2GSHeaders
 	GS/Renderers/HW/GSSpriteEdgeSnap.h
 	GS/Renderers/HW/GSTexelAddressedDraw.h
 	GS/Renderers/HW/GSTextureCache.h
+	GS/Renderers/HW/GSHashPlate.h
 	GS/Renderers/HW/GSTextureReplacements.h
 	GS/Renderers/HW/GSTextureUpscaleSupport.h
 	GS/Renderers/HW/GSTextureUpscaler.h
@@ -877,6 +881,7 @@ if(USE_VULKAN)
 		GS/Renderers/Vulkan/VKBuilders.cpp
 		GS/Renderers/Vulkan/VKLibretro.cpp
 		GS/Renderers/Vulkan/VKLoader.cpp
+		GS/Renderers/Vulkan/VKRecLink.cpp
 		GS/Renderers/Vulkan/VKCensus.cpp
 		GS/DriverReport/GSDriverReportVulkan.cpp
 		GS/Renderers/Vulkan/VKShaderCache.cpp
@@ -952,6 +957,7 @@ if(USE_VULKAN)
 		GS/Renderers/Vulkan/VKEntryPoints.h
 		GS/Renderers/Vulkan/VKEntryPoints.inl
 		GS/Renderers/Vulkan/VKLoader.h
+		GS/Renderers/Vulkan/VKRecLink.h
 		GS/Renderers/Vulkan/VKShaderCache.h
 		GS/Renderers/Vulkan/VKStreamBuffer.h
 		GS/Renderers/Vulkan/VKSwapChain.h
@@ -1095,12 +1101,12 @@ set(pcsx2IPUHeaders
 	IPU/yuv2rgb.h
 )
 
-# The PS2 runtime subsystems' functions together, in pipeline order (pcsx2/ee2/hotorder.txt, made by
-# pcsx2/ee2/hotorder.sh from the object files, not from a game's profile): fewer code pages on the EE
+# The PS2 runtime subsystems' functions together, in pipeline order (pcsx2/hotorder.txt, made by
+# pcsx2/hotorder.sh from the object files, not from a game's profile): fewer code pages on the EE
 # thread. PC fetch model of the Cortex-A75, GoW2: iTLB misses -3.7% (3 pairs, 2026-12-14).
 option(PCSX2_HOT_ORDER "Link the PS2 runtime functions in pipeline order (lld)" ON)
-if(PCSX2_HOT_ORDER AND ANDROID AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ee2/hotorder.txt")
-	target_link_options(PCSX2_FLAGS INTERFACE "-Wl,--symbol-ordering-file=${CMAKE_CURRENT_SOURCE_DIR}/ee2/hotorder.txt" "-Wl,--no-warn-symbol-ordering")
+if(PCSX2_HOT_ORDER AND ANDROID AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/hotorder.txt")
+	target_link_options(PCSX2_FLAGS INTERFACE "-Wl,--symbol-ordering-file=${CMAKE_CURRENT_SOURCE_DIR}/hotorder.txt" "-Wl,--no-warn-symbol-ordering")
 endif()
 
 if(DISABLE_ADVANCE_SIMD AND ARCH_X86)

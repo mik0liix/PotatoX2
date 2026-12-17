@@ -30,6 +30,7 @@ target_sources(common PRIVATE
 	ProgressCallback.cpp
 	ReadbackSpinManager.cpp
 	Semaphore.cpp
+	WaitMap.cpp
 	SettingsWrapper.cpp
 	SHA256.cpp
 	SmallString.cpp
@@ -87,6 +88,7 @@ target_sources(common PRIVATE
 	Timer.h
 	TextureDecompress.h
 	Threading.h
+	WaitMap.h
 	VectorIntrin.h
 	WAVWriter.h
 	WindowInfo.h

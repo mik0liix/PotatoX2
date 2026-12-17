@@ -68,7 +68,7 @@ struct VuAotWBlock
 // defaults; pcsx2-vurunner's background arm copies its own).
 struct VuAotRegionOptions
 {
-	s32 maxVHomes = 14, maxGHomes = 6;
+	s32 maxVHomes = 16, maxGHomes = 11; // RegionTier's defaults
 	bool schedule = true, splitHomes = true, stickyAcc = true, accAlways = false, handoffLiveness = true, dump = false;
 	bool dropSticky = true;
 	int dropStickyMutation = 0;

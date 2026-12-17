@@ -463,6 +463,9 @@ data class DisplaySettings(
     /** EmuCore/GS/VsyncEnable — sync presentation to the display refresh (less
      *  tearing/smoother, slightly higher latency). Applies on game restart. */
     val vsyncEnable: Boolean = false,
+    /** EmuCore/GS/DisableMailboxPresentation — FIFO presentation instead of Mailbox: every frame is shown, for
+     *  phones faster than their screen. Off by default: FIFO slows phones that cannot keep up with the screen. */
+    val presentFifo: Boolean = false,
 )
 
 /** Hardware and software renderer fixes, including the upscaling fixes (EmuCore/GS). Part of [Settings]. */
@@ -1460,6 +1463,7 @@ data class Settings(
             ),
             display = this.display.copy(
                 vsyncEnable = boolAt("EmuCore/GS/VsyncEnable") ?: this.display.vsyncEnable,
+                presentFifo = boolAt("EmuCore/GS/DisableMailboxPresentation") ?: this.display.presentFifo,
                 screenOffsets = boolAt("EmuCore/GS/pcrtc_offsets") ?: this.display.screenOffsets,
                 showOverscan = boolAt("EmuCore/GS/pcrtc_overscan") ?: this.display.showOverscan,
                 antiBlur = boolAt("EmuCore/GS/pcrtc_antiblur") ?: this.display.antiBlur,
@@ -1864,6 +1868,7 @@ data class Settings(
         put("EmuCore/GS", "OsdColor", "int", (osd.osdColor and 0xFFFFFF).toString())
         put("EmuCore/GS", "OsdPerformancePos", "int", osd.osdPosition.coerceIn(0, 9).toString())
         put("EmuCore/GS", "VsyncEnable", "bool", display.vsyncEnable.toString())
+        put("EmuCore/GS", "DisableMailboxPresentation", "bool", display.presentFifo.toString())
         put("EmuCore/GS", "OsdShowVPS", "bool", osd.osdShowVps.toString())
         put("EmuCore/GS", "OsdShowSpeed", "bool", osd.osdShowSpeed.toString())
         put("EmuCore/GS", "OsdShowCPU", "bool", osd.osdShowCpu.toString())
@@ -2215,6 +2220,7 @@ data class Settings(
         put("osdColor", osd.osdColor)
         put("osdPosition", osd.osdPosition)
         put("vsyncEnable", display.vsyncEnable)
+        put("presentFifo", display.presentFifo)
         put("osdShowVps", osd.osdShowVps)
         put("osdShowSpeed", osd.osdShowSpeed)
         put("osdShowCpu", osd.osdShowCpu)
@@ -2463,6 +2469,7 @@ data class Settings(
                     json.optBoolean("hwAat", def.display.hwAccurateAlphaTest),
                 ),
                     vsyncEnable = json.optBoolean("vsyncEnable", def.display.vsyncEnable),
+                    presentFifo = json.optBoolean("presentFifo", def.display.presentFifo),
                 ),
                 hwFixes = HwFixesSettings(
                     skipDrawStart = json.optInt("skipDrawStart", def.hwFixes.skipDrawStart),
@@ -2876,6 +2883,7 @@ data class Settings(
             if (current.osd.osdColor != base.osd.osdColor) j.put("osdColor", current.osd.osdColor)
             if (current.osd.osdPosition != base.osd.osdPosition) j.put("osdPosition", current.osd.osdPosition)
             if (current.display.vsyncEnable != base.display.vsyncEnable) j.put("vsyncEnable", current.display.vsyncEnable)
+            if (current.display.presentFifo != base.display.presentFifo) j.put("presentFifo", current.display.presentFifo)
             if (current.osd.osdShowVps != base.osd.osdShowVps) j.put("osdShowVps", current.osd.osdShowVps)
             if (current.osd.osdShowSpeed != base.osd.osdShowSpeed) j.put("osdShowSpeed", current.osd.osdShowSpeed)
             if (current.osd.osdShowCpu != base.osd.osdShowCpu) j.put("osdShowCpu", current.osd.osdShowCpu)
@@ -3060,6 +3068,7 @@ data class Settings(
                 else -> base.display.hwAccurateAlphaTest
             },
                 vsyncEnable = if (overrides.has("vsyncEnable")) overrides.getBoolean("vsyncEnable") else base.display.vsyncEnable,
+                presentFifo = if (overrides.has("presentFifo")) overrides.getBoolean("presentFifo") else base.display.presentFifo,
             ),
             hwFixes = HwFixesSettings(
                 skipDrawStart = if (overrides.has("skipDrawStart")) overrides.getInt("skipDrawStart") else base.hwFixes.skipDrawStart,

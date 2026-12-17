@@ -27,6 +27,7 @@
 #include "common/Console.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 #ifdef __ANDROID__
@@ -131,11 +132,14 @@ bool GSDevice::StripFuseTake(GSHWDrawConfig& config)
 {
 	if (m_strip_fuse_on < 0)
 	{
-		m_strip_fuse_on = 0;
+		m_strip_fuse_on = 2; // on by default; DEBUG_ARMSX2_STRIPFUSE / debug.armsx2.stripfuse=0 switches it off
+		// The polygon (eerunner under qemu) has no property service: DEBUG_ARMSX2_STRIPFUSE=1|2 there.
+		if (const char* e = std::getenv("DEBUG_ARMSX2_STRIPFUSE"); e && (*e == '0' || *e == '1' || *e == '2'))
+			m_strip_fuse_on = *e - '0';
 #ifdef __ANDROID__
 		char v[PROP_VALUE_MAX] = {};
-		__system_property_get("debug.armsx2.stripfuse", v);
-		m_strip_fuse_on = v[0] == '1' ? 1 : v[0] == '2' ? 2 : 0;
+		if (__system_property_get("debug.armsx2.stripfuse", v) > 0)
+			m_strip_fuse_on = v[0] == '1' ? 1 : v[0] == '2' ? 2 : 0;
 #endif
 	}
 	if (!m_strip_fuse_on)

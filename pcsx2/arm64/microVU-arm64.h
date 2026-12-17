@@ -1524,6 +1524,7 @@ __fi static void mVUemitModelCall(microVU& mVU, int stub)
 
 // ARM64 helper .inl files + shared analysis/tables
 //------------------------------------------------------------------
+#include "arm64/VuOff-arm64.h"
 #include "microVU_Clamp-arm64.inl"
 #include "microVU_Misc-arm64.inl"
 #include "microVU_Alloc-arm64.inl"

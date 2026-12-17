@@ -101,8 +101,12 @@ static void maskedVecWrite(const a64::VRegister& reg, const a64::MemOperand& add
 	}
 }
 
+dVif1Last g_dVif1Last = {};
+
 void dVifReset(int idx)
 {
+	if (idx)
+		g_dVif1Last.resets++;
 	EECycleRate::NoteVifReset();
 
 	nVif[idx].vifBlocks.reset();
@@ -374,6 +378,115 @@ void VifUnpackNEON_Dynarec::EmitCopyRows(const std::vector<CopyRow>& rows) const
 	}
 }
 
+// The rows of an unmasked V4-8, V4-16 or V2-16 unpack with no mode, in the order CompileRoutine
+// collected them. As many rows as a quadword of the packet holds are loaded at once (two quadwords,
+// where the pair form reaches) and widened together; rows whose sources do not follow each other (a
+// fill's repeated one) and the last few go out one by one. No load reads past the packet's last row.
+void VifUnpackNEON_Dynarec::EmitWidenRows(int upkNum, const std::vector<CopyRow>& rows) const
+{
+	constexpr s64 pair_reach = 1008;
+	const a64::Register dst_base = dstIndirect.GetBaseRegister();
+	const a64::Register src_base = srcIndirect.GetBaseRegister();
+	const s64 size = nVifT[upkNum]; // bytes of a row in the packet
+	const size_t per_quad = static_cast<size_t>(16 / size);
+
+	const auto widen8 = [&](int d, int s, bool high) {
+		const a64::VRegister vd = armQRegister(d).V8H(), vs = high ? armQRegister(s).V16B() : armQRegister(s).V8B();
+		if (high)
+			usn ? armAsm->Ushll2(vd, vs, 0) : armAsm->Sshll2(vd, vs, 0);
+		else
+			usn ? armAsm->Ushll(vd, vs, 0) : armAsm->Sshll(vd, vs, 0);
+	};
+	const auto widen16 = [&](int d, int s, bool high) {
+		const a64::VRegister vd = armQRegister(d).V4S(), vs = high ? armQRegister(s).V8H() : armQRegister(s).V4H();
+		if (high)
+			usn ? armAsm->Ushll2(vd, vs, 0) : armAsm->Sshll2(vd, vs, 0);
+		else
+			usn ? armAsm->Ushll(vd, vs, 0) : armAsm->Sshll(vd, vs, 0);
+	};
+	const auto store2 = [&](int a, int b, size_t i) {
+		const s64 to = rows[i].first;
+		if (rows[i + 1].first == to + 16 && to <= pair_reach)
+			armAsm->Stp(armQRegister(a), armQRegister(b), a64::MemOperand(dst_base, to));
+		else
+		{
+			armAsm->Str(armQRegister(a), a64::MemOperand(dst_base, to));
+			armAsm->Str(armQRegister(b), a64::MemOperand(dst_base, rows[i + 1].first));
+		}
+	};
+	// the rows of the quadword in register q, from row i on (registers 2 to 7 are free: no mask, no mode)
+	const auto quad = [&](int q, size_t i) {
+		if (upkNum == 0xe) // V4-8: 4 rows
+		{
+			widen8(2, q, false);
+			widen8(3, q, true);
+			widen16(4, 2, false);
+			widen16(5, 2, true);
+			widen16(6, 3, false);
+			widen16(7, 3, true);
+			store2(4, 5, i);
+			store2(6, 7, i + 2);
+		}
+		else if (upkNum == 0xd) // V4-16: 2 rows
+		{
+			widen16(2, q, false);
+			widen16(3, q, true);
+			store2(2, 3, i);
+		}
+		else // V2-16: 4 rows, each v1v0v1v0
+		{
+			widen16(2, q, false);
+			widen16(3, q, true);
+			armAsm->Dup(armQRegister(4).V2D(), armQRegister(2).V2D(), 0);
+			armAsm->Dup(armQRegister(5).V2D(), armQRegister(2).V2D(), 1);
+			armAsm->Dup(armQRegister(6).V2D(), armQRegister(3).V2D(), 0);
+			armAsm->Dup(armQRegister(7).V2D(), armQRegister(3).V2D(), 1);
+			store2(4, 5, i);
+			store2(6, 7, i + 2);
+		}
+	};
+	// rows from i on whose sources follow each other, up to n
+	const auto run = [&](size_t i, size_t n) {
+		size_t k = 1;
+		while (k < n && i + k < rows.size() && rows[i + k].second == rows[i].second + static_cast<s64>(k) * size)
+			k++;
+		return k;
+	};
+
+	for (size_t i = 0; i < rows.size();)
+	{
+		const s64 from = rows[i].second;
+		const size_t n = run(i, per_quad * 2);
+		if (n == per_quad * 2 && from <= pair_reach && (from & 15) == 0)
+		{
+			armAsm->Ldp(armQRegister(0), armQRegister(1), a64::MemOperand(src_base, from));
+			quad(0, i);
+			quad(1, i + per_quad);
+			i += per_quad * 2;
+		}
+		else if (n >= per_quad)
+		{
+			armAsm->Ldr(armQRegister(0), a64::MemOperand(src_base, from));
+			quad(0, i);
+			i += per_quad;
+		}
+		else
+		{
+			if (upkNum == 0xd)
+				armAsm->Ldr(armQRegister(0).D(), a64::MemOperand(src_base, from));
+			else
+				armAsm->Ldr(armQRegister(0).S(), a64::MemOperand(src_base, from));
+			if (upkNum == 0xe)
+				widen8(0, 0, false);
+			widen16(0, 0, false);
+			if (upkNum == 0x5)
+				armAsm->Dup(armQRegister(0).V2D(), armQRegister(0).V2D(), 0);
+			armAsm->Str(armQRegister(0), a64::MemOperand(dst_base, rows[i].first));
+			i++;
+		}
+	}
+}
+
 void VifUnpackNEON_Dynarec::CompileRoutine()
 {
 	const int wl = vB.wl ? vB.wl : 256; //0 is taken as 256 (KH2)
@@ -398,6 +511,9 @@ void VifUnpackNEON_Dynarec::CompileRoutine()
 	// between the two. Collect those rows rather than emit them, so
 	// EmitCopyRows can see which ones are adjacent.
 	const bool straight_copy = (upkNum == 0xc) && !doMask && !doMode;
+	// The same for the formats that are widened several rows at a time (vifoff bit 8192: one by one).
+	const bool widen = (upkNum == 0xe || upkNum == 0xd || upkNum == 0x5) && !doMask && !doMode && !(g_vifoff & 8192);
+	const bool collect = straight_copy || widen;
 	std::vector<CopyRow> copy_rows;
 
 	while (vNum)
@@ -408,7 +524,7 @@ void VifUnpackNEON_Dynarec::CompileRoutine()
 		if (vCL < cycleSize)
 		{
 			ModUnpack(upkNum, false);
-			if (straight_copy)
+			if (collect)
 				copy_rows.emplace_back(dstIndirect.GetOffset(), srcIndirect.GetOffset());
 			else
 			{
@@ -426,7 +542,7 @@ void VifUnpackNEON_Dynarec::CompileRoutine()
 		}
 		else if (isFill)
 		{
-			if (straight_copy)
+			if (collect)
 				copy_rows.emplace_back(dstIndirect.GetOffset(), srcIndirect.GetOffset());
 			else
 			{
@@ -451,6 +567,8 @@ void VifUnpackNEON_Dynarec::CompileRoutine()
 
 	if (straight_copy)
 		EmitCopyRows(copy_rows);
+	else if (widen)
+		EmitWidenRows(upkNum, copy_rows);
 
 	if (doMode >= 2)
 		writeBackRow();
@@ -558,6 +676,11 @@ _vifT __fi void dVifUnpack(const u8* data, bool isFill)
 		if ((startmem + b->length) <= endmem) [[likely]]
 		{
 #if 1
+			if constexpr (idx)
+			{
+				g_dVif1Last.startPtr = b->startPtr;
+				g_dVif1Last.length = b->length;
+			}
 			// No wrapping, you can run the fast dynarec
 			((nVifrecCall)b->startPtr)((uptr)startmem, (uptr)data);
 #else
@@ -584,6 +707,8 @@ _vifT __fi void dVifUnpack(const u8* data, bool isFill)
 		{
 			VIF_LOG("Running Interpreter Block: nVif%x - VU Mem Ptr Overflow; falling back to interpreter. Start = %x End = %x num = %x, wl = %x, cl = %x",
 				v.idx, vif.tag.addr, vif.tag.addr + (block.num * 16), block.num, block.wl, block.cl);
+			if constexpr (idx)
+				g_dVif1Last.startPtr = 0;
 			_nVifUnpack(idx, data, vifRegs.mode, isFill);
 		}
 	}

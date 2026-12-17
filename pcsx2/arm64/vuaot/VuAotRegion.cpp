@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 ARMSX2 Dev Team
 // SPDX-License-Identifier: GPL-3.0+
 
+#include <cstdlib>
 #include "VuAotRegion.h"
 
 #include "VuAotIR.h"
@@ -9,6 +10,7 @@
 #include "common/Assertions.h"
 #include "arm64/AsmHelpers.h"
 #include "arm64/microVU_Misc-arm64.h"
+#include "arm64/VuOff-arm64.h"
 #include "vixl/aarch64/disasm-aarch64.h"
 
 #include <algorithm>
@@ -30,8 +32,10 @@ namespace vuaot
 		// address of microVU's own code for the block once a bail has compiled it.
 		constexpr s32 kBailSlot = 8;
 		constexpr int kMemBaseReg = 27;
-		constexpr int kVHomeRegs[] = {31, 30, 29, 27, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15};
-		constexpr int kGHomeRegs[] = {26, 15, 14, 13, 12, 11};
+		// Past the first 14 the homes come out of the lowering's pool (v13/v14 stay with the sticky
+		// accumulators): RegionTier::maxVHomes decides how many.
+		constexpr int kVHomeRegs[] = {31, 30, 29, 27, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 12, 11, 10, 9, 8, 7};
+		constexpr int kGHomeRegs[] = {26, 27, 15, 14, 13, 12, 11, 9, 7, 6, 5, 4}; // past 6: from the pool (RegionTier::maxGHomes)
 		// With the sticky accumulators (LowerEnv::stickyAcc) these registers, the
 		// top of the allocation pools, are reserved for the whole region.
 		constexpr int kSaZReg = 14, kSaSReg = 13, kStkReg = 10;
@@ -170,6 +174,11 @@ namespace vuaot
 			bool checkpoint = false;
 			u32 need = 1;                  // budget that guarantees no microVU test fails before the next test
 			a64::Label bail, entryBail;
+			a64::Label bailSub; // the checkpoint's fused test: its cycles back on the counter, then bail
+			// The counter at the node's head is this much ahead: these cycles are already off it
+			// (PlanCycles). `out`: the same at its end, for every internal link it takes.
+			s32 paid = 0, out = 0;
+			a64::Label entryPay; // entries from microVU: take `paid` off, then the head
 			u32 slot = 0; // the first of the node's two placement slots
 			// Variant merging (RegionTier::merge): the node whose body this one runs (itself
 			// unless `alias`). An alias keeps its identity (block, key, entry stub, bail record)
@@ -191,6 +200,12 @@ namespace vuaot
 			std::unique_ptr<a64::Label> label;
 		};
 		std::vector<Edge> edges_;
+		struct PaidExit // a link out of the region from a node whose end has cycles paid ahead: given back first
+		{
+			int from, target;
+			std::unique_ptr<a64::Label> label;
+		};
+		std::vector<PaidExit> paidExits_;
 
 		RegionTier& t_;
 		const MvuEmitEnv& env_;
@@ -200,6 +215,8 @@ namespace vuaot
 		std::vector<std::unique_ptr<Exit>> exits_;
 		std::vector<HomeMap> maps_; // per map: the homes its nodes keep variables in
 		bool hasMem_ = false;
+		// The homes did not fit some node: this region's maps use at most 14 / 6 homes.
+		int narrow_ = 0; // 0: the tier's home caps, 1: at most 16 / 8, 2: 14 / 6
 
 		ir::BuildOptions BuildOpts() const
 		{
@@ -244,6 +261,7 @@ namespace vuaot
 		void ChooseHomes(int map, const std::vector<u32>& weight);
 		void ChooseWMem(const std::vector<u32>& weight);
 		void PlanChecks();
+		void PlanCycles();
 		void MergeVariants();
 		static u64 CodeHash(const Node& n);
 		static bool SameCode(const Node& a, const Node& b);
@@ -254,6 +272,20 @@ namespace vuaot
 		bool WantsAcc() const;
 		void FindLoops(std::vector<int>& comp, std::vector<u8>& cyclic, int& ncomp) const;
 		void ComputeDirty();
+		void ChooseNonNeg();
+		// The variables some node of the region changes (exits store only their homes).
+		void ComputeRegionWritten();
+		std::vector<LiveSet> nodeWritten_;
+		const LiveSet* ExitWritten(const Node& n) const
+		{
+			if (vuOffBits() & 4096)
+				return nullptr;
+			for (size_t i = 0; i < nodes_.size(); i++)
+				if (nodes_[i].get() == &n)
+					return &nodeWritten_[i];
+			return nullptr;
+		}
+		u8 nonNegLanes_[32] = {};
 		bool AccPays();
 		void DirtyIn(const std::vector<NodeLowering::ChainEffect>& eff, std::vector<u8>& in) const;
 		void Emit(const u8*& regionEnd);
@@ -262,6 +294,7 @@ namespace vuaot
 		std::vector<int> pendingJumps_; // JR nodes whose recorded targets are resolved after the static walk
 		void Jump(int from, int target, int next);
 		a64::Label* Target(int from, int target);
+		a64::Label* LinkTarget(int map, int target);
 	};
 
 	// microVU's normBranchCompile / condBranch: search, else compile now.
@@ -416,6 +449,106 @@ namespace vuaot
 		for (size_t i = 0; i < NN; i++)
 			if (!nodes_[i]->alias)
 				nodes_[i]->need = static_cast<u32>(std::min<s64>(need[i], 0x7fffffff));
+	}
+
+	// Where the cycles come off the counter. Nothing inside a stretch reads the counter, so
+	// the stretch's checkpoint takes the cycles of the longest path through it at once and the
+	// nodes on that path take none; one on a shorter path gives the difference back. All links
+	// out of one node leave the counter alike, so the nodes they reach share one amount. At a
+	// checkpoint's head, a program end and a jump the counter is exact; a link out of the region
+	// and an entry from microVU correct it on their own, out of line.
+	void RegionBuilder::PlanCycles()
+	{
+		const size_t NN = nodes_.size();
+		for (auto& n : nodes_)
+			n->paid = n->out = 0;
+		if (vuOffBits() & 1048576)
+			return;
+		std::vector<int> cls(NN + 1);
+		for (size_t i = 0; i <= NN; i++)
+			cls[i] = static_cast<int>(i);
+		const int exact = static_cast<int>(NN); // the class whose amount is 0
+		const auto find = [&](int v) {
+			while (cls[v] != v)
+				v = cls[v] = cls[cls[v]];
+			return v;
+		};
+		std::vector<int> link(NN, -1); // a node one of the node's internal links reaches
+		for (size_t i = 0; i < NN; i++)
+		{
+			const Node& n = *nodes_[i];
+			if (n.alias)
+				continue;
+			const auto edge = [&](int t) {
+				if (t < 0 || t == 0x7fffffff)
+					return;
+				if (link[i] < 0)
+					link[i] = t;
+				cls[find(t)] = find(link[i]);
+			};
+			edge(n.taken);
+			if (n.br.endKind == BlockEnd::CondBranch)
+				edge(n.fall);
+			for (const auto& j : n.jumps)
+				edge(j.second);
+			if (n.br.endKind == BlockEnd::Jump && link[i] >= 0)
+				cls[find(link[i])] = find(exact);
+			if (n.checkpoint)
+				cls[find(static_cast<int>(i))] = find(exact);
+		}
+		std::vector<std::vector<int>> members(NN + 1);
+		for (size_t i = 0; i < NN; i++)
+			if (!nodes_[i]->alias)
+				members[find(static_cast<int>(i))].push_back(static_cast<int>(i));
+		const auto after = [&](int i) { return link[i] < 0 ? find(exact) : find(link[i]); };
+		// the most any path from the class spends before the counter is exact again
+		std::vector<s64> pay(NN + 1, -1);
+		std::vector<u8> open(NN + 1, 0);
+		pay[find(exact)] = 0;
+		for (size_t root = 0; root < NN; root++)
+		{
+			if (nodes_[root]->alias || pay[find(static_cast<int>(root))] >= 0)
+				continue;
+			std::vector<int> st{find(static_cast<int>(root))};
+			while (!st.empty())
+			{
+				const int c = st.back();
+				if (pay[c] >= 0)
+				{
+					st.pop_back();
+					continue;
+				}
+				open[c] = 1;
+				bool waits = false;
+				s64 m = 0;
+				for (int i : members[c])
+				{
+					const int a = after(i);
+					if (pay[a] < 0 && open[a])
+						pay[a] = 0; // the classes form a cycle: exact here
+					if (pay[a] < 0)
+					{
+						st.push_back(a);
+						waits = true;
+						break;
+					}
+					m = std::max<s64>(m, static_cast<s64>(nodes_[i]->br.cycles) + pay[a]);
+				}
+				if (waits)
+					continue;
+				if (pay[c] < 0)
+					pay[c] = m < 4096 ? m : 0;
+				st.pop_back();
+			}
+		}
+		for (size_t i = 0; i < NN; i++)
+		{
+			Node& n = *nodes_[i];
+			if (n.alias)
+				continue;
+			n.paid = static_cast<s32>(pay[find(static_cast<int>(i))]);
+			n.out = static_cast<s32>(pay[after(static_cast<int>(i))]);
+		}
 	}
 
 	// The IR of a node, hashed: everything the lowering reads (MergeVariants confirms a match
@@ -633,6 +766,45 @@ namespace vuaot
 				m.set(var::C(e.fC));
 			return m;
 		}
+
+		// What a block entered with pipeline state `k` can still see of the pending state and of
+		// the flag rings; the rest holds nothing for it or for any block after it.
+		//  - The VI backup is read only by a branch on the register k.viBackUp names (a write in
+		//    the branch's own block makes its own backup); the kick address only by the transfer
+		//    k.xgkick counts down to; the divide flags only while k.q is above 4 (they land in
+		//    the status ring as it passes 4).
+		//  - A ring the state does not match exactly has one readable instance, its newest one
+		//    (setFlags gives the others cycle -1, which FindFlagInst never picks over it). For the
+		//    MAC ring every instance gets -1: then instance 0 is picked, or the newest at a program end.
+		LiveSet KeyMask(const PipeState& k, bool rings)
+		{
+			using namespace ir;
+			LiveSet m;
+			m.set();
+			if (!(vuOffBits() & 65536))
+			{
+				if (!k.viBackUp)
+					m.reset(var::VIBACKUP);
+				if (!k.xgkick)
+					m.reset(var::XGKADDR);
+				if (k.q <= 4)
+					m.reset(var::DIVFLAG);
+			}
+			if (rings && !(vuOffBits() & 131072))
+			{
+				const auto newest = [&](int type) { return static_cast<u32>((((k.flagInfo >> (2 * type + 2)) & 3) - 1) & 3); };
+				for (u32 i = 0; i < 4; i++)
+				{
+					if (!(k.needExactMatch & 1) && i != newest(0))
+						m.reset(var::S(i));
+					if (!(k.needExactMatch & 2) && i != newest(1) && i != 0)
+						m.reset(var::M(i));
+					if (!(k.needExactMatch & 4) && i != newest(2))
+						m.reset(var::C(i));
+				}
+			}
+			return m;
+		}
 	} // namespace
 
 	// What a node reads of the incoming state and what it writes. A node's incoming
@@ -734,13 +906,13 @@ namespace vuaot
 				const auto edge = [&](int t) {
 					if (t == 0x7fffffff)
 						return;
-					o |= (t < 0) ? ring : in[t];
+					o |= (t < 0) ? (ring & KeyMask(exits_[-t - 1]->key, true)) : in[t];
 				};
 				if (n.br.endKind == BlockEnd::EBit)
 					o = n.fn.end.valid ? EndRingBits(n.fn.end) : ring;
 				else if (n.br.endKind == BlockEnd::Jump && n.taken == 0x7fffffff)
 				{
-					o |= ring; // the fallback to microVU's dispatch
+					o |= ring & KeyMask(n.br.end, true); // the fallback to microVU's dispatch
 					for (const auto& j : n.jumps)
 						edge(j.second);
 				}
@@ -764,6 +936,10 @@ namespace vuaot
 			n.bailMask.set();
 			if (!n.checkpoint || !t_.handoffLiveness)
 				continue;
+			LiveSet byKey; // (the variants this body runs for may differ in their keys)
+			for (const auto& v : nodes_)
+				if (v->rep == static_cast<int>(i) || v.get() == &n)
+					byKey |= KeyMask(v->key, true);
 			LiveSet need = in[i];
 			switch (t_.handoffMutation)
 			{
@@ -776,7 +952,7 @@ namespace vuaot
 				default:
 					break;
 			}
-			n.bailMask = ~ring | need;
+			n.bailMask = (~ring | need) & byKey;
 		}
 	}
 
@@ -807,7 +983,7 @@ namespace vuaot
 				if (t < 0)
 				{
 					observe[i] = 1;
-					obsMask[i] |= all;
+					obsMask[i] |= KeyMask(exits_[-t - 1]->key, true);
 				}
 				else if (nodes_[t]->checkpoint)
 				{
@@ -828,6 +1004,10 @@ namespace vuaot
 					Bits m = all;
 					m &= ~RingBits();
 					m |= EndRingBits(n.fn.end);
+					// the end ran the pipeline out and the next program starts from a clear state
+					if (!(vuOffBits() & 65536))
+						for (u32 v : {var::VIBACKUP, var::XGKADDR, var::DIVFLAG})
+							m.reset(v);
 					obsMask[i] |= m;
 				}
 				else
@@ -836,7 +1016,7 @@ namespace vuaot
 			else if (n.br.endKind == BlockEnd::Jump && n.taken == 0x7fffffff)
 			{
 				observe[i] = 1; // the fallback to microVU's dispatch
-				obsMask[i] |= all;
+				obsMask[i] |= KeyMask(n.br.end, true);
 				for (const auto& j : n.jumps)
 					edge(j.second);
 			}
@@ -931,6 +1111,98 @@ namespace vuaot
 					mark(j.second);
 			}
 		}
+	}
+
+	// Forward over the node graph from the entries (each loads every home from its location):
+	// what some path to a node's end may have changed. An exit from that end stores only those.
+	void RegionBuilder::ComputeRegionWritten()
+	{
+		const size_t NN = nodes_.size();
+		std::vector<LiveSet> win(NN);
+		const auto target = [&](int t) { return nodes_[t]->alias ? nodes_[t]->rep : t; };
+		for (bool changed = true; changed;)
+		{
+			changed = false;
+			for (size_t i = 0; i < NN; i++)
+			{
+				const Node& n = *nodes_[i];
+				if (n.alias)
+					continue;
+				const LiveSet out = win[i] | n.def;
+				const auto edge = [&](int t) {
+					if (t == 0x7fffffff || t < 0)
+						return;
+					const int k = target(t);
+					const LiveSet w = win[k] | out;
+					if (w != win[k])
+					{
+						win[k] = w;
+						changed = true;
+					}
+				};
+				edge(n.taken);
+				edge(n.fall);
+				for (const auto& j : n.jumps)
+					edge(j.second);
+			}
+		}
+		nodeWritten_.assign(NN, LiveSet());
+		for (size_t i = 0; i < NN; i++)
+			nodeWritten_[i] = win[nodes_[i]->alias ? nodes_[i]->rep : i] | nodes_[nodes_[i]->alias ? nodes_[i]->rep : i]->def;
+	}
+
+	// LowerEnv::nonNegVF: VF registers the region never writes, read by MAX / MINI, whose lanes
+	// those read hold no negative word now (the entries check that it stays so; a register that
+	// changes sign later only sends entries to microVU's blocks).
+	void RegionBuilder::ChooseNonNeg()
+	{
+		le_.nonNegVF = 0;
+		std::fill(std::begin(nonNegLanes_), std::end(nonNegLanes_), u8(0));
+		if ((vuOffBits() & 32) || !env_.vuState)
+			return;
+		u32 written = 0;
+		u8 lanes[32] = {};
+		for (const auto& np : nodes_)
+		{
+			if (np->alias)
+				continue;
+			for (u32 v = 4; v < 128; v++)
+				if (np->def.test(v))
+					written |= 1u << (v / 4);
+			for (const ir::Inst& in : np->fn.insts)
+			{
+				if (in.op != ir::Op::Fmac || (in.imm & 1))
+					continue;
+				const UpperInst u = DecodeUpper(in.word);
+				if (u.kind != FmacKind::Max && u.kind != FmacKind::Mini)
+					continue;
+				for (size_t k = 0; k < 8 && k < in.args.size(); k++)
+				{
+					const ir::ValueId a = in.args[k];
+					if (!a)
+						continue;
+					const ir::Inst& x = np->fn.insts[a];
+					if (x.op == ir::Op::LiveIn && x.var >= 4 && x.var < 128)
+						lanes[x.var / 4] |= static_cast<u8>(1u << (x.var & 3));
+				}
+			}
+		}
+		const VURegs& regs = *static_cast<const VURegs*>(env_.vuState);
+		for (u32 r = 1; r < 32; r++)
+		{
+			if (!lanes[r] || ((written >> r) & 1))
+				continue;
+			bool ok = true;
+			for (u32 l = 0; l < 4; l++)
+				if (((lanes[r] >> l) & 1) && (regs.VF[r].UL[l] >> 31))
+					ok = false;
+			if (!ok)
+				continue;
+			le_.nonNegVF |= 1u << r;
+			nonNegLanes_[r] = lanes[r];
+		}
+		if (le_.nonNegVF)
+			t_.nonNegRegions_++;
 	}
 
 	void RegionBuilder::ComputeDirty()
@@ -1145,6 +1417,8 @@ namespace vuaot
 					continue;
 				if ((written >> r) & 1)
 					continue;
+				if (r <= 32 && (homes.clampHome[r] >= 0 || homes.clampSlot[r] >= 0))
+					continue; // (its refresh reads the whole home register)
 				s64 gain = 0;
 				for (size_t i = 0; i < NN; i++)
 				{
@@ -1184,9 +1458,10 @@ namespace vuaot
 		const size_t NN = nodes_.size();
 		HomeMap& homes = maps_[map];
 		std::vector<u32> count(var::Count, 0);
-		u32 vf0Uses = 0;
+		u32 vf0Uses = 0, wtUses = 0;
 		u32 clamped[33] = {};
 		bool written[33] = {};
+		u32 writeW[33] = {}; // weight of the nodes that change each vector register (a clamped home's refreshes)
 		u8 seen[var::Count] = {};
 		std::vector<u32> touched;
 		for (size_t ni = 0; ni < NN; ni++)
@@ -1199,6 +1474,7 @@ namespace vuaot
 			const u32 w = weight[ni];
 			const Function& f = n->fn;
 			touched.clear();
+			bool wroteHere[33] = {};
 			const auto mark = [&](u32 key, u8 bit) {
 				if (!seen[key])
 					touched.push_back(key);
@@ -1224,9 +1500,19 @@ namespace vuaot
 							if (!a || (f.insts[a].op == Op::LiveIn && f.insts[a].var == v))
 								continue;
 							if (v < 132)
-								written[v < 128 ? v / 4 : 32] = true; // any write ends a clamped home's validity
+							{
+								written[v < 128 ? v / 4 : 32] = true; // a clamped home then needs refreshing
+								wroteHere[v < 128 ? v / 4 : 32] = true;
+							}
 							if (n->liveOut.test(v))
+							{
 								mark(VecKey(v), 2);
+								// a rename (another variable's incoming value handed on, as the flag
+								// rings do): its source is read here too, a load if it lives in memory
+								// (vuoff bit 8192: only the destination counts)
+								if (!(vuOffBits() & 8192) && f.insts[a].op == Op::LiveIn && f.insts[a].var < var::Count)
+									mark(VecKey(f.insts[a].var), 1);
+							}
 						}
 						continue;
 					}
@@ -1241,7 +1527,18 @@ namespace vuaot
 				seen[v] = 0;
 			}
 			for (u32 r = 1; r <= 32; r++)
+			{
 				clamped[r] += n->clamped[r] ? 2 * w : 0;
+				writeW[r] += wroteHere[r] ? w : 0;
+			}
+			// an xyzw MAC pack in the node: its weights load saved by a register (vuoff bit 32768: none)
+			if (!(vuOffBits() & 32768))
+				for (const Inst& x : f.insts)
+					if (x.op == Op::MacFlags && x.mask == 0xf)
+					{
+						wtUses += w;
+						break;
+					}
 			// VF0 read in the node: one load saved by a VF0 register
 			for (const Inst& x : f.insts)
 				if (x.op == Op::Const && x.type == Type::Vec)
@@ -1251,15 +1548,23 @@ namespace vuaot
 				}
 		}
 		std::vector<std::pair<u32, u32>> vc, gc;
+		// vuoff bit 8: clamped homes only for registers the region never writes.
+		const bool writtenClamp = !(vuOffBits() & 8);
 		if (vf0Uses >= 2)
 			vc.push_back({vf0Uses, 0x2000}); // a VF0 register
+		if (wtUses >= 2)
+			vc.push_back({1, 0x2001}); // a MAC weights register: only one no variable wants (by its use count it displaced better homes)
 		for (u32 r = 1; r <= 32; r++)
 		{
 			const u32 v = r == 32 ? var::ACC(0) : var::VF(r, 0);
 			if (count[v] >= 2)
 				vc.push_back({count[v], v});
+			if (t_.dump && clamped[r])
+				std::printf("  map %d clamped uses vf%u: %u, written %d (weight %u)\n", map, r, clamped[r], written[r] ? 1 : 0, writeW[r]);
 			if (!written[r] && clamped[r] >= 2)
 				vc.push_back({clamped[r], 0x1000 | r}); // a clamped home
+			else if (written[r] && writtenClamp && clamped[r] >= 2 + writeW[r])
+				vc.push_back({clamped[r] - writeW[r], 0x1000 | r}); // one refreshed where the register changes
 		}
 		for (u32 v = 0; v < var::Count; v++)
 			if (GHomeable(v) && count[v] >= 2)
@@ -1272,8 +1577,13 @@ namespace vuaot
 		if (t_.dump)
 			for (const auto& c : gc)
 				std::printf("  map %d home candidate %s: %u\n", map, ir::var::Name(c.second).c_str(), c.first);
-		const size_t nvMax = std::min<size_t>(static_cast<size_t>(std::max(0, t_.maxVHomes)), std::size(kVHomeRegs));
-		const size_t ngMax = std::min<size_t>(static_cast<size_t>(std::max(0, t_.maxGHomes)), std::size(kGHomeRegs));
+		// Past 14 / 6 homes the pools may no longer fit a node (Run checks, then narrows the region);
+		// vuoff bit 2 keeps every region at 14 / 6.
+		const int narrow = (vuOffBits() & 2) ? 2 : narrow_;
+		const s32 vCap = narrow == 2 ? std::min<s32>(t_.maxVHomes, 14) : narrow == 1 ? std::min<s32>(t_.maxVHomes, 16) : t_.maxVHomes;
+		const s32 gCap = narrow == 2 ? std::min<s32>(t_.maxGHomes, 6) : narrow == 1 ? std::min<s32>(t_.maxGHomes, 8) : t_.maxGHomes;
+		const size_t nvMax = std::min<size_t>(static_cast<size_t>(std::max(0, vCap)), std::size(kVHomeRegs));
+		const size_t ngMax = std::min<size_t>(static_cast<size_t>(std::max(0, gCap)), std::size(kGHomeRegs));
 		// Register -> key: a vector variable's lane 0, 0x1000|r for VF r's
 		// clamped copy, 0x2000 for VF0; a general variable.
 		std::vector<u32> vKey(nvMax, 0), gKey(ngMax, 0);
@@ -1295,9 +1605,11 @@ namespace vuaot
 				const int reg = kVHomeRegs[k];
 				if (base.vf0Reg == reg)
 					vKey[k] = 0x2000;
+				if (base.wtReg == reg)
+					vKey[k] = 0x2001;
 				for (u32 r = 1; r <= 32; r++)
 				{
-					if (base.clampHome[r] == reg && !written[r])
+					if (base.clampHome[r] == reg && (!written[r] || writtenClamp))
 						vKey[k] = 0x1000 | r;
 					const u32 v0 = r == 32 ? var::ACC(0) : var::VF(r, 0);
 					if (base.home[v0].kind == HomeKind::VReg && base.home[v0].reg == reg)
@@ -1343,6 +1655,11 @@ namespace vuaot
 			const u32 key = vKey[k];
 			if (!key)
 				continue;
+			if (key == 0x2001)
+			{
+				homes.wtReg = static_cast<s8>(kVHomeRegs[k]);
+				continue;
+			}
 			homed[std::min<u32>(key, 0x2000)] = 1;
 			if (key == 0x2000)
 			{
@@ -1391,6 +1708,19 @@ namespace vuaot
 	a64::Label* RegionBuilder::Target(int from, int target)
 	{
 		const int m = nodes_[from]->map;
+		if (target < 0 && nodes_[from]->out)
+		{
+			for (PaidExit& p : paidExits_)
+				if (p.from == from && p.target == target)
+					return p.label.get();
+			paidExits_.push_back({from, target, std::make_unique<a64::Label>()});
+			return paidExits_.back().label.get();
+		}
+		return LinkTarget(m, target);
+	}
+
+	a64::Label* RegionBuilder::LinkTarget(int m, int target)
+	{
 		if (target < 0)
 		{
 			Exit& e = *exits_[-target - 1];
@@ -1460,6 +1790,7 @@ namespace vuaot
 			armAsm->Ldr(W(8), a64::MemOperand(a64::x24, cyclesOff));
 			armAsm->Cmp(W(8), r.need);
 			armAsm->B(&n.entryBail, a64::lt);
+			EmitNonNegGuard(le_.nonNegVF, nonNegLanes_, le_, &n.entryBail);
 			if (acc_)
 			{
 				// microVU hands over every STATUS instance whole: the chain starts
@@ -1469,7 +1800,7 @@ namespace vuaot
 				armAsm->Movi(Q(kSaZReg).V2D(), 0);
 				armAsm->Movi(Q(kSaSReg).V2D(), 0);
 			}
-			armAsm->Adr(a64::x8, &r.head);
+			armAsm->Adr(a64::x8, r.paid ? &r.entryPay : &r.head);
 			armAsm->B(&loadAll[r.map]);
 		}
 		for (size_t i = 0; i < nodes_.size(); i++)
@@ -1496,13 +1827,28 @@ namespace vuaot
 			// The budget test at a checkpoint (PlanChecks), then the block's
 			// cycles off the counter register.
 			const a64::Register wc = W(kCyclesReg);
-			if (n.checkpoint)
+			// A checkpoint whose own cycles cover what it needs tests the counter as it takes
+			// them: SUBS, then less than zero (a stricter test than `need`, which only sends a
+			// run to microVU's block a little earlier). vuoff bit 512: CMP, branch, SUB.
+			const s32 take = static_cast<s32>(n.br.cycles) + n.out - n.paid;
+			const bool fused = n.checkpoint && take > 0 && n.need <= static_cast<u32>(take) && take < 4096 && !(vuOffBits() & 512);
+			if (fused)
 			{
-				armAsm->Cmp(wc, n.need);
-				armAsm->B(&n.bail, a64::lt);
+				armAsm->Subs(wc, wc, take);
+				armAsm->B(&n.bailSub, a64::lt);
 			}
-			if (n.br.cycles)
-				armAsm->Sub(wc, wc, n.br.cycles);
+			else
+			{
+				if (n.checkpoint)
+				{
+					armAsm->Cmp(wc, n.need);
+					armAsm->B(&n.bail, a64::lt);
+				}
+				if (take > 0)
+					armAsm->Sub(wc, wc, take);
+				else if (take < 0)
+					armAsm->Add(wc, wc, -take);
+			}
 			const u8* bodyStart = armGetCurrentCodePointer();
 			if (t_.profile)
 			{
@@ -1522,7 +1868,11 @@ namespace vuaot
 					if (m.first > at)
 						t_.prof_[pi].segs.push_back({at, m.first, tag});
 					at = m.first;
-					tag = ir::OpName(n.fn.insts[m.second].op);
+					tag = (m.second & kSubMark) && !(m.second & kClampMark) ? std::string(kSubMarkNames[m.second & 0xff]) :
+						(m.second & kClampMark) ? ((m.second & 0xff) == 0xff ? std::string("clamp<multi>")
+																 : "clamp<" + std::string(ir::OpName(static_cast<ir::Op>(m.second & 0xff))) +
+																	   ((m.second >> 8) & 0xff ? ":vf" + std::to_string((m.second >> 8) & 0xff) : std::string()) + ">")
+												: std::string(ir::OpName(n.fn.insts[m.second].op));
 				}
 				if (tailStart > at)
 					t_.prof_[pi].segs.push_back({at, tailStart, tag});
@@ -1546,6 +1896,19 @@ namespace vuaot
 			if (t_.profile && armGetCurrentCodePointer() > tailStart)
 				t_.prof_[pi].segs.push_back({tailStart, armGetCurrentCodePointer(), "tail"});
 		}
+		for (auto& np : nodes_)
+			if (!np->alias && np->entryPay.IsLinked())
+			{
+				armAsm->Bind(&np->entryPay);
+				armAsm->Sub(W(kCyclesReg), W(kCyclesReg), np->paid);
+				armAsm->B(&np->head);
+			}
+		for (PaidExit& p : paidExits_)
+		{
+			armAsm->Bind(p.label.get());
+			armAsm->Add(W(kCyclesReg), W(kCyclesReg), nodes_[p.from]->out);
+			armAsm->B(LinkTarget(nodes_[p.from]->map, p.target));
+		}
 		// Bails: homes back to microVU's locations (from a checkpoint), then
 		// microVU's own code for the block, compiled the first time it is
 		// needed; its record holds the PC, the pipeline state and that code's
@@ -1555,6 +1918,11 @@ namespace vuaot
 			Node& n = *nodes_[i];
 			if (!n.checkpoint || n.alias)
 				continue;
+			if (n.bailSub.IsLinked())
+			{
+				armAsm->Bind(&n.bailSub);
+				armAsm->Add(W(kCyclesReg), W(kCyclesReg), static_cast<s32>(n.br.cycles) + n.out - n.paid);
+			}
 			armAsm->Bind(&n.bail);
 			bailWord(n);
 			armAsm->Adr(a64::x8, &bailEntry);
@@ -1667,7 +2035,7 @@ namespace vuaot
 	{
 		const ir::EndInfo& e = n.fn.end;
 		pxAssertRel(e.valid, "vu-aot region: program end without its end info");
-		EmitStoreHomes(maps_[n.map], le_, env_.offCycles);
+		EmitStoreHomes(maps_[n.map], le_, env_.offCycles, ExitWritten(n));
 		armEmitCall(env_.clearLpState);
 		// P/Q to VI[REG_Q] / pending_q and VI[REG_P] / pending_p, choosing lanes
 		// by qInst / pInst exactly as mVUendProgram rotates qmmPQ.
@@ -1736,8 +2104,20 @@ namespace vuaot
 			armAsm->Cmp(a64::w16, ((env_.rootPC - j.first) / 8) & 0x7ff);
 			armAsm->B(Target(idx, j.second), a64::eq);
 		}
+		if (t_.profile)
+		{
+			// analysis only: how often the jump leaves the region (pc | 0x10000)
+			const size_t pi = t_.prof_.size();
+			t_.prof_.emplace_back();
+			t_.prof_[pi].pc = n.pc | 0x10000;
+			t_.prof_[pi].count = std::make_unique<u64>(0);
+			armMoveAddressToReg(a64::x16, t_.prof_[pi].count.get());
+			armAsm->Ldr(a64::x17, a64::MemOperand(a64::x16));
+			armAsm->Add(a64::x17, a64::x17, 1);
+			armAsm->Str(a64::x17, a64::MemOperand(a64::x16));
+		}
 		armAsm->Str(W(8), a64::MemOperand(a64::x24, env_.offBranch));
-		EmitStoreHomes(maps_[n.map], le_, env_.offCycles);
+		EmitStoreHomes(maps_[n.map], le_, env_.offCycles, ExitWritten(n));
 		env_.emitJumpTail(env_.vuIndex, n.blk, n.br.end.bytes);
 	}
 
@@ -1814,10 +2194,13 @@ namespace vuaot
 		// (after PlanChecks: loop heads stay alone in their classes)
 		if (t_.merge)
 			MergeVariants();
+		PlanCycles();
 		for (auto& np : nodes_)
 			if (!np->alias)
 				ScanUseDef(*np);
 		ComputeHandoffMasks();
+		ChooseNonNeg();
+		ComputeRegionWritten();
 		acc_ = t_.stickyAcc && !le_.dropSticky && WantsAcc();
 		for (int pass = 0; pass < 2; pass++)
 		{
@@ -1863,6 +2246,23 @@ namespace vuaot
 			}
 		}
 		AssignHomes();
+		// More homes leave smaller pools: a node they no longer fit gets the region rebuilt with
+		// fewer (16 / 8, then the 14 / 6 every node lowered with before).
+		while (narrow_ < 2)
+		{
+			bool fits = true;
+			for (const auto& n : nodes_)
+				if (!n->alias && n->low && !n->low->Fits(maps_[n->map]))
+				{
+					fits = false;
+					break;
+				}
+			if (fits)
+				break;
+			narrow_++;
+			t_.narrowed_++;
+			AssignHomes();
+		}
 		const u8* start = armGetCurrentCodePointer();
 		const u8* end = nullptr;
 		Emit(end);
@@ -1882,8 +2282,8 @@ namespace vuaot
 					std::printf("  n%zu pc=%04x entry=%p runs n%d\n", i, nodes_[i]->pc, nodes_[i]->entry, nodes_[i]->rep);
 					continue;
 				}
-				std::printf("  n%zu pc=%04x cycles=%u taken=%d fall=%d entry=%p need=%u", i, nodes_[i]->pc, nodes_[i]->br.cycles,
-					nodes_[i]->taken, nodes_[i]->br.endKind == BlockEnd::CondBranch ? nodes_[i]->fall : 0, nodes_[i]->entry, nodes_[i]->need);
+				std::printf("  n%zu pc=%04x cycles=%u taken=%d fall=%d entry=%p need=%u map=%d", i, nodes_[i]->pc, nodes_[i]->br.cycles,
+					nodes_[i]->taken, nodes_[i]->br.endKind == BlockEnd::CondBranch ? nodes_[i]->fall : 0, nodes_[i]->entry, nodes_[i]->need, nodes_[i]->map);
 				if (nodes_[i]->checkpoint)
 				{
 					// the ring instances a bail here hands over exactly
@@ -1938,6 +2338,9 @@ namespace vuaot
 		vixl::aarch64::Disassembler dis;
 		vixl::aarch64::Decoder decoder;
 		decoder.AppendVisitor(&dis);
+		// VURUNNER_PROFADDR: each instruction's host address too ("J <addr> <tag> <insn>"), for exact counts
+		// from the polygon's per-block execution profile (tools/q/vuexact.sh).
+		static const bool withAddr = std::getenv("VURUNNER_PROFADDR") != nullptr;
 		for (const ProfNode& p : prof_)
 		{
 			std::fprintf(out, "N %04x %llu\n", p.pc, static_cast<unsigned long long>(*p.count));
@@ -1945,7 +2348,10 @@ namespace vuaot
 				for (const u8* a = s.start; a < s.end; a += 4)
 				{
 					decoder.Decode(reinterpret_cast<const vixl::aarch64::Instruction*>(a));
-					std::fprintf(out, "I %s %s\n", s.tag.c_str(), dis.GetOutput());
+					if (withAddr)
+						std::fprintf(out, "J %llx %s %s\n", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(a)), s.tag.c_str(), dis.GetOutput());
+					else
+						std::fprintf(out, "I %s %s\n", s.tag.c_str(), dis.GetOutput());
 				}
 		}
 	}
@@ -2024,8 +2430,10 @@ namespace vuaot
 		le.clampExtra = env.clampExtra;
 		le.clampSign = env.clampSign;
 		le.softwareFlush = env.softwareFlush;
+		le.roundZero = env.roundZero;
 		le.schedule = schedule;
 		le.vuMemPinned = env.vuMemPinned;
+		le.vuMemMirrored = vuMem1Mirrored && !(vuOffBits() & 2097152);
 		le.offPlace = env.offPlace;
 		// Applies with the flag hack on or off. With it off microVU's sticky bits are
 		// exact, so the final STATUS of a program loses them here. A region whose own

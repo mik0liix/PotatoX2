@@ -937,11 +937,18 @@ struct Cop2VfCacheState
 	bool flagsPending; // q21/q22 hold Z/S lanes not yet in cop2Rec.denormStatusFlag (cop2off & 2 off)
 	bool chainVI;      // a status chain open with no denormalize: VU0.VI[STATUS] + the lanes are the status (cop2off & 8 off)
 	u64 cleanMask;     // bit vf (32 = ACC): no lane has exponent 255 (cop2off & 4 off)
+	u64 suspectMask;   // bit vf: its value has been cutting the block (recBlockCutNoisy); cleared by a whole write
 };
 void cop2VfCacheReset();                              // block start: clear state (no emission)
 void cop2VfCacheFlush();                              // emit dirty writebacks + invalidate
 Cop2VfCacheState cop2VfCacheGetState();               // fork-tail peek support
 void cop2VfCacheSetState(const Cop2VfCacheState&);
+// Ahead of a COP2 FMAC: the loaded VFs it and its followers read, tested once for exponent 255.
+void cop2PreOp(u32 at, u32 end, u32 code, u32 info, bool block_start);
+// A cold exit of the block being compiled that goes on at guest_pc, in front of the next op; null: no room.
+vixl::aarch64::Label* recBlockCutExit(u32 guest_pc, u64 tested);
+u64 recBlockCutTested(u32 guest_pc); // the VFs an exit to guest_pc tested
+u64 recBlockCutNoisy(u32 guest_pc); // the VFs (bit 32 = ACC) that keep cutting the block there
 bool cop2OpPreservesVfCache(u32 code);                // classifier for recompileNextInstruction
 // One compile with microVU0's compile state at a time: a VU0 micro compile, or an EE block with COP2
 // macro ops (the EE thread and the garland builders compile in parallel; iR5900-arm64.cpp).

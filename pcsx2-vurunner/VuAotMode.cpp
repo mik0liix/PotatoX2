@@ -25,6 +25,7 @@
 #include <chrono>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -484,6 +485,12 @@ namespace
 		size_t off, size;
 	};
 
+	std::vector<std::string> DiffRegs(const VURegs& a, const VURegs& b);
+
+	// FNV-1a over everything DiffRegs compares, the memory windows, the GIF path 1 bytes, the E-bit
+	// and the cycles: one engine's whole result, to compare two builds byte for byte (VURUNNER_HASH=1).
+	u64 HashResult(const VURegs& r, const std::vector<recompiler_tests::VuMemWindow>& mem, const std::vector<u8>& path1, bool ebit, u64 cycles);
+
 	std::vector<std::string> DiffRegs(const VURegs& a, const VURegs& b)
 	{
 #define FR(f) {#f, offsetof(VURegs, f), sizeof(VURegs::f)}
@@ -516,6 +523,34 @@ namespace
 			}
 		}
 		return out;
+	}
+
+	u64 HashResult(const VURegs& r, const std::vector<recompiler_tests::VuMemWindow>& mem, const std::vector<u8>& path1, bool ebit, u64 cycles)
+	{
+#define FR(f) {#f, offsetof(VURegs, f), sizeof(VURegs::f)}
+		static const FieldRange kFields[] = {
+			FR(VF), FR(VI), FR(ACC), FR(q), FR(p), FR(idx), FR(cycle), FR(flags), FR(code), FR(start_pc),
+			FR(branch), FR(branchpc), FR(delaybranchpc), FR(takedelaybranch), FR(ebit), FR(pending_q), FR(pending_p),
+			FR(micro_macflags), FR(micro_clipflags), FR(micro_statusflags), FR(macflag), FR(statusflag), FR(clipflag),
+			FR(nextBlockCycles), FR(xgkickaddr), FR(xgkickdiff), FR(xgkicksizeremaining), FR(xgkicklastcycle),
+			FR(xgkickcyclecount), FR(xgkickenable), FR(xgkickendpacket), FR(VIBackupCycles), FR(VIOldValue),
+			FR(VIRegNumber), FR(fmac), FR(fmacreadpos), FR(fmacwritepos), FR(fmaccount), FR(fdiv), FR(efu), FR(ialu),
+			FR(ialureadpos), FR(ialuwritepos), FR(ialucount),
+		};
+#undef FR
+		u64 h = 0xcbf29ce484222325ull;
+		const auto add = [&h](const void* p, size_t n) {
+			for (size_t i = 0; i < n; i++)
+				h = (h ^ static_cast<const u8*>(p)[i]) * 0x100000001b3ull;
+		};
+		for (const FieldRange& f : kFields)
+			add(reinterpret_cast<const u8*>(&r) + f.off, f.size);
+		for (const recompiler_tests::VuMemWindow& w : mem)
+			add(w.bytes.data(), w.bytes.size());
+		add(path1.data(), path1.size());
+		add(&ebit, 1);
+		add(&cycles, 8);
+		return h;
 	}
 
 	// The exactness contract: what a game can observe, field by field.
@@ -856,6 +891,10 @@ int RunVuAotRun(const std::vector<vu_capture::CaptureRecord>& records,
 		}
 
 		const bool identical = diffs.empty();
+		if (std::getenv("VURUNNER_HASH"))
+			std::printf("[vuaot-hash] %s mvu=%016llx vuaot=%016llx\n", names[fi].c_str(),
+				static_cast<unsigned long long>(HashResult(ref.jit_snapshot.regs, ref.jit_snapshot.mem_windows, ref.path1_packets_jit, ref.jit_ebit, ref.jit_cycles)),
+				static_cast<unsigned long long>(HashResult(run.jit_snapshot.regs, run.jit_snapshot.mem_windows, run.path1_packets_jit, run.jit_ebit, run.jit_cycles)));
 		std::printf("[vuaot-run] %s vu%d pc=%04x blocks=%u lowered=%u identical=%d ebit=%d refcode=%llu runcode=%llu body=%llu "
 					"ins_mvu=%llu ins_vuaot=%llu cyc_mvu=%llu cyc_vuaot=%llu steadycompiles=%u cins_mvu=%llu cins_vuaot=%llu",
 			names[fi].c_str(), vu, rec.start_pc, ctx.blocks, ctx.tier->Lowered(), identical ? 1 : 0, ref.jit_ebit ? 1 : 0,

@@ -18,8 +18,6 @@
 #include "common/Console.h"
 #include "common/HostSys.h"
 
-#include "ee2/Ee2.h"
-
 #include <algorithm>
 
 namespace
@@ -27,7 +25,7 @@ namespace
 	// CPU-thread owned. Plain scalars: every writer and every reader that
 	// matters is the CPU thread. Anything cross-thread (the overlay) gets a
 	// published snapshot instead of reaching in here.
-	s8& s_effective = g_ee2Ctx.cycle_rate; // where EE2's generated code reads it
+	s8 s_effective = 0;
 	u32 s_transitions = 0;
 
 	EECycleRate::ResetGenerations s_generations = {};
@@ -87,7 +85,6 @@ bool EECycleRate::ApplyEffective(s8 selector, const char* reason)
 
 	const s8 old = s_effective;
 	s_effective = selector;
-	g_ee2Ctx.pending.store(true, std::memory_order_release); // EE2 leaves for its run loop, which recompiles for the new rate
 	s_transitions++;
 
 	// The EE recompiler bakes the selector into charge immediates that can be

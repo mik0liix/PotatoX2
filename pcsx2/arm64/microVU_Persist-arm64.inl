@@ -392,6 +392,11 @@ namespace mVUPersist
 		}();
 		lo = id.low64;
 		hi = id.high64;
+		// Saved code also depends on these: code built on the memory mirror is wrong without it.
+		if (!vuMem1Mirrored)
+			lo ^= 0x9E3779B97F4A7C15ull;
+		if (const u32 off = vuOffBits())
+			hi ^= (off + 1) * 0xC2B2AE3D27D4EB4Full;
 	}
 
 	static u64 BuildTag()

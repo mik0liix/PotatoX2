@@ -18,6 +18,17 @@ extern void VifUnpackSSE_Init();
 
 _vifT extern void dVifUnpack(const u8* data, bool isFill);
 
+// The routine the last dVifUnpack<1> ran and the bytes of VU1 memory it spans (startPtr 0: it ran
+// none, the unpack went through the interpreter), and a count of VIF1's routine cache resets: what
+// the VU thread's own table of routines (VU_Thread::Unpack) is filled from and dropped by.
+struct dVif1Last
+{
+	uptr startPtr;
+	u32 length;
+	u32 resets;
+};
+extern dVif1Last g_dVif1Last;
+
 struct nVifStruct
 {
 	// Buffer for partial transfers (should always be first to ensure alignment)

@@ -1890,6 +1890,9 @@ public:
 	};
 	/// Builds (or finds) the fused shader for the program; 0 when the backend cannot.
 	virtual u8 CreateFusedShader(const FuseProgram& prog) { return 0; }
+	/// Polygon (DEBUG_ARMSX2_GPUWORK=1): one line of the GPU work handed over since the last call -- passes, their
+	/// area, the tile bytes loaded and stored. Called once a frame by the renderer.
+	virtual void PrintGpuWork() {}
 
 protected:
 

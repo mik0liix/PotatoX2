@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
 // SPDX-License-Identifier: GPL-3.0+
 
-#include "ee2/Ee2.h"
 #include "Common.h"
 #include "R5900OpcodeTables.h"
 #include "R5900IssueModel.h"
@@ -24,8 +23,7 @@ using namespace R5900;		// for OPCODE and OpcodeImpl
 extern int vu0branch, vu1branch;
 
 static int branch2 = 0;
-Ee2Ctx g_ee2Ctx; // zero-initialized; see ee2/Ee2.h
-static u32& cpuBlockCycles = g_ee2Ctx.block_cycles;		// 3 bit fixed point version of cycle count
+static u32 cpuBlockCycles = 0;		// 3 bit fixed point version of cycle count
 
 // The issue model's state for the path being executed. Every instruction is
 // charged what it adds to the path (R5900::Issue::Step) as it runs; where the
@@ -55,34 +53,21 @@ void intIssueLikelyNotTaken()
 	intIssueEndPath(R5900::Issue::Exit::LikelyNotTaken);
 }
 
-// EE2 (ee2/Ee2.cpp) runs straight-line code with this file's issue state left
-// empty and the path's charges worked out when the block was built. While it
-// runs an instruction it arms the charge for breaking the path there, which an
-// exception (cpuException -> here) adds instead of the empty state's.
-Ee2BreakState& g_ee2Break = g_ee2Ctx.brk;
-
+// An exception (cpuException -> here) ends the path where it is.
 void intIssuePathBreak()
 {
-	if (g_ee2Break.armed)
-	{
-		g_ee2Break.armed = 0;
-		cpuBlockCycles += g_ee2Break.charge;
-		R5900::Issue::Reset(s_issue);
-		return;
-	}
 	intIssueEndPath(R5900::Issue::Exit::None);
 }
 static std::string disOut;
 static bool intExitExecution = false;
 // An exit asked from another thread (the Android pause/stop JNI calls Cpu->ExitExecution from
 // the UI thread): only this flag, taken at the next event test on the CPU thread. Jumping to
-// intJmpBuf there would run that thread on the CPU thread's stack (EE2 runs under this cpu).
+// intJmpBuf there would run that thread on the CPU thread's stack.
 static std::atomic<bool> intExitRequested{false};
 static fastjmp_buf intJmpBuf;
-static u32& intLastBranchTo = g_ee2Ctx.last_branch_to;
+static u32 intLastBranchTo = 0;
 
 void intEventTest();
-static bool s_gateEventTests = false; // ee2::GateEventTests(), latched at reset
 
 // Charge raw block cycles for a syscall handler the interpreter
 // SKIPPED (FlushCache/iFlushCache under g_skip_flushcache_syscall), mirroring the
@@ -336,22 +321,6 @@ static void execI()
 #endif
 }
 
-// EE2's view of the engine state it shares with the interpreter.
-u32& intBlockCyclesRef()
-{
-	return cpuBlockCycles;
-}
-
-R5900::Issue::State& intIssueStateRef()
-{
-	return s_issue;
-}
-
-void intExecOneForEE2()
-{
-	execI();
-}
-
 static bool execCachedI(u32 pc, u32 code, const OPCODE& opcode)
 {
 	// A previous instruction can redirect execution without using an opcode
@@ -373,7 +342,6 @@ static bool execCachedI(u32 pc, u32 code, const OPCODE& opcode)
 }
 
 // A taken branch after its delay slot: the idle-loop skip, then to the target.
-// Shared with EE2 (ee2/Ee2.cpp), which reaches it from its compiled blocks.
 static __fi void intTakenBranchTail(u32 tar)
 {
 	if (Cpu == &intCpu)
@@ -437,31 +405,6 @@ static void doBranch( u32 target )
 	_doBranch_shared( target );
 	intUpdateCPUCycles();
 	intEventTest();
-}
-
-// EE2's way into the taken-branch tail and the event test (ee2/Ee2.cpp).
-void intEE2TakenBranch(u32 tar)
-{
-	intTakenBranchTail(tar);
-	intUpdateCPUCycles();
-	intEventTest();
-}
-
-void intEE2UpdateAndEventTest()
-{
-	intUpdateCPUCycles();
-	intEventTest();
-}
-
-void intEE2EventTest()
-{
-	intEventTest();
-	ee2::LearnTick();
-}
-
-u32* intEE2LastBranchToPtr()
-{
-	return &intLastBranchTo;
 }
 
 void intDoBranch(u32 target)
@@ -754,9 +697,6 @@ static void intReset()
 	cpuRegs.branch = 0;
 	branch2 = 0;
 	NoJITImprovements::ResetEEBlockCache();
-	s_gateEventTests = ee2::GateEventTests();
-	if (ee2::Enabled())
-		ee2::Reset();
 }
 
 // The event test instance for the IOP thread mode in effect. The interpreter reaches it through this
@@ -766,8 +706,6 @@ CpuEventTestFn g_intEventTestShared = &_cpuEventTest_Shared<IopThreadMode::Off>;
 
 void intEventTest()
 {
-	if (s_gateEventTests && static_cast<s64>(cpuRegs.cycle - cpuRegs.nextEventCycle) < 0)
-		return;
 
 	// Perform counters, ints, and IOP updates:
 	g_intEventTestShared();
@@ -872,10 +810,6 @@ static void intExecute()
 		}
 		else
 		{
-			// EE2 runs where the EE recompiler is on (always, in the app); with it off,
-			// as in the headless runner's interpreter passes, this stays the interpreter.
-			if (ee2::Enabled() && EmuConfig.Cpu.Recompiler.EnableEE)
-				ee2::RunLoop();
 			while (true)
 			{
 				if (!NoJITImprovements::ExecuteEEBlock(cpuRegs.pc, execCachedI))
@@ -900,21 +834,11 @@ static void intStep()
 
 static void intClear(u32 Addr, u32 Size)
 {
-	if (ee2::Enabled())
-	{
-		// The interpreter's block cache is not run under EE2, and it checks a
-		// block's words against memory before each run anyway: no probing here
-		// (a page's clear probed a thousand slots).
-		ee2::Clear(Addr, Size);
-		return;
-	}
 	NoJITImprovements::InvalidateEEBlockCache(Addr, Size);
 }
 
 static void intShutdown() {
 	NoJITImprovements::ResetEEBlockCache();
-	if (ee2::Enabled())
-		ee2::Reset();
 }
 
 R5900cpu intCpu =

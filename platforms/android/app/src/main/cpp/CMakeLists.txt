@@ -264,6 +264,19 @@ if(ARMSX2_BUILD_EERUNNER)
 	add_subdirectory("${ARMSX2_ROOT}/pcsx2-eerunner" "${CMAKE_BINARY_DIR}/pcsx2-eerunner" EXCLUDE_FROM_ALL)
 endif()
 
+# pcsx2-vurunner, the VU microprogram replayer (captures from vu_capture, JIT against the
+# interpreter, per-capture host work), as an arm64 executable for the qemu polygon. Never packaged;
+# same reason for the option as above. Build with -DARMSX2_BUILD_VURUNNER=ON --target pcsx2-vurunner.
+option(ARMSX2_BUILD_VURUNNER "Add the pcsx2-vurunner command-line tool (never part of the app)" OFF)
+if(ARMSX2_BUILD_VURUNNER)
+	if(NOT ENABLE_RECOMPILER_TEST_HOOKS)
+		message(FATAL_ERROR "ARMSX2_BUILD_VURUNNER requires -DENABLE_RECOMPILER_TEST_HOOKS=ON.")
+	endif()
+	add_subdirectory("${ARMSX2_ROOT}/pcsx2-vurunner" "${CMAKE_BINARY_DIR}/pcsx2-vurunner" EXCLUDE_FROM_ALL)
+	target_sources(pcsx2-vurunner PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/rectests_android_stubs.cpp")
+	target_link_libraries(pcsx2-vurunner PRIVATE android log shaderc ${CMAKE_DL_LIBS})
+endif()
+
 # The recompiler differential tests (JIT against the interpreter, tests/ctest/core/recompilers) as
 # an arm64 Android executable, run under qemu-aarch64 on the PC. Never packaged; same reason for
 # the option as above. Build with -DARMSX2_BUILD_RECTESTS=ON --target recompiler_tests.
@@ -281,6 +294,23 @@ if(ARMSX2_BUILD_RECTESTS)
 	# The Android glue as no-ops, and what the core leaves to the final link (as for the eerunner).
 	target_sources(recompiler_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/rectests_android_stubs.cpp")
 	target_link_libraries(recompiler_tests PRIVATE android log shaderc)
+	# The GS vertex kick's suites on their own: --target gs_kick_tests.
+	set(ARMSX2_GS_TESTS "${ARMSX2_ROOT}/tests/ctest/core/GS")
+	add_pcsx2_test(gs_kick_tests
+		"${ARMSX2_ROOT}/3rdparty/googletest/googletest/src/gtest_main.cc"
+		"${ARMSX2_ROOT}/tests/ctest/core/StubHost.cpp"
+		"${ARMSX2_GS_TESTS}/gs_vertex_tests.cpp"
+		"${ARMSX2_GS_TESTS}/gs_kick_kernel_tests.cpp"
+		"${ARMSX2_GS_TESTS}/gs_kick_decide_tests.cpp"
+		"${ARMSX2_GS_TESTS}/gs_kick_convert_tests.cpp"
+		"${CMAKE_CURRENT_SOURCE_DIR}/rectests_android_stubs.cpp")
+	target_include_directories(gs_kick_tests PRIVATE "${ARMSX2_ROOT}/pcsx2" "${ARMSX2_GS_TESTS}/..")
+	target_link_libraries(gs_kick_tests PRIVATE PCSX2_FLAGS PCSX2 common android log shaderc)
+	# The SPU2 mixer against its frozen copy: --target spu2_tests.
+	add_subdirectory("${ARMSX2_ROOT}/tests/ctest/core/spu2" "${CMAKE_BINARY_DIR}/spu2tests" EXCLUDE_FROM_ALL)
+	target_sources(spu2_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/rectests_android_stubs.cpp"
+		"${ARMSX2_ROOT}/3rdparty/googletest/googletest/src/gtest_main.cc")
+	target_link_libraries(spu2_tests PRIVATE android log shaderc)
 endif()
 
 # librashader: RetroArch (.slangp) shader chains for the GS post-process path, for BOTH

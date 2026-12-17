@@ -5,10 +5,16 @@
 #if defined(__ANDROID__)
 #include <android/log.h>
 #include <sys/system_properties.h>
+#include <time.h>
 #endif
 #include "GS/GSLittleStage.h"
+#ifdef ENABLE_VULKAN
+#include "GS/Renderers/Vulkan/VKRecLink.h"
+#include "GS/Renderers/HW/GSHashPlate.h"
+#endif
 #include "GS/GSState.h"
 #include "GS/GSDump.h"
+#include "GS/Renderers/HW/GSTextureCache.h"
 #include "GS/Renderers/Common/GSFastStencilShadow.h"
 #include "GS/GSSpriteCover.h"
 #include "GS/GSGL.h"
@@ -451,6 +457,27 @@ void GSFrontState::MirrorPostVsyncState()
 	m_scanmask_used = m_back->m_scanmask_used;
 	s_n = m_back->s_n;
 	s_line_class_possible = m_back->m_vt.m_primclass == GS_LINE_CLASS; // drained here as well
+	m_sim_back_sn = s_n;
+	m_serial_rec_pushed = false;
+	m_sim_back_valid = true;
+}
+
+void GSFrontState::PushQueuedVsync(const GSBackQueue::VsyncRecord& rec)
+{
+	PushRecord(GSBackQueue::RecordType::Vsync, rec);
+	FlushStageBuffer(); // the frame is complete: the back starts on it now
+	// What MirrorPostVsyncState would read after the drain, worked out instead of waited for. The back object's
+	// s_n is the last serial it installed (or, with no record since, what it was after the last vsync), plus
+	// Merge's bump; Merge's scanmask decrement is of the value this object handed over in the PCRTC record just
+	// before, which is this object's own (no register is parsed in between). Both assume Merge reaches its bump --
+	// it returns before it only with a display circuit on and no output texture at all. s_line_class_possible is
+	// left as it is: it only says a line draw may have been handed over, and stays true once one has.
+	const u64 back_sn = m_serial_rec_pushed ? m_last_rec_serial : m_sim_back_sn;
+	s_n = back_sn + 1;
+	m_sim_back_sn = s_n;
+	m_serial_rec_pushed = false;
+	if (m_scanmask_used)
+		m_scanmask_used--;
 }
 
 std::string GSState::GetDrawDumpPath(const char* format, ...)
@@ -581,7 +608,9 @@ void GSState::SetPrimHandlers()
 	m_fpGIFPackedRegHandlerLayout[GIF_REG_NOPSTQRGBAXYZ2 - 2][P] = \
 		LayoutHandlerOrNull<P, GSVertexKernels::PackedLayout::NopTripleXYZ2, auto_flush>(); \
 	m_fpGIFPackedRegHandlerLayout[GIF_REG_RGBAQXYZF2 - 2][P] = \
-		LayoutHandlerOrNull<P, GSVertexKernels::PackedLayout::PairRGBAQXYZF2, auto_flush>();
+		LayoutHandlerOrNull<P, GSVertexKernels::PackedLayout::PairRGBAQXYZF2, auto_flush>(); \
+	m_fpGIFPackedRegHandlerLayout[GIF_REG_XYZ2ONLY - 2][P] = \
+		LayoutHandlerOrNull<P, GSVertexKernels::PackedLayout::SingleXYZ2, auto_flush>();
 
 	SetHandlerXYZ(GS_POINTLIST, true);
 	SetHandlerXYZ(GS_LINELIST, non_sprite_af);
@@ -594,6 +623,17 @@ void GSState::SetPrimHandlers()
 
 	SetHandlerLayout(GS_TRIANGLELIST, non_sprite_af);
 	SetHandlerLayout(GS_TRIANGLESTRIP, non_sprite_af);
+	SetHandlerLayout(GS_TRIANGLEFAN, non_sprite_af);
+	// Garland 2, vertices: bits that put the new fused layouts back on the per-qword replay (exactly the old path)
+	// -- DEBUG_ARMSX2_KICKOFF / debug.armsx2.kickoff: 1 the bare {XYZ2} layout, 2 {ST, XYZ2} on strips.
+	{
+		const u32 off = KickOff();
+		if (off & 1)
+			for (auto& e : m_fpGIFPackedRegHandlerLayout[GIF_REG_XYZ2ONLY - 2])
+				e = nullptr;
+		if (off & 2)
+			m_fpGIFPackedRegHandlerLayout[GIF_REG_STQXYZ2 - 2][GS_TRIANGLESTRIP] = nullptr;
+	}
 	SetHandlerLayout(GS_SPRITE, auto_flush);
 
 #undef SetHandlerXYZ
@@ -845,6 +885,22 @@ void GSState::AdoptTransferBuffer()
 	m_tr_payload_node = node;
 }
 
+u32 GSState::PayloadNodeCap()
+{
+	static const u32 cap = [] {
+		u32 n = GSBackQueue::Channel::kMaxPayloadNodes;
+		if (const char* e = std::getenv("DEBUG_ARMSX2_PAYLOADNODES"); e && *e)
+			n = static_cast<u32>(std::atoi(e));
+#if defined(__ANDROID__)
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.payloadnodes", v) > 0)
+			n = static_cast<u32>(std::atoi(v));
+#endif
+		return std::clamp<u32>(n, 2, GSBackQueue::Channel::kMaxPayloadNodes);
+	}();
+	return cap;
+}
+
 GSBackQueue::PayloadNode* GSState::AcquirePayloadNode()
 {
 	for (;;)
@@ -856,7 +912,7 @@ GSBackQueue::PayloadNode* GSState::AcquirePayloadNode()
 			return node;
 		}
 
-		if (m_chan->payload_arena.size() < GSBackQueue::Channel::kMaxPayloadNodes)
+		if (m_chan->payload_arena.size() < PayloadNodeCap())
 			break;
 
 		m_chan->space.Wait([this]() {
@@ -995,6 +1051,9 @@ bool GSState::GSStageStats::CovFast()
 #endif
 }
 
+// Bench telemetry (PerformanceMetrics, ARMSX2PERF gsb_spin_ms): the GS back thread's CPU time spent watching.
+std::atomic<u64> g_bench_gsb_spin_ns{0};
+
 u32 GSState::GSStageStats::WatchNs()
 {
 #if defined(__ANDROID__)
@@ -1004,11 +1063,36 @@ u32 GSState::GSStageStats::WatchNs()
 			return static_cast<u32>(std::clamp(std::atoi(v), 0, 1000000)) * 1000u;
 		// The back stage on an idle little core (GSLittleStage.h) watches for 20 ms instead of sleeping after 50 us:
 		// RG405M GoW2 cold, the MTGS thread woke it ~180 times a second; watching, never, and 49-51.5 vps vs 48-48.5.
+		// With a garland 2 link running (record link or hash plate) the little cores are not idle any more: on the
+		// RG405M GoW2 placement run the back stage's watch cost 2.3 screen fps with both links on (42.9 -> 45.2).
+#ifdef ENABLE_VULKAN
+		if (VKRec::Mode() != 0 || GSHashPlate::Workers() > 0)
+			return 0u;
+#endif
 		return 20000000u; // watch everywhere: RG405M and POCO X8 Pro both gain (see the clean build)
 	}();
 	return ns;
 #else
 	return 0;
+#endif
+}
+
+bool GSState::GSStageStats::SleepAtOnce()
+{
+#if defined(__ANDROID__)
+	// debug.armsx2.gsbsleep=1: sleep at once instead of the 50 us WFE watch. Off by default: RG405M GoW2
+	// (2026-12-15, 3 rounds x 2 pairs) it cost ~0.7-1 screen fps -- work often lands inside the 50 us, and a futex
+	// wake on a little core is slow. The polygon cannot see this (WFE does not wait under qemu).
+	static const bool on = [] {
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.gsbsleep", v) > 0)
+			return v[0] == '1';
+		const char* e = std::getenv("DEBUG_ARMSX2_GSBSLEEP");
+		return e && *e == '1';
+	}();
+	return on;
+#else
+	return false;
 #endif
 }
 
@@ -1075,12 +1159,41 @@ void GSState::BackThreadLoop()
 	// thread alone — so without this the mode reads as a large GS saving that is really
 	// just work moved off the measured thread.
 	PerformanceMetrics::SetGSBackThread(std::move(handle));
+#ifdef ENABLE_VULKAN
+	// Garland 2: this thread's Vulkan recording calls go through the record link's ring (when it is installed).
+	VKRec::SetProducerThread(true);
+#endif
+#if defined(__aarch64__)
+	// The polygon's call-chain profile (tools/q/plug/gsstack.c) names this thread by this NOP.
+	__asm__ volatile("hint #92");
+#endif
 
 	for (;;)
 	{
 		// Watch, not sleep (debug.armsx2.stagespin, us): the back stage on an idle little core keeps watching the
 		// queue in WFE, so the MTGS thread hands it work with a plain store instead of waking it.
+#if defined(__ANDROID__)
+		// Bench: CPU time spent watching (only when watching; a sleep costs no CPU time) -- ARMSX2PERF gsb_spin_ms.
+		if (const u32 watch = GSStageStats::WatchNs(); watch != 0)
+		{
+			timespec c0, c1;
+			clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0);
+			m_chan->sema.WaitForWorkWithSpin(watch);
+			clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c1);
+			g_bench_gsb_spin_ns.fetch_add(static_cast<u64>((c1.tv_sec - c0.tv_sec) * 1000000000LL + (c1.tv_nsec - c0.tv_nsec)),
+				std::memory_order_relaxed);
+		}
+		else if (GSStageStats::SleepAtOnce())
+		{
+			// No watch, sleep at once. WaitForWorkWithSpin(0) below is not that: 0 there means its default 50 us WFE
+			// watch (see SleepAtOnce for why that stays the default).
+			m_chan->sema.WaitForWork();
+		}
+		else
+			m_chan->sema.WaitForWorkWithSpin(0);
+#else
 		m_chan->sema.WaitForWorkWithSpin(GSStageStats::WatchNs());
+#endif
 
 		if (m_back_thread_exit.load(std::memory_order_acquire))
 			break;
@@ -1094,9 +1207,16 @@ void GSState::BackThreadLoop()
 			m_chan->ring.Pop();
 			m_chan->space.NotifyRetired([this]() { return m_chan->ring.Size(); });
 		}
+#ifdef ENABLE_VULKAN
+		// Garland 2: nothing written stays unpublished while this thread waits (another thread may use the device).
+		VKRec::Flush();
+#endif
 		m_chan->space.NotifyIdle();
 	}
 
+#ifdef ENABLE_VULKAN
+	VKRec::SetProducerThread(false);
+#endif
 	// Before the thread exits, so a placement change never targets a dead thread id.
 	VMManager::Internal::RegisterGSBackThread(nullptr);
 }
@@ -2399,6 +2519,79 @@ void GSState::GIFPackedRegHandlerNOP(const GIFPackedReg* RESTRICT r)
 
 bool GSState::s_fused_kick_use_kernel = true;
 
+// GSVertexKickKernel::KickOff: debug.armsx2.gskickoff / DEBUG_ARMSX2_GSKICKOFF.
+static const u32 s_kick_off = [] {
+	u32 off = 0;
+	if (const char* e = std::getenv("DEBUG_ARMSX2_GSKICKOFF"); e && *e)
+		off = static_cast<u32>(std::atoi(e));
+#if defined(__ANDROID__)
+	char v[PROP_VALUE_MAX] = {};
+	if (__system_property_get("debug.armsx2.gskickoff", v) > 0)
+		off = static_cast<u32>(std::atoi(v));
+#endif
+	return off;
+}();
+
+u32 GSState::KickOff()
+{
+	static const u32 bits = [] {
+		u32 v = 0;
+		if (const char* e = std::getenv("DEBUG_ARMSX2_KICKOFF"); e && *e)
+			v = static_cast<u32>(std::strtoul(e, nullptr, 0));
+#if defined(__ANDROID__)
+		char p[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.kickoff", p) > 0)
+			v = static_cast<u32>(std::strtoul(p, nullptr, 0));
+#endif
+		return v;
+	}();
+	return bits;
+}
+
+namespace
+{
+	const bool s_draw_hash_on = [] { const char* e = std::getenv("DEBUG_ARMSX2_VTXHASH"); return e && *e == '1'; }();
+	u64 s_draw_hash = 0, s_draw_hash_draws = 0, s_draw_hash_verts = 0, s_draw_hash_frame = 0;
+
+	u64 HashWords(u64 h, const void* p, size_t bytes)
+	{
+		const u8* b = static_cast<const u8*>(p);
+		for (size_t i = 0; i + 8 <= bytes; i += 8)
+		{
+			u64 w;
+			std::memcpy(&w, b + i, 8);
+			h = (h ^ w) * 0x100000001b3ull;
+			h ^= h >> 29;
+		}
+		for (size_t i = bytes & ~size_t(7); i < bytes; i++)
+			h = (h ^ b[i]) * 0x100000001b3ull;
+		return h;
+	}
+} // namespace
+
+void GSState::NoteDrawHash()
+{
+	u64 h = s_draw_hash;
+	const u32 prim = PRIM->PRIM;
+	h = HashWords(h, &prim, sizeof(prim));
+	h = HashWords(h, m_vertex->buff, sizeof(GSVertex) * m_vertex->tail);
+	h = HashWords(h, m_index->buff, sizeof(*m_index->buff) * m_index->tail);
+	s_draw_hash = h;
+	s_draw_hash_draws++;
+	s_draw_hash_verts += m_vertex->tail;
+}
+
+void GSState::PrintDrawHash()
+{
+	if (!s_draw_hash_on)
+		return;
+	Console.WriteLn("VTXHASH: frame=%llu draws=%llu verts=%llu hash=%016llx", s_draw_hash_frame++, s_draw_hash_draws,
+		s_draw_hash_verts, s_draw_hash);
+	s_draw_hash = 0;
+	s_draw_hash_draws = 0;
+	s_draw_hash_verts = 0;
+}
+
 // The kernel decides every prim with the scalar-outcode cull (GSVertexKick.h),
 // which is exact for the shapes VertexKickDirect also takes it for: a triangle
 // or sprite class with no AA1 coverage expansion, at every scale. A class with no
@@ -2629,6 +2822,7 @@ void GSState::KickPackedBatchKernel(const GIFPackedReg* RESTRICT r, u32 count)
 	GSVertexKickKernel::Invariants inv;
 	inv.uvfog = uvfog;
 	inv.keep_gif_q = m_keep_gif_q;
+	inv.kick_off = s_kick_off;
 	// The two clamp masks are read only by the depth-clamp instantiation of pass
 	// one, so on the default path (no title in the corpus enables the hack) they
 	// are two dead stores a call.
@@ -3140,7 +3334,8 @@ void GSState::GIFPackedRegHandlerLayout(const GIFPackedReg* RESTRICT r, u32 size
 			}
 
 			const GIFPackedReg* RESTRICT rv = r + done * stride;
-			ReplayPackedQword(reg_a, rv + off_a);
+			if constexpr (GSVertexKernels::LayoutHasA(layout))
+				ReplayPackedQword(reg_a, rv + off_a);
 			if constexpr (GSVertexKernels::LayoutHasSeparateRgba(layout))
 				ReplayPackedQword(GIF_REG_RGBA, rv + off_rgba);
 			ReplayPackedQword(reg_xyz, rv + off_xyz);
@@ -4144,6 +4339,16 @@ void GSState::ExecTransferRecord(const GSBackQueue::TransferRecord& rec)
 	if (rec.env_blit.DPSM != rec.blit.DPSM)
 		m_mem.MarkPagesWritten(m_mem.GetOffset(rec.blit.DBP, rec.blit.DBW, rec.env_blit.DPSM), rec.rect);
 
+	// Garland 2, hash plate: once the whole upload is in, the identities of its blocks are taken on the free
+	// little cores while this thread goes on to the records that use it. (Every slice marks the whole rectangle,
+	// so the blocks go on the plate with the last one.)
+	if (rec.end >= rec.total && g_texture_cache)
+	{
+		g_texture_cache->PlateUpload(m_mem, m_mem.GetOffset(rec.blit.DBP, rec.blit.DBW, rec.blit.DPSM), rec.rect);
+		if (rec.env_blit.DPSM != rec.blit.DPSM)
+			g_texture_cache->PlateUpload(m_mem, m_mem.GetOffset(rec.blit.DBP, rec.blit.DBW, rec.env_blit.DPSM), rec.rect);
+	}
+
 	// This EE upload is authoritative: replay it into the shadow and bump the covered
 	// pages so an already-queued (older) GPU download can't roll them back.
 	if (GSConfig.HWDownloadMode == GSHardwareDownloadMode::Asynchronous && m_async_readback_mem)
@@ -4538,6 +4743,9 @@ void GSState::DrawRecordTail(u64 draw_serial)
 		Console.Warning("GS: Possible invalid draw, Frame PSM %x ZPSM %x", m_context->FRAME.PSM, m_context->ZBUF.PSM);
 	}
 #endif
+	if (s_draw_hash_on) [[unlikely]]
+		NoteDrawHash();
+
 	// Update scissor, it may have been modified by a previous draw
 	m_env.CTXT[PRIM->CTXT].UpdateScissor();
 

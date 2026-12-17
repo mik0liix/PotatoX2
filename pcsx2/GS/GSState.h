@@ -508,7 +508,16 @@ protected:
 				   layout == GSVertexKernels::PackedLayout::PairRGBAQXYZ2 ||
 				   layout == GSVertexKernels::PackedLayout::UvTripleXYZF2 ||
 				   layout == GSVertexKernels::PackedLayout::NopTripleXYZ2 ||
-				   layout == GSVertexKernels::PackedLayout::PairRGBAQXYZF2;
+				   layout == GSVertexKernels::PackedLayout::PairRGBAQXYZF2 ||
+				   // gow2's {ST, XYZ2} strips (2,400 vertices a vsync) and its bare {XYZ2} strips (7,400).
+				   layout == GSVertexKernels::PackedLayout::PairSTQXYZ2 ||
+				   layout == GSVertexKernels::PackedLayout::SingleXYZ2;
+		}
+		else if constexpr (prim == GS_TRIANGLEFAN)
+		{
+			// gow2's bare {XYZ2} fans, 4,200 vertices a vsync in runs of about nine. Fans stay off the kernel:
+			// the handler's per-vertex batch still drops the per-qword dispatch.
+			return layout == GSVertexKernels::PackedLayout::SingleXYZ2;
 		}
 		else if constexpr (prim == GS_SPRITE)
 		{
@@ -554,6 +563,14 @@ protected:
 	// suite can drive one register run through both arms and compare every byte
 	// the kick leaves behind.
 	static bool s_fused_kick_use_kernel;
+	/// Garland 2, vertices: the off bits of the new fused layouts (DEBUG_ARMSX2_KICKOFF / debug.armsx2.kickoff).
+	static u32 KickOff();
+	/// Self-test (DEBUG_ARMSX2_VTXHASH=1): a hash of every draw's vertices and indices, one line a vsync, for
+	/// comparing two runs of a deterministic stream byte for byte.
+	void NoteDrawHash();
+public:
+	void PrintDrawHash();
+protected:
 
 
 	// following functions need m_vt to be initialized
@@ -770,6 +787,13 @@ public:
 	// back installs them at execution, so its TC/heuristic reads see the
 	// executing draw's serial, not the front's runahead position.
 	u64 s_n = 0;
+	// Front object, queued vsync (GSFrontState::PushQueuedVsync): the serial of the last record handed to the back
+	// that carries one, whether one has been since the last vsync, and what the back object's s_n is after the
+	// last vsync (valid once a drained vsync has mirrored it).
+	u64 m_last_rec_serial = 0;
+	bool m_serial_rec_pushed = false;
+	u64 m_sim_back_sn = 0;
+	bool m_sim_back_valid = false;
 	u64 s_last_transfer_draw_n = 0;
 	u64 s_transfer_n = 0;
 
@@ -1019,6 +1043,7 @@ public:
 		static inline u64 pushes = 0, wakes = 0, deferred = 0, full_n = 0, full_ns = 0, drain_n = 0, drain_ns = 0, last = 0;
 		static u32 Batch();
 		static u32 WatchNs();
+		static bool SleepAtOnce();
 		static bool CovFast();
 		static u64 Now();
 		static void Tick();
@@ -1034,6 +1059,7 @@ public:
 	}
 
 	void BackThreadLoop();
+	static u32 PayloadNodeCap();
 	void ExecRecordSlot(const GSBackQueue::RecordSlot& slot);
 	virtual void ExecVsyncRecord(const GSBackQueue::VsyncRecord& rec);
 
@@ -1051,6 +1077,13 @@ public:
 			{
 				slot->type = type;
 				fill(*slot->As<T>());
+				// The back object installs every record's draw serial as it runs it (ExecDrawRecord); a queued vsync
+				// needs to know the last one handed over (GSFrontState::PushQueuedVsync).
+				if constexpr (requires(const T& t) { t.draw_serial; })
+				{
+					m_last_rec_serial = slot->As<T>()->draw_serial;
+					m_serial_rec_pushed = true;
+				}
 				m_chan->ring.CommitPush();
 				// Buffer (debug.armsx2.stagebatch=N): while the back thread sleeps, let up to N draws pile up before
 				// waking it, so the MTGS thread pays one wake-up per batch, not one per draw. A running back thread
@@ -1226,6 +1259,11 @@ public:
 	// decrement) so next frame's front digestion sees what a single object
 	// would have.
 	void MirrorPostVsyncState();
+
+	// Queued vsync: hands the vsync record to the back and does to this object's state what the back's VSync will
+	// do to the back object's (MirrorPostVsyncState without the drain). False when it cannot (no mirrored state yet).
+	bool CanPushQueuedVsync() const { return m_sim_back_valid; }
+	void PushQueuedVsync(const GSBackQueue::VsyncRecord& rec);
 
 private:
 	GSState* m_back;

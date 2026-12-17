@@ -85,6 +85,7 @@ namespace vuaot
 		// ring instances (of twelve) they leave out, summed.
 		u32 HandoffEdges() const { return handoffEdges_; }
 		u32 HandoffRingsDead() const { return handoffRingsDead_; }
+		u32 Narrowed() const { return narrowed_; }
 		const std::map<std::string, u32>& Declined() const { return declined_; }
 
 		// Build only the first `maxRegions` regions (bisecting); -1 = all.
@@ -93,8 +94,10 @@ namespace vuaot
 		bool dump = false;
 		// Homes: 0 = every variable in microVU's boundary location (links
 		// only); otherwise at most this many NEON homes.
-		s32 maxVHomes = 14;
-		s32 maxGHomes = 6;
+		// 16 / 8 since 2026-12-17 (VU1 batch; vuoff bit 2 = 14 / 6). A region where any node
+		// would not lower with that many is built with 14 / 6 (RegionBuilder::narrow_).
+		s32 maxVHomes = 16;
+		s32 maxGHomes = 11;
 		// List-schedule node bodies for in-order cores.
 		bool schedule = true;
 		// Each loop keeps its own homes (live ranges split at loop boundaries).
@@ -171,6 +174,8 @@ namespace vuaot
 		u32 compiles_ = 0, regions_ = 0, nodes_ = 0, exits_ = 0;
 		u32 accRegions_ = 0, accNonLinear_ = 0, accAccumulated_ = 0, accUnprofitable_ = 0;
 		u32 handoffEdges_ = 0, handoffRingsDead_ = 0;
+		u32 nonNegRegions_ = 0; // regions with VF registers checked non-negative at their entries
+		u32 narrowed_ = 0; // regions built with 14 / 6 homes because more did not fit a node
 		u32 statusReaders_ = 0, stickyReaders_ = 0, stickyDivReaders_ = 0;
 		u32 stickyDropped_ = 0, stickyReaderImages_ = 0;
 

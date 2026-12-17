@@ -142,6 +142,8 @@ bool GSHasFrontParser();
 // Waits until the GS back thread has executed every queued record. MTGS thread only. No-op with
 // GS multi-threading off.
 void GSDrainBackQueue();
+/// Queued vsync on (GSRenderer::VsyncQueueEnabled): the back thread may be presenting while the MTGS thread runs.
+bool GSVsyncQueueEnabled();
 void GSStopGSDump();
 void GSPresentCurrentFrame();
 void GSThrottlePresentation();

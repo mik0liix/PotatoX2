@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "GSTextureCache.h"
+#include "GSHashPlate.h"
 #include "GSTextureReplacements.h"
 #include "GSRendererHW.h"
 #include "GS/GSState.h"
@@ -192,6 +193,8 @@ __fi static u64 HashOneBlock(const u8* block)
 /// was kept.
 GSTextureCache::BlockHashCache& GSTextureCache::SyncBlockHashCache(GSLocalMemory& mem)
 {
+	// Garland 2: the blocks on the hash plate own their cache slots until it is finished.
+	GSHashPlate::Finish();
 	if (!m_block_hash_cache)
 		m_block_hash_cache = std::make_unique<BlockHashCache>();
 
@@ -202,6 +205,38 @@ GSTextureCache::BlockHashCache& GSTextureCache::SyncBlockHashCache(GSLocalMemory
 		cache.mem_id = mem.Id();
 	}
 	return cache;
+}
+
+void GSTextureCache::PlateUpload(GSLocalMemory& mem, const GSOffset& off, const GSVector4i& r)
+{
+	// Only a cache that already describes this memory: making or resyncing one is the lookup's business.
+	if (!GSHashPlate::Active() || !s_block_hash_cache_enabled || !m_block_hash_cache || m_block_hash_cache->mem_id != mem.Id())
+		return;
+
+	// The pages of the rectangle, with the blocks of each whose identities are not cached (any of the page's, not
+	// only the rectangle's: taking an identity of a block's bytes as they are is what the lookup would do), except
+	// held pages, whose bytes are not in local memory yet: their bits stay set for the lookup, which materialises
+	// them first.
+	const bool held = HasHeldPages();
+	u32 n = 0;
+	u32* const pages = m_plate_blocks.get();
+	off.loopPages(r, [&](u32 page) {
+		page %= GS_MAX_PAGES;
+		if (held && ((m_held_pages[page >> 6] >> (page & 63)) & 1))
+			return;
+		// A page already on the plate: the plate is finished first (its blocks are free again for this piece).
+		if (GSHashPlate::OnPlate(page)) [[unlikely]]
+			GSHashPlate::Finish();
+		if (const u32 bits = mem.TakePageHashDirty(page))
+			pages[n++] = page, pages[GS_MAX_PAGES + n - 1] = bits;
+	});
+	if (n == 0)
+		return;
+
+	GSHashPlate::Begin(m_block_hash_cache->hash.get(), mem.vm8(), n);
+	for (u32 i = 0; i < n; i++)
+		GSHashPlate::Put(pages[i], pages[GS_MAX_PAGES + i]);
+	GSHashPlate::Publish();
 }
 
 u64 GSTextureCache::BlockHash(GSLocalMemory& mem, u32 block)
@@ -321,11 +356,14 @@ GSTextureCache::GSTextureCache()
 	s_unswizzle_buffer = (u8*)_aligned_malloc(9 * 1024 * 1024, VECTOR_ALIGNMENT);
 	pxAssertRel(s_unswizzle_buffer, "Failed to allocate unswizzle buffer");
 
+	GSHashPlate::Start();
+
 	m_surface_offset_cache.reserve(S_SURFACE_OFFSET_CACHE_MAX_SIZE);
 }
 
 GSTextureCache::~GSTextureCache()
 {
+	GSHashPlate::Stop();
 	RemoveAll(true, true, true);
 	DropAllHeld();
 
@@ -5279,6 +5317,28 @@ bool GSTextureCache::SourceMap::AnyPageUsed(u32 first, u32 count) const
 	return false;
 }
 
+template <typename Fn>
+void GSTextureCache::SourceMap::ForUsedPages(u32 first, u32 count, Fn&& fn) const
+{
+	u32 page = first % GS_MAX_PAGES;
+	while (count > 0)
+	{
+		const u32 bit = page & 63;
+		const u32 take = std::min<u32>(64 - bit, count);
+		const u64 mask = (take == 64 ? ~u64(0) : ((u64(1) << take) - 1)) << bit;
+		// Read once: fn may empty a later list of this word (removing a source), which then only costs a look.
+		u64 w = m_page_used[page >> 6] & mask;
+		while (w)
+		{
+			const u32 p = (page & ~63u) | static_cast<u32>(std::countr_zero(w));
+			w &= w - 1;
+			fn(p);
+		}
+		count -= take;
+		page = (page + take) % GS_MAX_PAGES;
+	}
+}
+
 // The lists InvalidateVideoMem's two source walks visit after a draw (target off), as page runs:
 //  - the first walk: `pages` lists from the buffer's base page, and with a buffer 16 or more pages wide the list of
 //    the block half way along it;
@@ -5309,6 +5369,66 @@ bool GSTextureCache::NoSourceUnderWrite(const GSOffset& off, const GSVector4i& r
 
 // Goal: invalidate data sent to the GPU when the source (GS memory) is modified
 // Called each time you want to write to the GS memory
+// Garland 2, the decide link's ARM shape: bits that turn its changes off (debug.armsx2.decideoff /
+// DEBUG_ARMSX2_DECIDEOFF): 2 the source walks page by page again (not by the words of the source page bitmap, and the
+// half-target list once per page).
+u32 GSTextureCache::DecideOff()
+{
+	static const u32 bits = [] {
+		u32 v = 0;
+		if (const char* e = std::getenv("DEBUG_ARMSX2_DECIDEOFF"); e && *e)
+			v = static_cast<u32>(std::strtoul(e, nullptr, 0));
+#if defined(__ANDROID__)
+		char p[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.decideoff", p) > 0)
+			v = static_cast<u32>(std::strtoul(p, nullptr, 0));
+#endif
+		return v;
+	}();
+	return bits;
+}
+
+// Self-test of the decide link's word walks (DEBUG_ARMSX2_DECIDEVERIFY=1): for every source walk, the pages that hold a
+// source as the old page-by-page loop finds them and as the bitmap words do, in order; mismatches are counted.
+bool GSTextureCache::DecideVerify()
+{
+	static const bool on = [] { const char* e = std::getenv("DEBUG_ARMSX2_DECIDEVERIFY"); return e && *e == '1'; }();
+	return on;
+}
+
+void GSTextureCache::VerifyDecideWalks(const GSOffset& off, const GSVector4i& rect, u32 start_bp, u32 end_bp, bool target)
+{
+	static u64 s_calls = 0, s_bad = 0, s_pages = 0;
+	std::vector<u32> a, b;
+	const GSOffset::PageLooper looper = off.pageLooperForRect(rect);
+	looper.loopPages([&](u32 page) { if (!m_src.m_map[page].empty()) a.push_back(page); });
+	if (!looper.loopRows([&](u32 first, u32 count) { m_src.ForUsedPages(first, count, [&](u32 page) { b.push_back(page); }); }))
+		looper.loopPages([&](u32 page) { if (!m_src.m_map[page].empty()) b.push_back(page); });
+	bool bad = a != b;
+	if (!target)
+	{
+		const int pages = (end_bp + ((1 << 5) - 1) - start_bp) >> 5;
+		if (pages > 0 && pages <= static_cast<int>(GS_MAX_PAGES))
+		{
+			std::vector<u32> c, d;
+			for (int pgs = 0; pgs < pages; pgs++)
+			{
+				const u32 lp = ((off.bp() >> 5) + pgs) & 0x1ff;
+				if (!m_src.m_map[lp].empty())
+					c.push_back(lp);
+			}
+			m_src.ForUsedPages(off.bp() >> 5, static_cast<u32>(pages), [&](u32 page) { d.push_back(page); });
+			bad |= c != d;
+			s_pages += c.size();
+		}
+	}
+	s_calls++;
+	s_pages += a.size();
+	s_bad += bad;
+	if (bad || (s_calls & 4095) == 0)
+		Console.WriteLn("DECIDEVERIFY: calls=%llu bad=%llu pages_with_sources=%llu", s_calls, s_bad, s_pages);
+}
+
 void GSTextureCache::InvalidateVideoMem(const GSOffset& off, const GSVector4i& rect, bool target)
 {
 	// A write into local memory may be one the stashed read's target holds next.
@@ -5334,9 +5454,8 @@ void GSTextureCache::InvalidateVideoMem(const GSOffset& off, const GSVector4i& r
 		const int pages = (end_bp + ((1<<5)-1) - start_bp) >> 5;
 		// Remove Source that have same BP as the render target (color&dss)
 		/// rendering will dirty the copy
-		for (int pgs = 0; pgs < pages; pgs++)
-		{
-			auto& list = m_src.m_map[((bp >> 5) + pgs) & 0x1ff];
+		const auto walk_page = [&](u32 lp) {
+			auto& list = m_src.m_map[lp];
 			for (auto i = list.begin(); i != list.end();)
 			{
 				Source* s = *i;
@@ -5348,8 +5467,9 @@ void GSTextureCache::InvalidateVideoMem(const GSOffset& off, const GSVector4i& r
 					m_src.RemoveAt(s);
 				}
 			}
-
-			const u32 bbp = bp + bw * 0x10;
+		};
+		const u32 bbp = bp + bw * 0x10;
+		const auto walk_half = [&]() {
 			if (bw >= 16 && bbp < 16384)
 			{
 				// Detect half of the render target (fix snow engine game)
@@ -5367,6 +5487,22 @@ void GSTextureCache::InvalidateVideoMem(const GSOffset& off, const GSVector4i& r
 					}
 				}
 			}
+		};
+		// Whether a source goes depends only on the source and the write, never on what went before it, so the walk
+		// may visit only the lists that hold a source (words of the page bitmap, not page by page) and look at the
+		// half-target list once: it does not change with the page.
+		if (!(DecideOff() & 2) && pages > 0 && pages <= static_cast<int>(GS_MAX_PAGES))
+		{
+			m_src.ForUsedPages(bp >> 5, static_cast<u32>(pages), walk_page);
+			walk_half();
+		}
+		else
+		{
+			for (int pgs = 0; pgs < pages; pgs++)
+			{
+				walk_page(((bp >> 5) + pgs) & 0x1ff);
+				walk_half();
+			}
 		}
 	}
 
@@ -5375,7 +5511,7 @@ void GSTextureCache::InvalidateVideoMem(const GSOffset& off, const GSVector4i& r
 	// But this causes rects to be too big, especially in WRC games, I don't think there's any need to align them here.
 	GSVector4i r = rect;
 
-	off.loopPages(rect, [this, &rect, bp, bw, psm, &found](u32 page) {
+	const auto walk_rect_page = [this, &rect, bp, bw, psm, &found](u32 page) {
 		auto& list = m_src.m_map[page];
 		for (auto i = list.begin(); i != list.end();)
 		{
@@ -5435,7 +5571,13 @@ void GSTextureCache::InvalidateVideoMem(const GSOffset& off, const GSVector4i& r
 				}
 			}
 		}
-	});
+	};
+	// Only the pages of the rectangle that hold a source do anything: row by row, the page bitmap's words say which.
+	const GSOffset::PageLooper looper = off.pageLooperForRect(rect);
+	if (DecideVerify()) [[unlikely]]
+		VerifyDecideWalks(off, rect, start_bp, end_bp, target);
+	if ((DecideOff() & 2) || !looper.loopRows([&](u32 first, u32 count) { m_src.ForUsedPages(first, count, walk_rect_page); }))
+		looper.loopPages(walk_rect_page);
 
 	if (!target)
 		return;
@@ -6646,6 +6788,7 @@ void GSTextureCache::MaterialiseHeldTexture(const GIFRegTEX0& TEX0, const GSVect
 
 void GSTextureCache::DeferFill(u32 first_page, u32 rows, u32 pages_wide, u32 stride, u32 mask, u32 color)
 {
+	m_fill_mem = &g_gs_renderer->m_mem;
 	FillOp f;
 	f.valid = true;
 	f.first_page = first_page % GS_MAX_PAGES;
@@ -6739,7 +6882,7 @@ void GSTextureCache::MaterialiseFill(u32 slot)
 	m_fill[slot].valid = false;
 	RebuildHeldPages();
 
-	GSLocalMemory& mem = g_gs_renderer->m_mem;
+	GSLocalMemory& mem = *m_fill_mem;
 	// The pages hold what the same fill left there, and nothing stored to them since: (w & m) | c is idempotent.
 	for (const FillDone& d : m_fill_done)
 	{
@@ -7265,9 +7408,10 @@ void GSTextureCache::RemoveTarget(Target* t)
 
 void GSTextureCache::InvalidateSourcesFromTarget(const Target* t)
 {
-	for (auto it = m_src.m_surfaces.begin(); it != m_src.m_surfaces.end();)
+	// Backwards: removing a source moves the last one into its place, which was already looked at.
+	for (size_t k = m_src.m_surfaces.size(); k-- > 0;)
 	{
-		Source* src = *it++;
+		Source* src = m_src.m_surfaces[k];
 		if (src->m_from_target == t)
 		{
 			GL_CACHE("TC: Removing source at %x referencing target", src->m_TEX0.TBP0);
@@ -7311,11 +7455,10 @@ void GSTextureCache::IncAge()
 	static constexpr int max_preload_age = 30;
 
 	// You can't use m_map[page] because Source* are duplicated on several pages.
-	for (auto i = m_src.m_surfaces.begin(); i != m_src.m_surfaces.end();)
+	// Backwards: removing a source moves the last one into its place, which was already looked at.
+	for (size_t k = m_src.m_surfaces.size(); k-- > 0;)
 	{
-		Source* s = *i;
-
-		++i;
+		Source* s = m_src.m_surfaces[k];
 		if (++s->m_age > ((!s->m_from_hash_cache && s->CanPreload()) ? max_preload_age : max_age))
 			m_src.RemoveAt(s);
 	}
@@ -10090,6 +10233,22 @@ void GSTextureCache::Target::UpdateTextureDebugName()
 }
 
 // GSTextureCache::SourceMap
+
+void GSTextureCache::SourceMap::SourceSet::insert(Source* s)
+{
+	s->m_set_index = static_cast<u32>(v.size());
+	v.push_back(s);
+}
+
+void GSTextureCache::SourceMap::SourceSet::erase(Source* s)
+{
+	const u32 i = s->m_set_index;
+	pxAssert(i < v.size() && v[i] == s);
+	Source* const last = v.back();
+	v[i] = last;
+	last->m_set_index = i;
+	v.pop_back();
+}
 
 void GSTextureCache::SourceMap::Add(Source* s, const GIFRegTEX0& TEX0)
 {

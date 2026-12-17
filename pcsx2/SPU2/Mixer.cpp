@@ -10,6 +10,8 @@
 
 #include "common/Assertions.h"
 
+#include <type_traits>
+
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -97,6 +99,12 @@ struct IrqWatch
 		if (addr == a[1])
 			SetIrqCall(1);
 	}
+};
+
+// In a block of samples (spu2MixBlock) no IRQ is enabled.
+struct NoIrqWatch
+{
+	__forceinline void Check(u32) const {}
 };
 
 static void __forceinline IncrementNextA(V_Core& thiscore, uint voiceidx, const IrqWatch& irq)
@@ -418,7 +426,8 @@ static __forceinline s32 GetNoiseValues(V_Core& thiscore)
 // writes a signed value to the SPU2 ram
 // Performs no cache invalidation -- use only for dynamic memory ranges
 // of the SPU2 (between 0x0000 and SPU2_DYN_MEMLINE)
-static __forceinline void spu2M_WriteFast(u32 addr, s16 value, const IrqWatch& irq)
+template <typename Irq>
+static __forceinline void spu2M_WriteFast(u32 addr, s16 value, const Irq& irq)
 {
 	// Fixes some of the oldest hangs in pcsx2's history! :p
 	irq.Check(addr);
@@ -426,7 +435,7 @@ static __forceinline void spu2M_WriteFast(u32 addr, s16 value, const IrqWatch& i
 #ifndef DEBUG_FAST
 	pxAssume(addr < SPU2_DYN_MEMLINE);
 #endif
-	*GetMemPtr(addr) = value;
+	_spu2mem[addr] = value;
 }
 
 
@@ -526,7 +535,8 @@ static __forceinline void MixCoreVoices(VoiceMixSet& dest, const uint coreidx, c
 #endif
 }
 
-static __forceinline StereoOut32 MixCore(const uint coreidx, const VoiceMixSet& inVoices, const StereoOut32& Input, const StereoOut32& Ext, const IrqWatch& irq)
+template <typename Irq>
+static __forceinline StereoOut32 MixCore(const uint coreidx, const VoiceMixSet& inVoices, const StereoOut32& Input, const StereoOut32& Ext, const Irq& irq)
 {
 	V_Core& thiscore(Cores[coreidx]);
 
@@ -615,7 +625,9 @@ static __forceinline StereoOut32 MixCore(const uint coreidx, const VoiceMixSet& 
 	return TD + ApplyVolume(RV, thiscore.FxVol);
 }
 
-void spu2Mix()
+// One output sample. With `ready` the voices are mixed already (spu2MixBlock) and ready[core] is their sum.
+template <typename Irq>
+static __forceinline void MixSample(const VoiceMixSet* ready)
 {
 	// Note: Playmode 4 is SPDIF, which overrides other inputs.
 	// An arcade board's SPDIF (Time Crisis 4's EXSOUND board) consumes core 0's input at the HiFi rate,
@@ -652,9 +664,17 @@ void spu2Mix()
 	// Todo: Replace me with memzero initializer!
 	VoiceMixSet VoiceData[2] = {{StereoOut32(), StereoOut32()}, {StereoOut32(), StereoOut32()}}; // mixed voice data for each core.
 
-	const IrqWatch irq;
-	MixCoreVoices(VoiceData[0], 0, irq);
-	MixCoreVoices(VoiceData[1], 1, irq);
+	const Irq irq;
+	if constexpr (std::is_same_v<Irq, NoIrqWatch>)
+	{
+		VoiceData[0] = ready[0];
+		VoiceData[1] = ready[1];
+	}
+	else
+	{
+		MixCoreVoices(VoiceData[0], 0, irq);
+		MixCoreVoices(VoiceData[1], 1, irq);
+	}
 
 	StereoOut32 Ext(MixCore(0, VoiceData[0], InputData[0], StereoOut32::Empty, irq));
 
@@ -739,5 +759,379 @@ void spu2Mix()
 		}
 	}
 }
+
+void spu2Mix()
+{
+	MixSample<IrqWatch>(nullptr);
+}
+
+#if defined(__aarch64__)
+// --------------------------------------------------------------------------------------
+//  Several samples at once
+// --------------------------------------------------------------------------------------
+// spu2Mix goes through all 48 voices for one sample, then again for the next: every voice's state is loaded, moved one
+// sample on and stored, 800 times a frame. When TimeUpdate has several samples to make, the voices can be taken one after
+// another instead, each through all the samples with its state in registers, and the rest of the sample (the inputs, the
+// capture areas, the reverb, the volumes) done afterwards, a sample at a time and by the same code.
+//
+// The result is the same as long as nothing a voice reads is written by the rest of the mix in between:
+//   * no SPU2 IRQ is enabled, so the addresses the voices pass raise nothing;
+//   * the ADPCM the voices can reach in the block is not in the range the mixer writes its captures to, nor in an effects
+//     area in use (BlockIsSelfContained, which looks at the furthest a voice can get);
+//   * the noise generator's values are worked out ahead;
+//   * a voice modulated by the one before it gets that voice's output for each sample.
+// One thing can differ: the decoded-block cache keeps one copy of a block for all voices, so when two voices play the same
+// block with a different ADPCM history, which of the two copies the other one hears depends on the order of the voices.
+
+static constexpr u32 BLOCK_SAMPLES = 32;
+
+static bool BlockIsSelfContained(u32 samples)
+{
+	if (Cores[0].IRQEnable || Cores[1].IRQEnable)
+		return false;
+
+	// The effects areas as RevbGetIndexer makes them. Empty while the core's effects are not written back.
+	u32 fx_start[2] = {0, 0}, fx_end[2] = {0, 0};
+	for (int c = 0; c < 2; c++)
+	{
+		const V_Core& core = Cores[c];
+		if (core.EffectsStartA >= core.EffectsEndA)
+			continue;
+		const u32 start = core.EffectsStartA & 0x3f'ffff;
+		const u32 end = ((core.EffectsEndA & 0x3f'ffff) | 0xffff) + 1;
+		if (start < static_cast<u32>(SPU2_DYN_MEMLINE) || end > 0x100000 || start >= end)
+			return false;
+		if (core.FxEnable)
+		{
+			fx_start[c] = start;
+			fx_end[c] = end;
+		}
+	}
+
+	// A voice reads at most one word of its stream a sample, and steps over a header every seven.
+	const u32 span = samples * 2 + pcm_WordsPerBlock * 2;
+	const auto clear = [&](u32 addr) {
+		const u32 from = addr & 0xFFFF8;
+		const u32 to = from + span;
+		return from >= static_cast<u32>(SPU2_DYN_MEMLINE) && to <= 0x100000 &&
+			   (to <= fx_start[0] || from >= fx_end[0]) && (to <= fx_start[1] || from >= fx_end[1]);
+	};
+	for (const V_Core& core : Cores)
+	{
+		for (const V_Voice& vc : core.Voices)
+		{
+			if (!clear(vc.NextA) || !clear(vc.LoopStartA))
+				return false;
+		}
+	}
+	return true;
+}
+
+// Where a voice is in its stream, in registers. The same steps as DecodeSamples and ConsumeSamples.
+struct BlockCursor
+{
+	u32 next, read, write;
+	s32 sp;
+	bool header; // the block header at `next` has not been looked at yet
+
+	explicit __forceinline BlockCursor(const V_Voice& vc)
+		: next(vc.NextA)
+		, read(vc.DecPosRead)
+		, write(vc.DecPosWrite)
+		, sp(vc.SP)
+		, header(true)
+	{
+	}
+
+	__forceinline void Store(V_Voice& vc) const
+	{
+		vc.NextA = next;
+		vc.DecPosRead = read;
+		vc.DecPosWrite = write;
+		vc.SP = sp;
+	}
+
+	// The header is looked at on every sample, but it says the same until the voice gets to the next block.
+	__forceinline void Header(V_Voice& vc)
+	{
+		if (!header)
+			return;
+		header = false;
+		vc.LoopFlags = _spu2mem[next & 0xFFFF8] >> 8;
+		if ((vc.LoopFlags & XAFLAG_LOOP_START) && !vc.LoopMode)
+			vc.LoopStartA = next & 0xFFFF8;
+	}
+
+	__forceinline bool Buffered() const { return static_cast<int>(write - read) > 12; }
+
+	// One word further.
+	__forceinline void Step(V_Core& core, V_Voice& vc, uint voiceidx)
+	{
+		write += 4;
+		next = (next + 1) & 0xFFFFF;
+		if ((next & 7) != 0)
+			return;
+		if (vc.LoopFlags & XAFLAG_LOOP_END)
+		{
+			core.Regs.ENDX |= (1 << voiceidx);
+			next = vc.LoopStartA;
+			if (!(vc.LoopFlags & XAFLAG_LOOP))
+				vc.Stop();
+		}
+		next = (next + 1) & 0xFFFFF;
+		vc.SBuffer = nullptr;
+		header = true;
+	}
+
+	__forceinline void Consume(s32 pitch)
+	{
+		sp += pitch;
+		read += sp >> 12;
+		sp &= 0xfff;
+	}
+};
+
+// One voice through a block. `sum` is {DryL, DryR, WetL, WetR} for each sample; `noise` the noise generator's values if the
+// voice uses them; `mod` the voice before it, sample by sample, if it modulates this one; `out_x` takes this voice's own
+// output if the next one needs it.
+static void MixVoiceBlock(uint coreidx, uint voiceidx, u32 samples, s32 (*RESTRICT sum)[4], const s32* RESTRICT noise,
+	const s32* RESTRICT mod, s32* RESTRICT out_x)
+{
+	V_Core& core = Cores[coreidx];
+	V_Voice& vc = core.Voices[voiceidx];
+	BlockCursor cur(vc);
+
+	const bool slides = vc.Volume.Left.Enable || vc.Volume.Right.Enable;
+	const s32 fixed_pitch = std::min<s32>(vc.Pitch, 0x3FFF);
+	const auto pitch = [&](u32 k) __attribute__((always_inline))
+	{
+		if (!mod) [[likely]]
+			return fixed_pitch;
+		return std::min(std::clamp((vc.Pitch * (32768 + mod[k])) >> 15, 0, 0x3fff), 0x3FFF);
+	};
+	// Voices 1 and 3 leave their output in SPU2 RAM.
+	s16* const capture = (voiceidx == 1 || voiceidx == 3) ?
+		&_spu2mem[(coreidx ? 0xc00 : 0x400) + (voiceidx == 3 ? 0x200 : 0)] : nullptr;
+	const u32 outpos = OutPos;
+
+	u32 k = 0;
+	if (vc.ADSR.Phase > V_ADSR::PHASE_STOPPED)
+	{
+		const int32x4_t gate = vld1q_s32(&core.VoiceGates[voiceidx].DryL);
+		int32x2_t volume = {vc.Volume.Left.Value, vc.Volume.Right.Value};
+
+		// The envelope between two steps: the level stands still and the counter goes up by the same amount. `level_holds`
+		// says that the last full calculation, at this level and in this phase, changed neither the phase nor its mind, so
+		// another one before the counter runs over would do the same.
+		u32 counter = vc.ADSR.Counter;
+		u32 counter_inc = 0;
+		s32 level = 0;
+		bool level_holds = false;
+
+		for (; k < samples; k++)
+		{
+			if (slides) [[unlikely]]
+			{
+				vc.Volume.Update();
+				volume = {vc.Volume.Left.Value, vc.Volume.Right.Value};
+			}
+
+			cur.Header(vc);
+			if (!cur.Buffered())
+			{
+				if (vc.SBuffer == nullptr || (cur.write & 31) > 28) [[unlikely]]
+				{
+					vc.NextA = cur.next;
+					vc.DecPosWrite = cur.write;
+					GetNextDataBuffered(core, voiceidx);
+				}
+				else
+				{
+					const int sample = static_cast<int>((cur.next % pcm_WordsPerBlock) - 1) * 4;
+					vst1q_s32(&vc.DecodeFifo[cur.write & 31], vmovl_s16(vld1_s16(&vc.SBuffer[sample])));
+				}
+				cur.Step(core, vc, voiceidx);
+				if (vc.ADSR.Phase == V_ADSR::PHASE_STOPPED) [[unlikely]]
+				{
+					// The stream ended on this sample, which the voice no longer sounds in: finish it here, and from the next
+					// one on the voice only moves along. Stop() has set the level.
+					if (out_x)
+						out_x[k] = vc.OutX;
+					if (capture)
+						capture[(outpos + k) & 0x1ff] = 0;
+					cur.Consume(pitch(k));
+					k++;
+					break;
+				}
+			}
+
+			s32 value;
+			if (noise) [[unlikely]]
+			{
+				value = noise[k];
+			}
+			else
+			{
+				const u32 pos = cur.read & 31;
+				int32x4_t taps;
+				if (pos <= 28) [[likely]]
+				{
+					taps = vld1q_s32(&vc.DecodeFifo[pos]);
+				}
+				else
+				{
+					taps = vdupq_n_s32(vc.DecodeFifo[pos]);
+					taps = vsetq_lane_s32(vc.DecodeFifo[(pos + 1) & 31], taps, 1);
+					taps = vsetq_lane_s32(vc.DecodeFifo[(pos + 2) & 31], taps, 2);
+					taps = vsetq_lane_s32(vc.DecodeFifo[(pos + 3) & 31], taps, 3);
+				}
+				const int32x4_t coefs = vmovl_s16(vld1_s16(interpTable[(cur.sp & 0x0ff0) >> 4].data()));
+				value = vaddvq_s32(vshrq_n_s32(vmulq_s32(coefs, taps), 15));
+			}
+
+			bool stopped = false;
+			if (level_holds && counter + counter_inc < 0x8000) [[likely]]
+			{
+				counter += counter_inc;
+			}
+			else
+			{
+				const u8 phase = vc.ADSR.Phase;
+				vc.ADSR.Counter = counter;
+				if (!vc.ADSR.Calculate(core.Index | (voiceidx << 1)))
+				{
+					vc.Stop();
+					stopped = true;
+				}
+				counter = vc.ADSR.Counter;
+				level = vc.ADSR.Value;
+				level_holds = !stopped && vc.ADSR.Phase == phase;
+				if (level_holds)
+				{
+					const V_ADSR::CachedADSR& p = vc.ADSR.CachedPhases[phase];
+					counter_inc = 0x8000 >> std::max(0, p.Shift - 11);
+					if (p.Exp && !p.Decr && level > 0x6000)
+						counter_inc >>= 2;
+					counter_inc = std::max<u32>(1, counter_inc);
+				}
+			}
+
+			value = ApplyVolume(value, level);
+			vc.OutX = value;
+			if (out_x)
+				out_x[k] = value;
+			if (capture)
+				capture[(outpos + k) & 0x1ff] = static_cast<s16>(value);
+
+			const int32x2_t lr = vshr_n_s32(vmul_n_s32(volume, value), 15);
+			vst1q_s32(sum[k], vaddq_s32(vld1q_s32(sum[k]), vandq_s32(vcombine_s32(lr, lr), gate)));
+
+			cur.Consume(pitch(k));
+			if (stopped) [[unlikely]]
+			{
+				k++;
+				break;
+			}
+		}
+		vc.ADSR.Counter = counter;
+	}
+
+	// The SPU2 keeps moving a voice that is not playing along its stream: where it is, and the end and loop flags it passes,
+	// are there for the game to see.
+	if (k < samples)
+	{
+		const s32 held = vc.OutX;
+		const bool still = !mod && fixed_pitch == 0;
+		if (out_x)
+			std::fill(out_x + k, out_x + samples, held);
+		if (capture)
+		{
+			for (u32 i = k; i < samples; i++)
+				capture[(outpos + i) & 0x1ff] = 0;
+		}
+		for (; k < samples; k++)
+		{
+			if (slides) [[unlikely]]
+				vc.Volume.Update();
+			cur.Header(vc);
+			if (!cur.Buffered())
+				cur.Step(core, vc, voiceidx);
+			else if (still && !slides && cur.sp < 0x1000)
+				break;
+			cur.Consume(pitch(k));
+		}
+	}
+	cur.Store(vc);
+}
+
+void spu2MixBlock(u32 samples)
+{
+	while (samples != 0)
+	{
+		const u32 n = std::min(samples, BLOCK_SAMPLES);
+		samples -= n;
+		if (n < 2 || !BlockIsSelfContained(n))
+		{
+			for (u32 k = 0; k < n; k++)
+			{
+				Cycles++;
+				spu2Mix();
+			}
+			continue;
+		}
+
+		alignas(16) s32 sum[2][BLOCK_SAMPLES][4];
+		static_assert(sizeof(VoiceMixSet) == sizeof(sum[0][0]), "a sample's sum is a VoiceMixSet");
+		for (uint c = 0; c < 2; c++)
+		{
+			V_Core& core = Cores[c];
+			std::memset(sum[c], 0, sizeof(sum[c][0]) * n);
+
+			s32 noise[BLOCK_SAMPLES];
+			bool noise_ready = false;
+			s32 out_x[2][BLOCK_SAMPLES];
+			for (uint v = 0; v < V_Core::NumVoices; v++)
+			{
+				const V_Voice& vc = core.Voices[v];
+				if (vc.Noise && !noise_ready)
+				{
+					// MixCore moves the generator on after the voices of each sample, and will again.
+					const u32 cnt = core.NoiseCnt, out = core.NoiseOut;
+					for (u32 k = 0; k < n; k++)
+					{
+						noise[k] = GetNoiseValues(core);
+						UpdateNoise(core);
+					}
+					core.NoiseCnt = cnt;
+					core.NoiseOut = out;
+					noise_ready = true;
+				}
+				const bool modulated = v != 0 && vc.Modulated;
+				const bool modulates = v + 1 < V_Core::NumVoices && core.Voices[v + 1].Modulated;
+				MixVoiceBlock(c, v, n, sum[c], vc.Noise ? noise : nullptr, modulated ? out_x[(v - 1) & 1] : nullptr,
+					modulates ? out_x[v & 1] : nullptr);
+			}
+		}
+
+		for (u32 k = 0; k < n; k++)
+		{
+			VoiceMixSet ready[2];
+			std::memcpy(&ready[0], sum[0][k], sizeof(ready[0]));
+			std::memcpy(&ready[1], sum[1][k], sizeof(ready[1]));
+			Cycles++;
+			MixSample<NoIrqWatch>(ready);
+		}
+	}
+}
+#else
+void spu2MixBlock(u32 samples)
+{
+	for (; samples != 0; samples--)
+	{
+		Cycles++;
+		spu2Mix();
+	}
+}
+#endif
 
 MULTI_ISA_UNSHARED_END

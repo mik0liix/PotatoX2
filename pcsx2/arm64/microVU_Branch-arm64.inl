@@ -1146,10 +1146,149 @@ static void mVUdivSet(mV)
 // XGKICK Support
 //------------------------------------------------------------------
 
-// C helper: perform the GIF transfer (called at runtime)
-void mVU_XGKICK_(u32 addr)
+// The length in bytes of the data after a GIF tag whose first word is `lo`.
+static __noinline u32 mVU_XGKICK_lenOther(u64 lo)
 {
-	addr = (addr & 0x3ff) * 16;
+	const u32 nloop = static_cast<u32>(lo) & 0x7fff;
+	const u32 nreg = ((static_cast<u32>(lo >> 60) - 1) & 0xf) + 1;
+	if ((static_cast<u32>(lo >> 58) & 3) == GIF_FLG_REGLIST)
+		return ((nreg * nloop + 1) >> 1) * 16;
+	return nloop * 16;
+}
+static __fi u32 mVU_XGKICK_len(u64 lo)
+{
+	static_assert(GIF_FLG_PACKED == 0);
+	if (lo & (3ull << 58)) [[unlikely]]
+		return mVU_XGKICK_lenOther(lo);
+	const u32 loops16 = (static_cast<u32>(lo) & 0x7fff) * 16;
+	return loops16 * ((static_cast<u32>(lo >> 60) - 1) & 0xf) + loops16;
+}
+
+// A nibble 0xE (A+D) in x: the zero-nibble test on x ^ 0xE..E.
+static __fi bool mVU_XGKICK_anyAD(u64 x)
+{
+	x ^= 0xEEEEEEEEEEEEEEEEull;
+	return ((x - 0x1111111111111111ull) & ~x & 0x8888888888888888ull) != 0;
+}
+
+// The A+D writes of a packet that has some, to the registers the EE hears of (SIGNAL, FINISH, LABEL).
+static __noinline void mVU_XGKICK_writesAD(const u8* mem, u32 addr, u32 size)
+{
+	for (u32 off = addr, end = addr + size; off < end;)
+	{
+		u64 lo, regs;
+		std::memcpy(&lo, &mem[off & 0x3fff], 8);
+		std::memcpy(&regs, &mem[(off + 8) & 0x3fff], 8);
+		const u32 len = mVU_XGKICK_len(lo);
+		off += 16;
+		if ((static_cast<u32>(lo >> 58) & 3) == GIF_FLG_PACKED && mVU_XGKICK_anyAD(regs))
+		{
+			const u32 nreg = ((static_cast<u32>(lo >> 60) - 1) & 0xf) + 1;
+			for (u32 q = 0, r = 0; q < len; q += 16)
+			{
+				if (((regs >> (r * 4)) & 0xf) == GIF_REG_A_D)
+				{
+					const u8* const data = &mem[(off + q) & 0x3fff];
+					if ((data[8] & 0x7f) >= 0x60)
+						Gif_HandlerAD_MTVU(const_cast<u8*>(data));
+				}
+				r = (r + 1 == nreg) ? 0 : r + 1;
+			}
+		}
+		off += len;
+	}
+}
+
+// A kick under MTVU in one walk over its packet's tags: the size and whether any may write A+D, then
+// the copy (a packet that wraps is whole in VU1's mirrored memory). False, with nothing done, for what
+// the general path below must do.
+static __fi bool mVU_XGKICK_whole(u32 addr)
+{
+	const u8* const mem = vuRegs[1].Mem;
+	u32 size = 0;
+	bool hasAD = false;
+	for (;;)
+	{
+		const u8* const t = &mem[(addr + size) & 0x3fff];
+		u64 lo, regs;
+		std::memcpy(&lo, t, 8);
+		std::memcpy(&regs, t + 8, 8);
+		const u32 len = mVU_XGKICK_len(lo);
+		if (len)
+			hasAD |= mVU_XGKICK_anyAD(regs); // (also past NREG or not PACKED: writesAD looks closer)
+		size += 16 + len;
+		if (size >= 0x4000) [[unlikely]]
+			return false;
+		if (lo & 0x8000) [[likely]]
+			break;
+	}
+	if (addr + size > 0x4000 && !vuMem1Mirrored) [[unlikely]]
+		return false;
+	if (!gifUnit.gifPath[GIF_PATH_1].AppendWholeGSPacketMTVU(mem + addr, size)) [[unlikely]]
+		return false;
+	if (hasAD) [[unlikely]]
+		mVU_XGKICK_writesAD(mem, addr, size);
+	return true;
+}
+
+#ifdef PCSX2_RECOMPILER_TESTS
+// DEBUG_ARMSX2_GIFCHECK: what the one walk did against the general path's own readers of the packet.
+static __noinline bool mVU_XGKICK_check(u32 addr)
+{
+	static u64 s_kicks, s_whole, s_wrapped, s_ad, s_bad;
+	Gif_Path& p = gifUnit.gifPath[GIF_PATH_1];
+	const u32 size = gifUnit.GetGSPacketSize(GIF_PATH_1, vuRegs[1].Mem, addr, ~0u, true);
+	const u32 at = p.curOffset, packed = p.gsPack.size, readAmount = p.gsPack.readAmount, offset = p.gsPack.offset;
+	const u32 pending = vu1Thread.mtvuInterrupts.load();
+	const bool whole = mVU_XGKICK_whole(addr);
+	bool bad = false;
+	if (whole)
+	{
+		bad = p.curOffset != at + size || p.curSize != at + size || p.gsPack.size != packed + size ||
+			  p.gsPack.readAmount != static_cast<s32>(readAmount) || p.gsPack.offset != static_cast<s32>(offset) || p.gifTag.isValid;
+		for (u32 i = 0; i < size; i += 16)
+			bad |= std::memcmp(&p.buffer[at + i], &vuRegs[1].Mem[(addr + i) & 0x3fff], 16) != 0;
+		u32 off = at, want = 0;
+		Gif_Tag t;
+		bool eop = false;
+		while (off < at + size && !eop)
+		{
+			t.setTag(&p.buffer[off], true);
+			eop = t.tag.EOP;
+			off += 16;
+			if (!t.hasAD)
+				off += t.len;
+			else
+				for (; t.nLoop; off += 16, t.packedStep())
+					if (t.curReg() == GIF_REG_A_D)
+					{
+						const u8 reg = p.buffer[off + 8] & 0x7f;
+						s_ad++;
+						want |= reg == 0x60 ? VU_Thread::InterruptFlagSignal : reg == 0x61 ? VU_Thread::InterruptFlagFinish :
+								reg == 0x62 ? VU_Thread::InterruptFlagLabel : 0;
+					}
+		}
+		// (the EE may have taken a flag already, or an earlier one may still stand)
+		const u32 now = vu1Thread.mtvuInterrupts.load();
+		bad |= !eop || off != at + size || (now & ~(pending | want) & 7) != 0;
+		s_whole++;
+		s_wrapped += addr + size > 0x4000;
+	}
+	s_bad += bad;
+	if ((++s_kicks & 0x3fff) == 0 || (bad && s_bad < 8))
+		Console.WriteLn("GIFCHECK kicks=%llu whole=%llu wrapped=%llu ad=%llu bad=%llu", (unsigned long long)s_kicks,
+			(unsigned long long)s_whole, (unsigned long long)s_wrapped, (unsigned long long)s_ad, (unsigned long long)s_bad);
+	return whole;
+}
+#endif
+
+static const bool s_kickWhole = !(vuOffBits() & 4194304); // vuoff bit 4194304: always the general path
+#ifdef PCSX2_RECOMPILER_TESTS
+static const bool s_kickCheck = std::getenv("DEBUG_ARMSX2_GIFCHECK") != nullptr;
+#endif
+
+static __noinline void mVU_XGKICK_general(u32 addr)
+{
 	u32 diff = 0x4000 - addr;
 	u32 size = gifUnit.GetGSPacketSize(GIF_PATH_1, vuRegs[1].Mem, addr, ~0u, true);
 
@@ -1162,6 +1301,24 @@ void mVU_XGKICK_(u32 addr)
 	{
 		gifUnit.TransferGSPacketData(GIF_TRANS_XGKICK, &vuRegs[1].Mem[addr], size, true);
 	}
+}
+
+// C helper: perform the GIF transfer (called at runtime)
+void mVU_XGKICK_(u32 addr)
+{
+	addr = (addr & 0x3ff) * 16;
+	bool whole = s_kickWhole && THREAD_VU1 && !CHECK_XGKICKHACK;
+#ifdef PCSX2_RECOMPILER_TESTS
+	whole &= !gif_test_hooks::g_path1_sink; // the sink is fed by the general path
+	if (s_kickCheck && whole) [[unlikely]]
+	{
+		if (!mVU_XGKICK_check(addr))
+			mVU_XGKICK_general(addr);
+		return;
+	}
+#endif
+	if (!whole || !mVU_XGKICK_whole(addr)) [[unlikely]]
+		mVU_XGKICK_general(addr);
 }
 
 // C helper: cycle-counted XGKICK transfer

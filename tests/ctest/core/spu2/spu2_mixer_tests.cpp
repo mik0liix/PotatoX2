@@ -40,6 +40,8 @@
 
 void ReferenceSpu2Mix();
 void CurrentSpu2Mix();
+void CurrentSpu2MixBlock(u32 samples);
+bool CurrentSpu2BlockIsSelfContained(u32 samples);
 s32 ReferenceReverbDownsample(V_Core& core, bool right);
 StereoOut32 ReferenceReverbUpsample(V_Core& core);
 
@@ -535,6 +537,7 @@ protected:
 		// The IOP's hardware register page is a static array; it only needs to be zero so that an SPU2 IRQ sets its bit and
 		// iopTestIntc() finds interrupts disabled.
 		std::memset(iopHw, 0, Ps2MemSize::IopHardware);
+		spu2Mix = isa_native::spu2Mix;
 		ReverbDownsample = isa_native::ReverbDownsample;
 		ReverbUpsample = isa_native::ReverbUpsample;
 		EmuConfig.SPU2.LightweightMode = false;
@@ -550,6 +553,123 @@ TEST_F(Spu2Mixer, CurrentMixerMatchesTheFrozenOneOnRandomStates)
 			return;
 	}
 	s_cov.Print();
+}
+
+// Several samples in one go (spu2MixBlock): the same output and the same state at the end of the block as the frozen mixer
+// makes a sample at a time. `tame` moves what the block cannot take (IRQs, streams in the capture or effects areas) out of
+// the way, as games have it; without it most states are ones the block has to see and hand to the single-sample mixer.
+static void CompareBlock(u64 seed, u32 samples, bool tame, u32& blocks, u32& shared)
+{
+	Rng r(seed);
+	RandomState(r);
+	if (tame)
+	{
+		// Every stream gets a part of RAM to itself, above any effects area.
+		constexpr u32 PART = 0x1900;
+		u32 part = 0x60000;
+		for (V_Core& c : Cores)
+		{
+			c.IRQEnable = false;
+			if (c.EffectsStartA < c.EffectsEndA && c.EffectsStartA < 0x2800)
+				c.EffectsStartA = 0x2800;
+			for (V_Voice& vc : c.Voices)
+			{
+				for (u32* a : {&vc.NextA, &vc.LoopStartA})
+				{
+					*a = (*a & 7) | ((part + r.Below(PART - 0x100)) & 0xFFFF8);
+					part += PART;
+				}
+				vc.SBuffer = r.Chance(70) ? pcm_cache_data[vc.NextA / pcm_WordsPerBlock].Sampledata : nullptr;
+			}
+		}
+	}
+
+	// Two voices on one block share its decoded copy, and there the order shows (see spu2MixBlock): leave those out.
+	std::vector<u32> seen;
+	for (const V_Core& c : Cores)
+	{
+		for (const V_Voice& vc : c.Voices)
+		{
+			std::vector<u32> mine;
+			for (u32 a : {vc.NextA, vc.LoopStartA})
+			{
+				for (u32 b = 0; b <= (samples * 2 + 16) / 8; b++)
+					mine.push_back(((a >> 3) + b) & 0x1FFFF);
+			}
+			std::sort(mine.begin(), mine.end());
+			mine.erase(std::unique(mine.begin(), mine.end()), mine.end());
+			seen.insert(seen.end(), mine.begin(), mine.end());
+		}
+	}
+	std::sort(seen.begin(), seen.end());
+	if (std::adjacent_find(seen.begin(), seen.end()) != seen.end())
+	{
+		shared++;
+		return;
+	}
+
+	auto snap = std::make_unique<Snapshot>();
+	snap->Take();
+	if (CurrentSpu2BlockIsSelfContained(std::min(samples, 32u)))
+		blocks++;
+
+	const auto run = [&](auto&& mix, std::vector<StereoOut32>& out) {
+		snap->Restore();
+		Spdif.Info = 0;
+		psxHu32(HW_ISTAT) = 0;
+		s_capture = &out;
+		mix();
+		s_capture = nullptr;
+		return std::vector<u64>{Hash(Cores, sizeof(Cores)), Hash(_spu2mem, sizeof(_spu2mem)),
+			Hash(pcm_cache_data, sizeof(PcmCacheEntry) * pcm_BlockCount), Hash(spu2regs, sizeof(spu2regs)), OutPos, Cycles,
+			Spdif.Info, psxHu32(HW_ISTAT)};
+	};
+	std::vector<StereoOut32> out_ref, out_cur;
+	const std::vector<u64> ref = run([&] {
+		for (u32 i = 0; i < samples; i++)
+		{
+			Cycles++;
+			ReferenceSpu2Mix();
+		}
+	}, out_ref);
+	const auto ref_cores = std::make_unique<u8[]>(sizeof(Cores));
+	std::memcpy(ref_cores.get(), Cores, sizeof(Cores));
+	const std::vector<u64> cur = run([&] { CurrentSpu2MixBlock(samples); }, out_cur);
+
+	ASSERT_EQ(out_ref.size(), out_cur.size());
+	for (size_t i = 0; i < out_ref.size(); i++)
+	{
+		ASSERT_EQ(out_ref[i].Left, out_cur[i].Left) << "seed " << seed << " sample " << i << " of " << samples;
+		ASSERT_EQ(out_ref[i].Right, out_cur[i].Right) << "seed " << seed << " sample " << i << " of " << samples;
+	}
+	if (ref[0] != cur[0])
+	{
+		const u8* const now = reinterpret_cast<const u8*>(Cores);
+		size_t at = 0;
+		while (at < sizeof(Cores) && now[at] == ref_cores[at])
+			at++;
+		const size_t in_core = at % sizeof(V_Core);
+		const size_t voices = offsetof(V_Core, Voices);
+		FAIL() << "SPU2 core state differs: seed " << seed << ", " << samples << " samples, core " << at / sizeof(V_Core)
+			   << ", offset " << in_core << (in_core >= voices ? ", voice " : "") << (in_core >= voices ? (in_core - voices) / sizeof(V_Voice) : 0)
+			   << ", in it " << (in_core >= voices ? (in_core - voices) % sizeof(V_Voice) : 0);
+	}
+	for (size_t i = 1; i < ref.size(); i++)
+		ASSERT_EQ(ref[i], cur[i]) << "state part " << i << ", seed " << seed << ", " << samples << " samples";
+}
+
+TEST_F(Spu2Mixer, BlocksOfSamplesMatchTheFrozenMixer)
+{
+	u32 blocks = 0, shared = 0, states = 0;
+	for (u64 seed = 1; seed <= 1200; seed++)
+	{
+		CompareBlock(seed * 7919, 1 + static_cast<u32>(seed * 13 % 70), seed % 6 != 0, blocks, shared);
+		states++;
+		if (HasFatalFailure())
+			return;
+	}
+	std::printf("SPU2 blocks: %u states, %u taken as a block, %u left out (shared ADPCM blocks)\n", states, blocks, shared);
+	EXPECT_GT(blocks, states / 2);
 }
 
 TEST_F(Spu2Mixer, ReverbResamplersMatchTheFrozenOnesAtEveryBufferPosition)

@@ -202,6 +202,7 @@ namespace GSVertexKernels
 		PairUVXYZF2,    // {UV, XYZF2}: ST, colour and Q carried, fog from the record
 		NopTripleXYZ2,  // {ST, RGBAQ, XYZ2} with NOP descriptors between them
 		PairRGBAQXYZF2, // {RGBAQ, XYZF2}: ST carried, Q from the latch
+		SingleXYZ2,     // {XYZ2}: ST, colour, Q, UV and fog all carried
 	};
 
 	constexpr bool LayoutIsXYZF2(PackedLayout l)
@@ -242,6 +243,8 @@ namespace GSVertexKernels
 	{
 		return LayoutIsTriple(l) || l == PackedLayout::PairSTQXYZ2;
 	}
+	// Whether the record has a descriptor before its position one (off_a means something).
+	constexpr bool LayoutHasA(PackedLayout l) { return l != PackedLayout::SingleXYZ2; }
 	// Whether the parse needs the carried m[0].
 	constexpr bool LayoutCarriesM0(PackedLayout l) { return !LayoutIsTriple(l); }
 
@@ -467,7 +470,7 @@ namespace GSVertexKernels
 			}
 			else
 			{
-				static_assert(L == PackedLayout::PairUVXYZ2 || L == PackedLayout::PairUVXYZF2);
+				static_assert(L == PackedLayout::PairUVXYZ2 || L == PackedLayout::PairUVXYZF2 || L == PackedLayout::SingleXYZ2);
 				m0 = carry;
 			}
 

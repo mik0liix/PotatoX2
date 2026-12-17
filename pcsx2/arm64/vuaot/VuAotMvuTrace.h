@@ -84,6 +84,7 @@ namespace vuaot
 		bool clampSign = false;       // CHECK_VU_SIGN_OVERFLOW
 		bool clampExact = false;      // CHECK_VU_EXACT
 		bool softwareFlush = false;   // mVUneedsSoftwareFlush
+		bool roundZero = false;       // the VU's FPCR rounds toward zero (VU Roundmode 3, Chop)
 		bool xgkickHack = false;
 		bool ibitHack = false;
 		bool overflowHack = false;    // CHECK_VUOVERFLOWHACK
@@ -124,6 +125,7 @@ namespace vuaot
 		void* (*bailTarget)(u32 vu, u64* pair, u32 pairOff, void* program) = nullptr;
 		// x29 holds VURegs::Mem in micro mode (gprVUMem).
 		bool vuMemPinned = false;
+		const void* vuState = nullptr; // the VU's VURegs: region heuristics read current register values
 
 		// VU1 code holds no micro-memory address and no pointer to a block or a
 		// program: the same code runs for every copy of a routine. An address is

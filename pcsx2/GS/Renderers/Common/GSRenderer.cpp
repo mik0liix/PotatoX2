@@ -21,6 +21,12 @@
 #endif
 #include "Host.h"
 #include "PerformanceMetrics.h"
+#include "common/WaitMap.h"
+
+#include <cstdlib>
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 #include "common/HostSys.h" // GetCPUTicks — present-cap pacer
 #include "pcsx2/Config.h"
 #include "VMManager.h"
@@ -1042,7 +1048,72 @@ void GSRenderer::SubmitVsync(u32 field, bool registers_written)
 
 void GSRenderer::ExecVsyncRecord(const GSBackQueue::VsyncRecord& rec)
 {
-	VSync(rec.field, rec.registers_written, rec.idle_frame);
+#if defined(__aarch64__)
+	// Frame mark for the polygon's per-frame thread profile (tools/q/plug/frameload.c). A NOP on hardware.
+	__asm__ volatile("hint #93");
+#endif
+	PrintDrawHash();
+	WaitMap::OnFrame();
+	if (g_gs_device)
+		g_gs_device->PrintGpuWork();
+	if (!rec.queued)
+	{
+		VSync(rec.field, rec.registers_written, rec.idle_frame);
+		return;
+	}
+	// On the back thread, after the frame's records: the draw and transfer serials stand where the drain left
+	// them, so IsIdleFrame() answers as SubmitVsync's would. Merge and the present read the registers of this
+	// vsync, not the live block. Only this object's pointer is swapped; the front object keeps its own.
+	GSPrivRegSet* const live = m_regs;
+	m_regs = &m_vsync_regs[rec.slot];
+	VSync(rec.field, rec.registers_written, IsIdleFrame());
+	m_regs = live;
+	m_vsync_done.fetch_add(1, std::memory_order_release);
+}
+
+// 0 off, 1 on, 2 on also under a GS dump replay (the polygon's exactness test replays a dump).
+static int VsyncQueueLevel()
+{
+	static const int level = [] {
+		const char* e = std::getenv("DEBUG_ARMSX2_VSYNCQ");
+		int v = (e && *e) ? std::atoi(e) : 1; // on by default; 0 switches it off
+#if defined(__ANDROID__)
+		char p[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.vsyncq", p) > 0)
+			v = std::atoi(p);
+#endif
+		return std::clamp(v, 0, 2);
+	}();
+	return level;
+}
+
+bool GSRenderer::VsyncQueueEnabled()
+{
+	return VsyncQueueLevel() != 0;
+}
+
+bool GSRenderer::CanQueueVsync() const
+{
+	// The drained path stays for everything that reaches outside the present: a screenshot or a dump (they freeze
+	// the front object), a GS dump replay, the libretro frontend, the software renderer.
+	return VsyncQueueEnabled() && IsBackThreadRunning() && GSIsHardwareRenderer() && m_snapshot.empty() && !m_dump &&
+		   m_dump_frames == 0 && !GSConfig.DumpGSData && (!GSDumpReplayer::IsReplayingDump() || VsyncQueueLevel() == 2)
+#ifdef ENABLE_VULKAN
+		   && !VKLibretro::Active
+#endif
+		;
+}
+
+u32 GSRenderer::ReserveVsyncSlot()
+{
+	// Every slot in use: the back is kVsyncRegSlots frames behind, wait for it.
+	if (m_vsync_pushed - m_vsync_done.load(std::memory_order_acquire) >= kVsyncRegSlots)
+		DrainBackQueue();
+	if (!m_vsync_regs)
+		m_vsync_regs = std::make_unique<GSPrivRegSet[]>(kVsyncRegSlots);
+	const u32 slot = m_vsync_pushed++ % kVsyncRegSlots;
+	std::memcpy(&m_vsync_regs[slot], m_regs, sizeof(GSPrivRegSet));
+	return slot;
 }
 
 #ifdef __ANDROID__

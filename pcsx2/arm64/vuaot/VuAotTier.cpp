@@ -4,6 +4,8 @@
 #include "VuAotTier.h"
 
 #include "arm64/AsmHelpers.h"
+#include "arm64/VuOff-arm64.h"
+#include "VU.h"
 #include "vixl/aarch64/disasm-aarch64.h"
 
 #include <cstdio>
@@ -82,8 +84,10 @@ namespace vuaot
 		le.clampExtra = env.clampExtra;
 		le.clampSign = env.clampSign;
 		le.softwareFlush = env.softwareFlush;
+		le.roundZero = env.roundZero;
 		le.schedule = schedule;
 		le.vuMemPinned = env.vuMemPinned;
+		le.vuMemMirrored = vuMem1Mirrored && !(vuOffBits() & 2097152);
 		le.offPlace = env.offPlace;
 		const u8* codeStart = armGetCurrentCodePointer();
 		std::vector<std::pair<const u8*, ir::ValueId>> marks;

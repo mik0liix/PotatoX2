@@ -23,7 +23,6 @@
 #include "IopMem.h"
 #include "Host.h"
 #include "VMManager.h"
-#include "ee2/Ee2.h"
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
@@ -1682,8 +1681,6 @@ PageFaultHandler::HandlerResult PageFaultHandler::HandlePageFault(void* exceptio
 		else
 		{
 			// fprintf(stderr, "Trying backpatching vaddr %08X\n", vaddr);
-			if (ee2::HandleFault(reinterpret_cast<uptr>(exception_pc)))
-				return HandlerResult::ContinueExecution;
 			return vtlb_BackpatchLoadStore(reinterpret_cast<uptr>(exception_pc),
 					   reinterpret_cast<uptr>(fault_address)) ?
 					   HandlerResult::ContinueExecution :
@@ -1695,8 +1692,6 @@ PageFaultHandler::HandlerResult PageFaultHandler::HandlePageFault(void* exceptio
 		// A misaligned access that starts in the last bytes of the window and
 		// runs into the guard. The guard holds no guest page, so there is no
 		// code page to unprotect: backpatch the access to the slow path.
-		if (ee2::HandleFault(reinterpret_cast<uptr>(exception_pc)))
-			return HandlerResult::ContinueExecution;
 		return vtlb_BackpatchLoadStore(reinterpret_cast<uptr>(exception_pc),
 				   reinterpret_cast<uptr>(fault_address)) ?
 				   HandlerResult::ContinueExecution :

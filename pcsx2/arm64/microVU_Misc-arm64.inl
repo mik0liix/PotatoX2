@@ -390,7 +390,7 @@ __fi void mVUaddrFix(mV, const a64::Register& gprReg)
 		// two move apart from one process to the next, and code the program cache persists would
 		// carry the recording process's distance. VU1's registers sit a fixed way past VU0's in
 		// vuState, which gprVUState points at (in macro mode too, see mVUmacroEmitPrologue).
-		static_assert(offsetof(VuStateStore, regs) == 0);
+		static_assert(sizeof(VuStateStore::regs) == 2 * sizeof(VURegs)); // (gprVUState is VU0's registers here)
 		constexpr int64_t kVU1VFFromState = sizeof(VURegs) + offsetof(VURegs, VF);
 		armAsm->Ubfiz(gprReg.W(), gprReg.W(), 4, 6);
 		armAsm->Add(gprReg.X(), gprReg.X(), gprVUState);

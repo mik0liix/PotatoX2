@@ -237,8 +237,10 @@ android {
                     arguments += if (pgo == "generate") "-DLTO_PCSX2_CORE=OFF" else "-DLTO_PCSX2_CORE=ON"
                     val march = armsx2March.get().let { if (it.isBlank()) "" else " -march=$it" } +
                         armsx2MarchExtra.get().let { if (it.isBlank()) "" else " $it" }
-                    arguments += "-DCMAKE_C_FLAGS=-O3 -g$march"
-                    arguments += "-DCMAKE_CXX_FLAGS=-O3 -g$march"
+                    // -Parmsx2.release=1: the shareable build, without the telemetry line and the Documents perf log.
+                    val rel = if (project.findProperty("armsx2.release")?.toString() == "1") " -DARMSX2_RELEASE=1" else ""
+                    arguments += "-DCMAKE_C_FLAGS=-O3 -g$march$rel"
+                    arguments += "-DCMAKE_CXX_FLAGS=-O3 -g$march$rel"
                     if (pgo == "generate") arguments += "-DUSE_PGO_GENERATE=ON"
                     if (pgo == "optimize") {
                         arguments += "-DUSE_PGO_OPTIMIZE=ON"

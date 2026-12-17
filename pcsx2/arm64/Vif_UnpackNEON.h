@@ -145,6 +145,7 @@ protected:
 	using CopyRow = std::pair<s64, s64>;
 
 	void EmitCopyRows(const std::vector<CopyRow>& rows) const;
+	void EmitWidenRows(int upkNum, const std::vector<CopyRow>& rows) const;
 
 	virtual void doMaskWrite(const vixl::aarch64::VRegister& regX) const;
 	void SetMasks(int cS) const;

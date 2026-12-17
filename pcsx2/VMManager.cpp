@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
 // SPDX-License-Identifier: GPL-3.0+
 
-#include "ee2/Ee2.h"
 #include "GS/GSLittleStage.h"
 #include "Achievements.h"
 #include "Arcade/AcGameFile.h"
@@ -30,6 +29,7 @@
 #include "ImGui/ImGuiOverlays.h"
 #include "Input/InputManager.h"
 #include "IopBios.h"
+#include "AutoPlace/CoreMap.h"
 #include "IopThread/IopPlacement.h"
 #include "IopThread/IopThreadVm.h"
 #include "MTGS.h"
@@ -79,6 +79,7 @@ static u32 s_bench_state_frame = 0;
 #include "DEV9/ACRAM.h"
 #include "DEV9/ACSRAM.h"
 
+#include "common/WaitMap.h"
 #include "common/ARCADE.h"
 #include "common/Console.h"
 #include "common/Error.h"
@@ -779,6 +780,8 @@ void VMManager::Internal::LoadStartupSettings()
 	// into the cache dir; the dump can be hundreds of MB and tmpfs /tmp on
 	// embedded targets fills up. No-op on non-jitdump builds.
 	Perf::SetJitDumpDir(EmuFolders::Cache);
+	// Auto settings: the measured core speeds are kept there, per hardware fingerprint.
+	CoreMap::SetCacheDir(Path::Combine(EmuFolders::Cache, "autoplace"));
 
 	// We need to create the console window early, otherwise it appears behind the main window.
 	UpdateLoggingSettings(*bsi);
@@ -3246,6 +3249,7 @@ void VMManager::ResetFrameLimiter()
 
 void VMManager::Internal::Throttle(bool vsync_start)
 {
+	WAITMAP_SCOPE();
 	if (s_target_speed == 0.0f || s_use_vsync_for_timing)
 	{
 		// Not frame-limiting this frame (unlimited / host-vsync pacing): invalidate the frame-work
@@ -3776,8 +3780,7 @@ void VMManager::UpdateCPUImplementations()
 		return;
 	}
 
-	// EE2 runs inside the interpreter's provider (ee2/Ee2.h).
-	Cpu = (CHECK_EEREC && !ee2::Enabled() && !ee2::BenchForceInterpreter()) ? &recCpu : &intCpu;
+	Cpu = CHECK_EEREC ? &recCpu : &intCpu;
 	psxCpu = CHECK_IOPREC ? &psxRec : &psxInt;
 
 	CpuVU0 = EmuConfig.Cpu.Recompiler.EnableVU0 ? static_cast<BaseVUmicroCPU*>(&CpuMicroVU0) : static_cast<BaseVUmicroCPU*>(&CpuIntVU0);
@@ -4014,6 +4017,7 @@ void VMManager::Internal::EntryPointCompilingOnCPUThread()
 
 void VMManager::Internal::VSyncOnCPUThread()
 {
+
 	Pad::UpdateMacroButtons();
 
 	Patch::ApplyVsyncPatches();
@@ -5003,6 +5007,22 @@ static std::vector<u32> GetProcessorWeights()
 {
 	const u32 count = cpuinfo_get_processors_count();
 	std::vector<u32> weights(count, 0);
+
+	// 0. The speeds this build measured on each core (AutoPlace/CoreMap), unless that is switched off.
+	if (CoreMap::Get().valid)
+	{
+		bool any = false;
+		for (u32 i = 0; i < count; i++)
+		{
+			const cpuinfo_processor* proc = cpuinfo_get_processor(i);
+			if (!proc)
+				continue;
+			weights[i] = CoreMap::TierSpeedOf(GetProcessorIdForProcessor(proc));
+			any |= (weights[i] != 0);
+		}
+		if (any)
+			return weights;
+	}
 
 	for (const char* node : {"cpu_capacity", "cpufreq/cpuinfo_max_freq"})
 	{

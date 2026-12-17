@@ -24,7 +24,7 @@ struct VuAotModeOptions
 	bool region = false;   // --vuaot-region: vu-aot regions, framed bodies for the rest
 	bool regionBg = false; // --vuaot-region-bg: the same regions, each built on the live tier's worker thread and copied in
 	s32 regionLimit = -1;  // --vuaot-region-limit N: build only the first N regions
-	s32 vHomes = 14;       // --vuaot-vhomes N: at most N NEON homes per region
+	s32 vHomes = 16;       // --vuaot-vhomes N: at most N NEON homes per region (RegionTier's default)
 	bool schedule = true;  // --vuaot-no-sched: regions keep each node's operations in program order
 	bool splitHomes = true; // --vuaot-no-split: one home map per region (A/B)
 	bool wMemHomes = true;  // --vuaot-no-wmem: every vector home keeps its w lane in the register (A/B)
@@ -41,7 +41,7 @@ struct VuAotModeOptions
 	                        // and continue each run through its budget stops with --vuaot-resumes re-entries
 	u32 resumes = 6;
 	bool profile = false;  // --vuaot-profile: per region node, its execution count and its code by IR op ("N"/"I" lines)
-	s32 gHomes = 6;        // --vuaot-ghomes N: at most N general-register homes per region
+	s32 gHomes = 11;       // --vuaot-ghomes N: at most N general-register homes per region (RegionTier's default)
 	s32 lowerOnly = -1;    // --vuaot-only N: lower only compiled block N (bisecting); -1 = all
 	s32 lowerLimit = -1;   // --vuaot-limit N: lower only the first N compiled blocks
 	bool trace = false;    // --vuaot-trace: log block entries in both runs (debugging)

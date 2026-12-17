@@ -256,13 +256,21 @@ enum VUPipeState
 // within that reservation (vtlb_GetMainMemoryOffsetFromPtr); outside it the
 // block still works, through the slow path. VU1's is handler-mapped, so it is
 // never on that path.
-struct alignas(16) VuStateStore
+//
+// The 16 KB after it can show the same memory again (vuMem1Mirrored): an access that runs past the
+// end of VU1's memory then lands at its start, as the VU's address wrap does, so compiled code may
+// wrap one base address and reach the rest with plain offsets. For that both start on a 16 KB
+// boundary (the largest page size mapped so; with larger pages there is no mirror).
+struct alignas(0x4000) VuStateStore
 {
+	u8 pad[0x4000 - 2 * sizeof(VURegs)];
 	VURegs regs[2];
 	alignas(16) u8 vu1Mem[0x4000]; // VU1_MEMSIZE, which VUmicro.h defines below us
+	u8 vu1Mirror[0x4000];
 };
 
 extern VuStateStore vuState;
+extern bool vuMem1Mirrored;
 
 static VURegs (&vuRegs)[2] = vuState.regs;
 

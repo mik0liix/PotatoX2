@@ -48,7 +48,7 @@ internal val SETTINGS_CATEGORY_FIELDS: Map<SettingsCategory, List<String>> = map
         "shadeBoost", "shadeBoostBrightness", "shadeBoostContrast", "shadeBoostGamma",
         "shadeBoostSaturation", "shaderChainEnabled", "shaderChainParams", "shaderChainPreset", "shaderChainScale",
         "textureFiltering", "texturePreloading", "textureUpscale", "triFilter", "tvShader", "upscaleFloat",
-        "upscaler", "useAngleOpenGL", "vsyncEnable",
+        "presentFifo", "upscaler", "useAngleOpenGL", "vsyncEnable",
     ),
     // AudioTab.kt
     SettingsCategory.Audio to listOf(

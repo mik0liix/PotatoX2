@@ -9,6 +9,7 @@
 #include "common/Assertions.h"
 #include "common/FPControl.h"
 #include "common/HostSys.h"
+#include "common/WaitMap.h"
 
 #include <algorithm>
 #include <chrono>
@@ -485,6 +486,7 @@ namespace IopThread
 	// that the EE's drain has nothing to notify.
 	bool Thread::WaitForI2ESpace(u16 kind, u32 arg, u32 stamp)
 	{
+		WAITMAP_SCOPE();
 		m_i2e_full_waits.Add();
 		for (u32 n = 0;; n++)
 		{
@@ -649,6 +651,7 @@ namespace IopThread
 		// A held or stopped IOP cannot catch up, and a CallOnEE function runs with the IOP blocked.
 		if (m_mode != IopThreadMode::Threaded || !m_running || m_hold_depth > 0 || m_in_call)
 			return true;
+		WAITMAP_SCOPE();
 
 		// The near bound's waits are not the lag bound's: they have counters of their own.
 		if (!near_bound)
@@ -762,6 +765,7 @@ namespace IopThread
 
 	bool Thread::WaitForE2ISpace(u64 stamp, u16 kind, u32 arg)
 	{
+		WAITMAP_SCOPE();
 		// Making room takes the IOP consuming, which it cannot do while it is held, while it is
 		// blocked in CallOnEE (this may be that call's function), or if it is not running.
 		if (m_mode != IopThreadMode::Threaded || !m_running || m_hold_depth > 0 || m_in_call)
@@ -801,6 +805,7 @@ namespace IopThread
 
 	void Thread::AcquireHold(HoldKind kind)
 	{
+		WAITMAP_SCOPE();
 		// The IOP is already stopped for a hold taken inside another, inside a CallOnEE function, in
 		// Lockstep (it only runs while the EE is in a handoff) and with no thread running, so those
 		// only count.
@@ -918,6 +923,7 @@ namespace IopThread
 
 	u64 Thread::LockstepCall(u32 kind, u64 arg)
 	{
+		WAITMAP_SCOPE();
 		pxAssertMsg(m_running && m_mode == IopThreadMode::Lockstep, "a Lockstep handoff needs a running Lockstep thread");
 		pxAssertMsg(!OnIopThread(), "a Lockstep handoff from the IOP thread");
 

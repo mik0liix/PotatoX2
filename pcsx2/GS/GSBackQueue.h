@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "common/WaitMap.h"
 #include "GS/GS.h"
 #include "GS/GSRegs.h"
 #include "GS/GSVector.h"
@@ -223,13 +224,17 @@ namespace GSBackQueue
 	};
 
 	// End of frame: the whole VSync() body (Merge -> present -> capture ->
-	// perfmon frame tick). Never queued: SubmitVsync drains the back thread and
-	// runs it on the MTGS thread.
+	// perfmon frame tick). By default not queued: SubmitVsync drains the back thread and
+	// runs it on the MTGS thread. Queued (debug.armsx2.vsyncq, GSRenderer::CanQueueVsync), the
+	// back thread runs it in order after the frame's draws, against the privileged registers as
+	// they stood at the vsync (snapshot `slot`), and the MTGS thread goes on to the next frame.
 	struct VsyncRecord
 	{
 		u32 field;
 		bool registers_written;
-		bool idle_frame;
+		bool idle_frame; // drained only; queued, the back works it out when it runs the record
+		u8 queued;
+		u8 slot;
 	};
 
 	// The privileged-register fields a draw reads, as they stood when the draw was flushed. The
@@ -418,6 +423,7 @@ namespace GSBackQueue
 		template <typename Ready>
 		void Wait(Ready&& ready)
 		{
+			WAITMAP_SCOPE();
 			for (u32 spun = 0; spun < kSpinNs; spun += ShortSpin())
 			{
 				if (ready())
@@ -569,7 +575,10 @@ namespace GSBackQueue
 
 		// Transfer payload pool: the producer stages into the current node, the
 		// consumer releases rotated-out nodes via RELEASE_PAYLOAD records.
-		static constexpr u32 kMaxPayloadNodes = 8;
+		// 32, not 8: RG405M GoW2 (wait map), the MTGS thread waited 1.3 ms a frame for a node with 8. They are made
+		// only when the free ring is empty, so a title that rotates few never makes more. The cap actually used is
+		// GSState::PayloadNodeCap() (debug.armsx2.payloadnodes, at most this).
+		static constexpr u32 kMaxPayloadNodes = 32;
 		std::vector<PayloadNode*> payload_arena;
 		SpscRing<PayloadNode*, kMaxPayloadNodes> payload_free;
 

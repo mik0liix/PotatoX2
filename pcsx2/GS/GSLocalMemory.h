@@ -381,6 +381,40 @@ public:
 			loopPagesWithBreak([fn = std::forward<Fn>(fn)](u32 page) { fn(page); return true; });
 		}
 
+		/// The loop's pages as rows: fn(first, count) for each row's positions first <= pos < first + count (page
+		/// `pos % GS_MAX_PAGES`), in the loop's order, rows not overlapping. False, and nothing called, for a looper
+		/// that wraps onto itself (its rows may overlap; loopPages visits each page once there).
+		template <typename Fn>
+		bool loopRows(Fn&& fn) const
+		{
+			if (slowPath)
+				return false;
+			int lineBP = bp;
+			int startOff = firstRowPgXStart;
+			int endOff = firstRowPgXEnd;
+			u32 nextMin = 0;
+			for (int y = 0; y < yCnt; y++)
+			{
+				const u32 start = std::max<u32>(nextMin, lineBP + startOff);
+				const u32 end = lineBP + endOff;
+				nextMin = end;
+				lineBP += yInc;
+				if (start < end)
+					fn(start, end - start);
+				if (y < yCnt - 2)
+				{
+					startOff = midRowPgXStart;
+					endOff = midRowPgXEnd;
+				}
+				else
+				{
+					startOff = lastRowPgXStart;
+					endOff = lastRowPgXEnd;
+				}
+			}
+			return true;
+		}
+
 		/// One run of page positions that holds every page the loop visits: the loop visits only pages
 		/// `pos % GS_MAX_PAGES` with `first <= pos < first + count`. It may hold pages the loop does not visit.
 		/// False when the rows give no such run (nothing to visit, or a start left of the buffer).
@@ -639,6 +673,18 @@ public:
 	__forceinline bool HashDirty(u32 block) const { return DirtyBit(m_hash_dirty, block); }
 	/// Returns whether the bit was set, and clears it.
 	__forceinline bool TestAndClearHashDirty(u32 block) { return TestAndClearDirtyBit(m_hash_dirty, block); }
+	/// The hash-dirty bits of the blocks of `page` (bit i for its block i), cleared: their identities are taken by
+	/// whoever took the bits (the hash plate).
+	__forceinline u32 TakePageHashDirty(u32 page)
+	{
+		static_assert(GS_BLOCKS_PER_PAGE == 32, "a page is half a word of the dirty bitmap");
+		u64& word = m_hash_dirty[(page % GS_MAX_PAGES) >> 1];
+		const u32 shift = (page & 1) * 32;
+		const u32 bits = static_cast<u32>(word >> shift);
+		if (bits)
+			word &= ~(u64(0xFFFFFFFFu) << shift);
+		return bits;
+	}
 	/// Clears the hash-dirty bits of every block of `page`, for a writer that has given them their hashes.
 	__forceinline void ClearPageHashDirty(u32 page)
 	{

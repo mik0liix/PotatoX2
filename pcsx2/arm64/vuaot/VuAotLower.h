@@ -38,6 +38,11 @@
 #include <utility>
 #include <vector>
 
+namespace vixl::aarch64
+{
+	class Label;
+}
+
 namespace vuaot
 {
 	// One flag per IR variable, used for region liveness.
@@ -59,12 +64,22 @@ namespace vuaot
 		bool clampExtra = false;        // CHECK_VU_EXTRA_OVERFLOW (modes 2-3): every FMAC step clamps its operands
 		bool clampSign = false;         // CHECK_VU_SIGN_OVERFLOW (mode 3): those clamps preserve the sign; no result clamp
 		bool softwareFlush = false;     // !FPCR.DAZ: the divide unit's denormal flush in software
+		// The VU's FPCR rounds toward zero: an add, subtract or multiply of finite operands is then
+		// finite (an overflow gives the largest finite), which the clean-value rule builds on.
+		bool roundZero = false;
 		// List-schedule each node's operations for an in-order core
 		// (Cortex-A55/A53) before lowering.
 		bool schedule = false;
 		// microVU's micro mode keeps VURegs::Mem in x29 (gprVUMem) for the
 		// whole dispatch: memory operations address off it.
 		bool vuMemPinned = false;
+		// VU1's memory appears again right after itself (vuMem1Mirrored): one wrapped address
+		// serves every access up to 1023 quadwords above it.
+		bool vuMemMirrored = false;
+		// Region mode: VF registers (bit r) the region never writes and checks, at its entries
+		// from microVU, to hold no negative word in the lanes MAX / MINI read: against such an
+		// operand the sign-magnitude order is the signed integer order (one SMAX / SMIN).
+		u32 nonNegVF = 0;
 		// mVU.place, from x24: the root a Link value is measured from is its low 11 bits.
 		s32 offPlace = 0;
 		// Region mode: the sticky half of STATUS is the OR of every FMAC's zero
@@ -123,6 +138,9 @@ namespace vuaot
 
 		// A register holding VF0 (+0, +0, +0, +1.0) for the whole map, or -1.
 		s8 vf0Reg = -1;
+		// A register holding the MAC pack weights of a full-mask result (MacWeightsXYZW) for the
+		// whole map, or -1.
+		s8 wtReg = -1;
 
 		// Vector homes (bit r: VF r, bit 32: ACC) whose w lane the region never
 		// writes: it stays in microVU's location, which stays valid, and the
@@ -172,6 +190,13 @@ namespace vuaot
 	// Debugging: when set, the lowering records where each IR instruction's
 	// code starts.
 	extern thread_local std::vector<std::pair<const u8*, ir::ValueId>>* g_lowerMarks;
+	// A profile mark of an operand clamp: kClampMark | the clamped value's defining op (0xff: unknown).
+	constexpr ir::ValueId kClampMark = 0x80000000u;
+	// A profile mark of a part of a node end: kSubMark | index into kSubMarkNames.
+	constexpr ir::ValueId kSubMark = 0x40000000u;
+	inline constexpr const char* kSubMarkNames[] = {"leave.cond", "leave.status", "leave.capture", "leave.memvf",
+		"leave.memvi", "leave.memflag", "leave.regmove", "leave.insert", "leave.qp", "leave.clamp", "leave.mv.status",
+		"leave.mv.vi", "leave.mv.flag", "leave.mv.vec"};
 
 	// Checks the IR can be lowered, then emits it at armAsm's cursor. Emits
 	// nothing when it declines.
@@ -205,6 +230,9 @@ namespace vuaot
 		static bool Lowerable(const ir::Function& f, const LowerEnv& env);
 		// Emits the node against the region's homes (at most once).
 		LowerResult Emit(const HomeMap& homes);
+		// Whether the node lowers with these homes (the pools they leave fit its register pressure),
+		// without emitting anything. Emit binds the homes again.
+		bool Fits(const HomeMap& homes);
 
 		// LowerEnv::stickyAcc. Whether the node can leave the accumulators
 		// holding bits the chain word lacks, for a node entered with none
@@ -229,7 +257,15 @@ namespace vuaot
 		explicit NodeLowering(std::unique_ptr<Impl> impl);
 		std::unique_ptr<Impl> impl_;
 	};
-	void EmitStoreHomes(const HomeMap& homes, const LowerEnv& env, s32 cyclesOff);
+	// `written`: when given, only the homes of variables set in it (the others still hold what the
+	// entry loaded from their memory locations).
+	// The pack weights an xyzw MAC flag update uses (HomeMap::wtReg).
+	const void* MacWeightsXYZW();
+
+	void EmitStoreHomes(const HomeMap& homes, const LowerEnv& env, s32 cyclesOff, const std::bitset<ir::var::Count>* written = nullptr);
+	// At an entry from microVU: to `bail` if a lane of `lanes[r]` of a VF in `vfs` (bit r) holds a
+	// negative word in microVU's location (LowerEnv::nonNegVF). Uses v0, v1 and w16.
+	void EmitNonNegGuard(u32 vfs, const u8 lanes[32], const LowerEnv& env, vixl::aarch64::Label* bail);
 	// Moves the variables in `live` (null: all) from where `from` keeps them to
 	// where `to` does (registers, microVU's locations), and fills `to`'s clamped
 	// homes. The cycle counter and memory base are the same in every map. Uses

@@ -484,6 +484,11 @@ static void DrainBackQueueBeforeDeviceMutation()
 		g_gs_renderer->DrainBackQueue();
 }
 
+bool GSVsyncQueueEnabled()
+{
+	return GSRenderer::VsyncQueueEnabled();
+}
+
 void GSDrainBackQueue()
 {
 	DrainBackQueueBeforeDeviceMutation();
@@ -865,6 +870,20 @@ void GSvsync(u32 field, bool registers_written)
 	// Do not move the flush into the VSync() method. It's here because EE transfers
 	// get cleared in HW VSync, and may be needed for a buffered draw (FFX FMVs).
 	front->Flush(GSState::VSYNC);
+	if (g_gs_front && g_gs_front->CanPushQueuedVsync() && g_gs_renderer->CanQueueVsync())
+	{
+		// Queued: the back thread presents after the frame's draws; this thread goes on to the next frame.
+		GSBackQueue::VsyncRecord rec = {};
+		rec.field = field;
+		rec.registers_written = registers_written;
+		rec.queued = 1;
+		rec.slot = static_cast<u8>(g_gs_renderer->ReserveVsyncSlot());
+		g_gs_front->PushQueuedVsync(rec);
+		static bool s_logged = false;
+		if (!std::exchange(s_logged, true))
+			Console.WriteLn("GS: vsync queued to the back thread");
+		return;
+	}
 	g_gs_renderer->SubmitVsync(field, registers_written);
 	if (g_gs_front)
 		g_gs_front->MirrorPostVsyncState();

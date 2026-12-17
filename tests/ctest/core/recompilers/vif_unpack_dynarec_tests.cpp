@@ -58,6 +58,9 @@
 
 #include <gtest/gtest.h>
 
+#include <sys/mman.h>
+#include <unistd.h>
+
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -710,6 +713,55 @@ TEST(VifUnpackCopyShape, TheBaseStepsWhenTheOffsetLeavesThePairFormsReach)
 		EXPECT_LE(std::abs(PairOffset(s.words[i])), 1008)
 			<< "pair form at word " << i << " carries an offset the encoding cannot hold";
 	}
+}
+
+// V4-8, V4-16 and V2-16 rows are widened several at a time (EmitWidenRows). Every row count up to a
+// few groups, with and without gaps and fills, so each remainder is met; and the packet ends at a
+// page nothing may read, so a group that loads past the last row faults.
+TEST(VifUnpackWiden, EveryRowCountMatchesTheOracleAndReadsNoFurther)
+{
+	ASSERT_TRUE(recompiler_tests::RecompilerTestEnvironment::IsReady());
+	EnsureVifUnpackReady();
+
+	const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+	u8* const map = static_cast<u8*>(mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+	ASSERT_NE(MAP_FAILED, static_cast<void*>(map));
+	ASSERT_EQ(0, mprotect(map + page, page, PROT_NONE));
+
+	static constexpr u8 cycles[][2] = {{1, 1}, {2, 1}, {3, 1}, {4, 1}, {4, 2}, {4, 3}, {5, 3}, {1, 2}, {2, 4}, {3, 4}};
+	for (const UpkFormat fmt : {V4_8, V4_16, V2_16})
+	{
+		for (const u8 usn : {0, 1})
+		{
+			for (const auto& cyc : cycles)
+			{
+				for (u32 n = 1; n <= 41; n++)
+				{
+					const bool fill = cyc[0] < cyc[1];
+					const u32 num = (n == 41) ? 255 : n;
+					const UnpackCase c{"widen", 1, fmt, false, usn, num, cyc[0], cyc[1], 0, 0, 0x000, 0};
+					const size_t bytes = static_cast<size_t>(num) * nVifT[fmt];
+					std::vector<u8> data = MakeSourceData(bytes);
+					const RunResult expected = RunPath(c, data, Path::Reference);
+
+					const u8* src = data.data();
+					if (!fill)
+					{
+						std::memcpy(map + page - bytes, data.data(), bytes);
+						src = map + page - bytes;
+					}
+					FillVuMemPattern(1);
+					SeedVifState(c);
+					resetNewVif(1);
+					dVifUnpack<1>(src, ComputeIsFill(c));
+					ASSERT_EQ(0, std::memcmp(expected.mem.data(), VuMem(1), expected.mem.size()))
+						<< "format " << static_cast<int>(fmt) << " usn " << static_cast<int>(usn) << " num " << num
+						<< " cl " << static_cast<int>(cyc[0]) << " wl " << static_cast<int>(cyc[1]);
+				}
+			}
+		}
+	}
+	munmap(map, page * 2);
 }
 
 TEST(VifUnpackCopyShape, AMaskOrAModeKeepsTheSingleForm)

@@ -1095,6 +1095,8 @@ open class MainActivityRuntime : ComponentActivity() {
             val ctx = instance?.applicationContext
             // Per-game GPU driver: pin THIS title's resolved driver. If that driver has been
             // deleted, fall back to the global one, and to the system driver if that is gone too.
+            // The APK's own malisx2 is put in place first, so it is one of the installed drivers.
+            val builtInDriver = if (ctx != null) com.armsx2.CustomDriver.ensureBuiltInMaliSX2(ctx) else null
             val installedDrivers = if (ctx != null) com.armsx2.CustomDriver.listInstalled(ctx) else emptyList()
             val pickedId = com.armsx2.CustomDriver.effectiveId(
                 resolved.output.customDriverId,
@@ -1103,7 +1105,8 @@ open class MainActivityRuntime : ComponentActivity() {
             )
             val (launchDriverSet, launchDriver) =
                 if (ctx != null) com.armsx2.LaunchExtras.resolveDriver(ctx, installedDrivers) else (false to null)
-            val picked = if (launchDriverSet) launchDriver else installedDrivers.firstOrNull { it.id == pickedId }
+            val picked = if (launchDriverSet) launchDriver else com.armsx2.CustomDriver.withBuiltIn(
+                installedDrivers.firstOrNull { it.id == pickedId }, builtInDriver)
             customDriverId.value = picked?.id
             // The core's malisx2 notice needs to know whether the pack is installed, not only which
             // driver this boot selected. A pack a launch extra just imported counts as installed.

@@ -10,10 +10,13 @@
 #include "arm64/VuFmacFlags-arm64.h"
 #include "arm64/EeFpuModelCall-arm64.h"
 
+#include "Memory.h"
 #include "VUmicro.h" // CpuVU0 — VE-08 thin sync helpers
 #include "VuMulBand.h"
 
 #include "common/Assertions.h"
+#include <atomic>
+#include <bit>
 #include <cstdlib>
 #if defined(__ANDROID__)
 #include <android/log.h>
@@ -151,6 +154,8 @@ static a64::VRegister cop2VfSlotReg(int slot)
 //   16 every EE FPU op (COP1, LWC1/SWC1) a seam of the VF cache again (cop2EeOpPreservesVfCache).
 //   8  a status chain denormalizes at its start and normalizes at its end again, its FMACs RMW the
 //      denormalized word, instead of the lanes going straight into VI[STATUS] (cop2FlagsMaterializeVI).
+//   32 no check of loaded VFs for exponent 255 ahead of the FMACs that read them (cop2PreOp).
+//   64 MAX MINI MOVE MR32 ABS leave their result unknown again instead of clean for clean sources.
 u32 cop2OffBits()
 {
 	static const u32 s_bits = [] {
@@ -298,6 +303,7 @@ void cop2VfCacheReset()
 	s_cop2VfCache.flagsPending = false;
 	s_cop2VfCache.chainVI = false;
 	s_cop2VfCache.cleanMask = 1; // VF0 = (0, 0, 0, 1)
+	s_cop2VfCache.suspectMask = 0;
 }
 
 Cop2VfCacheState cop2VfCacheGetState()
@@ -386,7 +392,10 @@ static int cop2VfCacheClaimSlot(int vf, bool fill)
 			armAsm->Ldr(cop2VfSlotReg(slot), cop2VfHome(vf));
 	}
 	if (!fill && vf != 0)
+	{
 		s_cop2VfCache.cleanMask &= ~(1ull << vf); // about to be written: unknown until a body says
+		s_cop2VfCache.suspectMask &= ~(1ull << vf);
+	}
 	return slot;
 }
 
@@ -441,6 +450,7 @@ int cop2VfCacheFind(int vf)
 static void cop2VfCacheDiscard(int vf)
 {
 	s_cop2VfCache.cleanMask &= ~(1ull << vf);
+	s_cop2VfCache.suspectMask &= ~(1ull << vf);
 	for (auto& s : s_cop2VfCache.slot)
 		if (s.vf == vf)
 		{
@@ -660,6 +670,16 @@ static void cop2ApplyClean(int fd, int xyzw, const a64::VRegister& rd, bool wasC
 	cop2ApplyDestMaskExplicit(fd, xyzw, rd);
 	if (cop2CleanTrack() && xyzw != 0 && fd != 0 && (xyzw == 0xF || wasClean))
 		s_cop2VfCache.cleanMask |= 1ull << fd;
+}
+
+// The moves and the integer MAX/MINI only pass their sources' words on (ABS drops a sign bit), so
+// clean sources give a clean result (cop2off & 64: unknown as before).
+static void cop2ApplyCarried(int fd, int xyzw, const a64::VRegister& rd, bool srcClean, bool wasClean)
+{
+	if (srcClean && !(cop2OffBits() & 64))
+		cop2ApplyClean(fd, xyzw, rd, wasClean);
+	else
+		cop2ApplyDestMaskExplicit(fd, xyzw, rd);
 }
 
 static void cop2ApplyCleanACC(int xyzw, const a64::VRegister& rd, bool wasClean)
@@ -2423,11 +2443,12 @@ void recCOP2_VMOVE()
 	// that just-claimed (uninitialized) slot and skip the load.
 	if (_Fs_cop2 == _Ft_cop2) return;
 
+	const bool ftClean = cop2IsClean(_Ft_cop2), srcClean = cop2IsClean(_Fs_cop2);
 	const a64::VRegister src = cop2GetVF(_Fs_cop2);
 	const a64::VRegister rd = cop2ResultReg(_Ft_cop2, _XYZW_cop2);
 	if (rd.GetCode() != src.GetCode())
 		armAsm->Mov(rd.V16B(), src.V16B());
-	cop2ApplyDestMaskExplicit(_Ft_cop2, _XYZW_cop2, rd);
+	cop2ApplyCarried(_Ft_cop2, _XYZW_cop2, rd, srcClean, ftClean);
 }
 
 // VMR32: rotate VF[fs] lanes right by one, store to VF[ft] (masked)
@@ -2440,12 +2461,13 @@ void recCOP2_VMR32()
 	const int xyzw = _XYZW_cop2;
 	if (xyzw == 0) return;
 
+	const bool ftClean = cop2IsClean(_Ft_cop2), srcClean = cop2IsClean(_Fs_cop2);
 	const a64::VRegister fs = cop2GetVF(_Fs_cop2);
 	const a64::VRegister rd = cop2ResultReg(_Ft_cop2, _XYZW_cop2);
 	// EXT rotates: target lane order is [y,z,w,x] from [x,y,z,w]
 	// That's a left rotation by 1 lane = EXT #4 (4 bytes)
 	armAsm->Ext(rd.V16B(), fs.V16B(), fs.V16B(), 4);
-	cop2ApplyDestMaskExplicit(_Ft_cop2, _XYZW_cop2, rd);
+	cop2ApplyCarried(_Ft_cop2, _XYZW_cop2, rd, srcClean, ftClean);
 }
 
 // VNOP: no operation. Still consumes the analysis sync mark: x86 syncs every
@@ -2472,10 +2494,11 @@ void recCOP2_VABS()
 	const int xyzw = _XYZW_cop2;
 	if (xyzw == 0) return;
 
+	const bool ftClean = cop2IsClean(_Ft_cop2), srcClean = cop2IsClean(_Fs_cop2);
 	const a64::VRegister src = cop2GetVF(_Fs_cop2);
 	const a64::VRegister rd = cop2ResultReg(_Ft_cop2, _XYZW_cop2);
 	armAsm->Fabs(rd.V4S(), src.V4S());
-	cop2ApplyDestMaskExplicit(_Ft_cop2, _XYZW_cop2, rd);
+	cop2ApplyCarried(_Ft_cop2, _XYZW_cop2, rd, srcClean, ftClean);
 }
 
 // ========================================================================
@@ -2585,10 +2608,12 @@ void recCOP2_VMAX()
 	cop2EmitConditionalSync(false, _vu0FinishMicro);
 	if (_Fd_cop2 == 0) return;
 
+	const bool fdClean = cop2IsClean(_Fd_cop2);
+	const bool inClean = cop2IsClean(_Fs_cop2) && cop2IsClean(_Ft_cop2);
 	const a64::VRegister fs = cop2GetVF(_Fs_cop2);
 	const a64::VRegister ft = cop2GetVF(_Ft_cop2);
 	cop2EmitIntegerMax(fs, ft);
-	cop2ApplyDestMask(_Fd_cop2);
+	cop2ApplyCarried(_Fd_cop2, _XYZW_cop2, RQSCRATCH, inClean, fdClean);
 }
 
 void recCOP2_VMINI()
@@ -2596,10 +2621,12 @@ void recCOP2_VMINI()
 	cop2EmitConditionalSync(false, _vu0FinishMicro);
 	if (_Fd_cop2 == 0) return;
 
+	const bool fdClean = cop2IsClean(_Fd_cop2);
+	const bool inClean = cop2IsClean(_Fs_cop2) && cop2IsClean(_Ft_cop2);
 	const a64::VRegister fs = cop2GetVF(_Fs_cop2);
 	const a64::VRegister ft = cop2GetVF(_Ft_cop2);
 	cop2EmitIntegerMin(fs, ft);
-	cop2ApplyDestMask(_Fd_cop2);
+	cop2ApplyCarried(_Fd_cop2, _XYZW_cop2, RQSCRATCH, inClean, fdClean);
 }
 
 // ========================================================================
@@ -2674,10 +2701,12 @@ COP2_BC_OP(MULw, cop2EmitMul, 3, true)
 	{ \
 		cop2EmitConditionalSync(false, _vu0FinishMicro); \
 		if (_Fd_cop2 == 0) return; \
+		const bool fdClean = cop2IsClean(_Fd_cop2); \
+		const bool inClean = cop2IsClean(_Fs_cop2) && cop2IsClean(_Ft_cop2); \
 		const a64::VRegister fs = cop2GetVF(_Fs_cop2); \
 		cop2LoadBroadcast(RQSCRATCH2, _Ft_cop2, bc); \
 		cop2EmitIntegerMax(fs, RQSCRATCH2); \
-		cop2ApplyDestMask(_Fd_cop2); \
+		cop2ApplyCarried(_Fd_cop2, _XYZW_cop2, RQSCRATCH, inClean, fdClean); \
 	}
 
 // MINIx/y/z/w — PS2 integer comparison, not IEEE FMIN
@@ -2686,10 +2715,12 @@ COP2_BC_OP(MULw, cop2EmitMul, 3, true)
 	{ \
 		cop2EmitConditionalSync(false, _vu0FinishMicro); \
 		if (_Fd_cop2 == 0) return; \
+		const bool fdClean = cop2IsClean(_Fd_cop2); \
+		const bool inClean = cop2IsClean(_Fs_cop2) && cop2IsClean(_Ft_cop2); \
 		const a64::VRegister fs = cop2GetVF(_Fs_cop2); \
 		cop2LoadBroadcast(RQSCRATCH2, _Ft_cop2, bc); \
 		cop2EmitIntegerMin(fs, RQSCRATCH2); \
-		cop2ApplyDestMask(_Fd_cop2); \
+		cop2ApplyCarried(_Fd_cop2, _XYZW_cop2, RQSCRATCH, inClean, fdClean); \
 	}
 
 COP2_BC_MAX(MAXx, 0)
@@ -4013,4 +4044,288 @@ bool cop2OpPreservesVfCache(u32 code)
 	if (idx <= 0x33)
 		return idx != 0x1F && idx != 0x2B && idx != 0x32 && idx != 0x33;
 	return false;
+}
+
+// ========================================================================
+//  Loaded VFs checked once ahead of their FMACs (cop2off & 32 switches it off)
+// ========================================================================
+// A VF that came from memory may hold an exponent-255 word, so every FMAC reading it clamps it and
+// its result, though real data almost never does. Just ahead of the first such FMAC one test covers
+// the VFs at stake together; when it finds nothing they are clean for the rest of the run, and when
+// it does the block ends there: a cold exit writes everything back (the status lanes included) and
+// the block starting at that FMAC compiles with them unknown, clamps and all. The words themselves
+// are never touched. The test is worth it only when the clamps it removes up to the next seam
+// outnumber it, which the walk below counts.
+
+namespace
+{
+// What one op does to the clean set, and the clamp instructions it emits under it.
+struct Cop2CleanOp
+{
+	enum Kind : u8 { None, Fmac, Carry, Finite, Unknown } kind = None;
+	int dst = -1;      // the VF (or kCop2VfCacheACC) written
+	u64 reads = 0;     // operands whose cleanness counts
+	u64 clamped = 0;   // of those, the ones bounded on the way in
+	bool opaque = false; // Q or I is an operand: the result clamp stays
+	int xyzw = 0;
+};
+} // namespace
+
+static Cop2CleanOp cop2DecodeCleanOp(u32 code)
+{
+	Cop2CleanOp o;
+	const u32 op = code >> 26;
+	const int fd = (code >> 6) & 31, fs = (code >> 11) & 31, ft = (code >> 16) & 31;
+	if (op == 066) // LQC2
+	{
+		o.kind = Cop2CleanOp::Unknown;
+		o.dst = ft;
+		o.xyzw = 0xF;
+		return o;
+	}
+	if (op != 022)
+		return o;
+	if (!((code >> 25) & 1))
+	{
+		if (((code >> 21) & 31) == 5) // QMTC2
+		{
+			o.kind = Cop2CleanOp::Unknown;
+			o.dst = fs;
+			o.xyzw = 0xF;
+		}
+		return o;
+	}
+
+	const u32 funct = code & 0x3F;
+	const bool sp2 = funct >= 0x3C;
+	const u32 idx = sp2 ? ((code & 3) | ((code >> 4) & 0x7C)) : funct;
+	const u64 S = 1ull << fs, T = 1ull << ft, A = 1ull << kCop2VfCacheACC;
+	const bool products = cop2ClampProducts();
+	o.xyzw = (code >> 21) & 15;
+	o.dst = sp2 ? kCop2VfCacheACC : fd;
+
+	enum { Add, Madd, Msub, Mul } fam;
+	bool bc = false;
+	if (idx < 0x08)
+		fam = Add, bc = true;
+	else if (idx < 0x0C)
+		fam = Madd, bc = true;
+	else if (idx < 0x10)
+		fam = Msub, bc = true;
+	else if (idx < 0x18)
+	{
+		if (sp2) // ITOF, FTOI
+		{
+			o.kind = idx < 0x14 ? Cop2CleanOp::Finite : Cop2CleanOp::Unknown;
+			o.dst = ft;
+		}
+		else // MAX, MINI broadcasts
+		{
+			o.kind = Cop2CleanOp::Carry;
+			o.reads = S | T;
+		}
+		return o;
+	}
+	else if (idx < 0x1C)
+		fam = Mul, bc = true;
+	else
+	{
+		switch (idx)
+		{
+			case 0x1C: case 0x1E: fam = Mul; o.opaque = true; break;
+			case 0x20: case 0x22: case 0x24: case 0x26: fam = Add; o.opaque = true; break;
+			case 0x21: case 0x23: fam = Madd; o.opaque = true; break;
+			case 0x25: case 0x27: fam = Msub; o.opaque = true; break;
+			case 0x28: case 0x2C: fam = Add; break;
+			case 0x29: fam = Madd; break;
+			case 0x2A: fam = Mul; break;
+			case 0x2D: fam = Msub; break;
+			case 0x2E: // OPMSUB, OPMULA
+				o.kind = Cop2CleanOp::Fmac;
+				o.reads = S | T | (sp2 ? 0 : A);
+				o.clamped = products ? (S | T) : 0;
+				return o;
+			case 0x1D:
+			case 0x1F:
+			case 0x2B:
+			case 0x2F:
+				if (!sp2) // MAXi, MINIi, MAX, MINI
+				{
+					o.kind = (idx & 0x20) ? Cop2CleanOp::Carry : Cop2CleanOp::Unknown;
+					o.reads = S | T;
+				}
+				else if (idx == 0x1D) // ABS
+				{
+					o.kind = Cop2CleanOp::Carry;
+					o.dst = ft;
+					o.reads = S;
+				}
+				return o;
+			case 0x30:
+			case 0x31:
+				if (sp2) // MOVE, MR32
+				{
+					o.kind = Cop2CleanOp::Carry;
+					o.dst = ft;
+					o.reads = S;
+				}
+				return o;
+			default:
+				return o;
+		}
+	}
+
+	o.kind = Cop2CleanOp::Fmac;
+	o.reads = S | (o.opaque ? 0 : T);
+	if (fam == Mul)
+		o.clamped = (sp2 && !bc && !products) ? 0 : o.reads; // MULA, MULAq, MULAi bound only the products
+	else if (fam != Add)
+	{
+		o.reads |= A;
+		if (products)
+			o.clamped = o.reads & ~A;
+		else if (bc && fam == Madd)
+			o.clamped = (!sp2 && idx == 0x0B) ? o.reads : S; // MADDw bounds all three
+		else if (!bc && !o.opaque && fam == Msub && !sp2)
+			o.clamped = S;
+	}
+	return o;
+}
+
+// The clamp instructions from `at` to the next seam of the VF cache with `clean` known clean there.
+static int cop2CountClamps(u32 at, u32 end, u64 clean)
+{
+	int n = 0;
+	for (int steps = 0; at < end && steps < 96; at += 4, steps++)
+	{
+		const u32 code = memRead32(at);
+		if (!cop2OpPreservesVfCache(code))
+			break;
+		const Cop2CleanOp o = cop2DecodeCleanOp(code);
+		if (o.kind == Cop2CleanOp::None)
+			continue;
+		const bool in = (o.reads & ~clean) == 0;
+		if (o.kind == Cop2CleanOp::Fmac)
+			n += 2 * std::popcount(o.clamped & ~clean) + ((in && !o.opaque) ? 0 : 2);
+		if (o.dst == 0 || o.xyzw == 0)
+			continue;
+		const u64 d = 1ull << o.dst;
+		const bool finite = o.kind == Cop2CleanOp::Fmac || o.kind == Cop2CleanOp::Finite ||
+							(o.kind == Cop2CleanOp::Carry && in && !(cop2OffBits() & 64));
+		if (!finite)
+			clean &= ~d;
+		else if (o.xyzw == 0xF)
+			clean |= d;
+	}
+	return n;
+}
+
+#ifdef PCSX2_RECOMPILER_TESTS
+std::atomic<u32> g_cop2LoadedChecks{0};
+bool g_cop2LoadedCheckTestOff = false;
+#endif
+
+// Ahead of the op at `at` (nothing of it emitted or charged yet), `info` its analysis word.
+void cop2PreOp(u32 at, u32 end, u32 code, u32 info, bool block_start)
+{
+	if ((cop2OffBits() & 32) || !cop2ResultClampSkippable(true))
+		return;
+	s_cop2VfCache.suspectMask |= recBlockCutNoisy(at); // for the ops after this one too
+	if (block_start)
+	{
+		// Most likely a cut block goes on here: one of these VFs is why. Testing it again at the next
+		// op would only cut this block too, down to blocks of one op.
+		s_cop2VfCache.suspectMask |= recBlockCutTested(at);
+		return;
+	}
+#ifdef PCSX2_RECOMPILER_TESTS
+	if (g_cop2LoadedCheckTestOff)
+		return;
+#endif
+	const Cop2CleanOp o = cop2DecodeCleanOp(code);
+	if (o.kind != Cop2CleanOp::Fmac || !(o.reads & ~s_cop2VfCache.cleanMask) || (o.xyzw == 0 && o.dst == 0))
+		return;
+	// VU0 may still run and write the VFs: the op's own sync comes first.
+	if (info & (EEINST_COP2_SYNC_VU0 | EEINST_COP2_FINISH_VU0))
+		return;
+	// The exit leaves in front of this FMAC. Its MAC and current status bits replace the earlier
+	// ones there as here; the stickies must be in VI or in the lanes the exit's flush puts there:
+	// a chain open over VI, or none open.
+	if (!cop2FlagsViOn() || !cop2FlagPassOn())
+		return;
+	if (!s_cop2VfCache.chainVI && (s_cop2VfCache.flagsPending || !(info & EEINST_COP2_DENORMALIZE_STATUS_FLAG)))
+		return;
+	// With the flag hack, a CTC2..CFC2 pair's window belongs to one block (COP2FlagHackPass).
+	if (EmuConfig.Speedhacks.vuFlagHack && (info & EEINST_COP2_STATUS_FLAG) && !(info & EEINST_COP2_NORMALIZE_STATUS_FLAG))
+		return;
+
+	const u64 clean = s_cop2VfCache.cleanMask;
+	// Worth it at all with every VF this op and the resident slots could add?
+	u64 cand = o.reads & ~clean;
+	for (const auto& sl : s_cop2VfCache.slot)
+		if (sl.vf >= 0)
+			cand |= (1ull << sl.vf) & ~clean;
+	cand &= ~s_cop2VfCache.suspectMask;
+	if (!cand)
+		return;
+	const int before = cop2CountClamps(at, end, clean);
+	const auto net = [&](u64 set) {
+		// n VFs: n-1 fabd (one fabs for n = 1), fmaxv, fcmp, b.hi
+		const int cost = 3 + std::max(1, std::popcount(set) - 1);
+		return before - cop2CountClamps(at, end, clean | set) - cost;
+	};
+	u64 set = cand;
+	int best = net(set);
+	for (u64 left = cand; left; left &= left - 1)
+	{
+		const u64 one = left & (0 - left);
+		if (set == one)
+			break;
+		const int without = net(set & ~one);
+		if (without >= best)
+		{
+			best = without;
+			set &= ~one;
+		}
+	}
+	if (best < 2)
+		return;
+
+	// The op loads its own operands anyway; here they are first. What that pushed out goes untested.
+	for (u64 left = set & o.reads; left; left &= left - 1)
+		cop2GetVF(std::countr_zero(left));
+	a64::VRegister regs[kCop2VfCacheSlots];
+	int n = 0;
+	u64 tested = 0;
+	for (int i = 0; i < kCop2VfCacheSlots; i++)
+	{
+		const int vf = s_cop2VfCache.slot[i].vf;
+		if (vf >= 0 && ((set >> vf) & 1))
+		{
+			regs[n++] = cop2VfSlotReg(i);
+			tested |= 1ull << vf;
+		}
+	}
+	if (n == 0 || (tested != set && net(tested) < 2))
+		return;
+
+	a64::Label* const exit = recBlockCutExit(at, tested);
+	if (!exit)
+		return;
+	// |a - b| of finite words is finite (rounding toward zero stops at FLT_MAX); an infinity or a
+	// NaN on either side stays one. s8 = +FLT_MAX; HI after FCMP = greater or unordered.
+	const a64::VRegister t = RQSCRATCH;
+	if (n == 1)
+		armAsm->Fabs(t.V4S(), regs[0].V4S());
+	else
+		armAsm->Fabd(t.V4S(), regs[0].V4S(), regs[1].V4S());
+	for (int i = 2; i < n; i++)
+		armAsm->Fabd(t.V4S(), t.V4S(), regs[i].V4S());
+	armAsm->Fmaxv(t.S(), t.V4S());
+	armAsm->Fcmp(t.S(), a64::s8);
+	armAsm->B(exit, a64::hi);
+	s_cop2VfCache.cleanMask |= tested;
+#ifdef PCSX2_RECOMPILER_TESTS
+	g_cop2LoadedChecks.fetch_add(1, std::memory_order_relaxed);
+#endif
 }

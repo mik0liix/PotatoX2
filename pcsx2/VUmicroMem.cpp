@@ -5,12 +5,58 @@
 #include "VUmicro.h"
 #include "MTVU.h"
 
+#include "common/HostSys.h"
+
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 VuStateStore vuState;
+bool vuMem1Mirrored = false;
 
 static_assert(sizeof(VuStateStore::vu1Mem) == VU1_MEMSIZE, "the store holds all of VU1's data memory");
 
+static_assert(offsetof(VuStateStore, vu1Mem) == 0x4000 && offsetof(VuStateStore, vu1Mirror) == 0x8000,
+	"VU1's data memory and its mirror are whole pages");
+
+// One block of shared memory behind both vu1Mem and vu1Mirror, for the life of the process.
+static void MirrorVU1Mem()
+{
+#if defined(__linux__)
+	static bool done = false;
+	if (done)
+		return;
+	done = true;
+	const long page = sysconf(_SC_PAGESIZE);
+	if (page <= 0 || (VU1_MEMSIZE % page) != 0)
+		return;
+	void* const handle = HostSys::CreateSharedMemory("armsx2_vu1mem", VU1_MEMSIZE);
+	if (!handle)
+		return;
+	const int fd = static_cast<int>(reinterpret_cast<intptr_t>(handle));
+	constexpr int prot = PROT_READ | PROT_WRITE;
+	// Checked on a scratch mapping first: a failure past that point could leave vu1Mem unmapped.
+	void* const probe = mmap(nullptr, VU1_MEMSIZE, prot, MAP_SHARED, fd, 0);
+	if (probe != MAP_FAILED)
+	{
+		std::memcpy(probe, vuState.vu1Mem, VU1_MEMSIZE);
+		munmap(probe, VU1_MEMSIZE);
+		if (mmap(vuState.vu1Mirror, VU1_MEMSIZE, prot, MAP_SHARED | MAP_FIXED, fd, 0) != MAP_FAILED)
+		{
+			if (mmap(vuState.vu1Mem, VU1_MEMSIZE, prot, MAP_SHARED | MAP_FIXED, fd, 0) != MAP_FAILED)
+				vuMem1Mirrored = true;
+		}
+	}
+	HostSys::DestroySharedMemory(handle); // the mappings keep it
+#endif
+	if (!vuMem1Mirrored)
+		Console.Warning("VU1 memory has no mirror: compiled programs wrap every address on its own.");
+}
+
 void vuMemAllocate()
 {
+	MirrorVU1Mem();
 	u8* curpos = SysMemory::GetVUMem();
 	VU0.Micro	= curpos; curpos += VU0_PROGSIZE;
 	VU0.Mem		= curpos; curpos += VU0_MEMSIZE;

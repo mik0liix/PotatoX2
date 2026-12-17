@@ -11,6 +11,7 @@
 #include "PerformanceMetrics.h"
 #include "VMManager.h"
 
+#include "common/WaitMap.h"
 #include "common/FPControl.h"
 #include "common/Timer.h"
 #if defined(__ANDROID__)
@@ -684,6 +685,11 @@ void MTGS::MainLoop()
 						case Command::AsyncCall:
 							{
 								AsyncCallType* const func = (AsyncCallType*)tag.pointer;
+								// Queued vsync: the back thread may be in the present (ImGui, the device). A GS-thread call
+								// can touch either, so it runs with the back thread idle, as it did when every present was
+								// drained first.
+								if (GSVsyncQueueEnabled())
+									GSDrainBackQueue();
 								(*func)();
 								delete func;
 							}
@@ -922,6 +928,7 @@ void MTGS::GenericStall(uint size)
 
 	if (freeroom <= size)
 	{
+		WAITMAP_SCOPE();
 		// Both branches below block the EE thread (one sleeps, one spins) and are timed; the fast
 		// return above is not.
 		const u64 wait_begin = EECycleRateSampler::BeginWait();

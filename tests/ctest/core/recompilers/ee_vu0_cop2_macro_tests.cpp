@@ -25,7 +25,11 @@
 #include "Config.h"
 
 #include <gtest/gtest.h>
+#include <atomic>
 #include <cstring>
+#include <random>
+#include <algorithm>
+#include <vector>
 
 // EE-SRA 3 Arm C: VI-pool probe, defined in arm64/microVU-arm64.cpp
 // (PCSX2_RECOMPILER_TESTS builds only). Global scope — must be declared
@@ -34,6 +38,10 @@ bool mVUTestProbe_VIPoolUsable(int hostreg, bool cop2mode);
 
 // VE-08: thin rec-only sync helpers, defined in arm64/iCOP2-arm64.cpp.
 void vu0SyncThin();
+
+// The checks of loaded VFs compiled so far (arm64/iCOP2-arm64.cpp, cop2PreOp).
+extern std::atomic<u32> g_cop2LoadedChecks;
+extern bool g_cop2LoadedCheckTestOff;
 
 namespace recompiler_tests {
 
@@ -2810,6 +2818,100 @@ TEST(EeVu0Cop2Macro, Jak3CameraBasisKernelChainMatchesInterp)
 	h.RequireEeDivergence(kWhy);   // the SQC2'd transform outputs
 	h.RequireVu0Divergence(kWhy);
 	h.Run();
+}
+
+static bool anyNonzero(const std::vector<u64>& v)
+{
+	return std::any_of(v.begin(), v.end() - 1, [](u64 x) { return x != 0; });
+}
+
+// A matrix and two vectors loaded, multiplied, the flags read. The loaded VFs are tested once for
+// exponent 255 and the block ends in front of the FMAC when one is found: values, memory, MAC,
+// STATUS (stickies from before the exit too) must be those of the code without the test.
+// (Against the interpreter they differ in both: the multiplier's one-ULP deficit.)
+TEST(EeVu0Cop2Macro, LoadedVfsCheckedOnceChangeNothing)
+{
+	constexpr u32 kIn = RecompilerTestEnvironment::kScratchAddr + 0x000;
+	constexpr u32 kOut = RecompilerTestEnvironment::kScratchAddr + 0x200;
+	std::mt19937 rng(20261217);
+	const u32 checksBefore = g_cop2LoadedChecks.load();
+	for (int round = 0; round < 200; round++)
+	{
+		SCOPED_TRACE(round);
+		u32 in[6 * 4];
+		for (int i = 0; i < 6 * 4; i++)
+		{
+			// Small whole numbers: every product and sum exact. One round in two with a few
+			// exponent-255 words at any place.
+			const float f = static_cast<float>(static_cast<int>(rng() % 33) - 16);
+			u32 bits;
+			std::memcpy(&bits, &f, sizeof(bits));
+			if ((round & 1) && rng() % 12 == 0)
+				bits = 0x7F800000u | (rng() & 0x807FFFFFu);
+			in[i] = bits;
+		}
+		std::vector<u64> got[2];
+		for (int off = 0; off < 2; off++)
+		{
+		EeRecTestHarness h;
+		h.EnableVu0Capture();
+		h.EnableCop1();
+		for (int i = 0; i < 6 * 4; i++)
+			h.WriteU32(kIn + i * 4, in[i]);
+		h.SetGpr64(reg::a0, kIn);
+		h.SetGpr64(reg::a1, kOut);
+		h.TrackMemWindow(kOut, 0x60);
+		h.LoadProgram({
+			VSUB_C2(0x3, 20, 0, 0), // a zero ahead: its sticky Z must live through an exit
+			LQC2(1, reg::a0, 0x00),
+			LQC2(2, reg::a0, 0x10),
+			LQC2(3, reg::a0, 0x20),
+			LQC2(4, reg::a0, 0x30),
+			ADDIU(reg::t1, reg::zero, 7),
+			VMULAx_C2(0xF, 1, 4),
+			VMADDAy_C2(0xF, 2, 4),
+			VMADDAz_C2_(0xF, 3, 4),
+			VMADDw_C2(0xF, 10, 1, 4),
+			VMULAx_C2(0xF, 1, 10),
+			VMADDAy_C2(0xF, 2, 10),
+			VMADDw_C2(0xF, 11, 3, 4),
+			SQC2(10, reg::a1, 0x00),
+			LQC2(5, reg::a0, 0x40),
+			VMULx_C2(0xF, 12, 1, 5),
+			VMULy_C2(0xE, 13, 5, 2),
+			VADD_C2(0xF, 14, 5, 12),
+			VSUB_C2(0x7, 15, 5, 3),
+			SQC2(11, reg::a1, 0x10),
+			SQC2(12, reg::a1, 0x20),
+			SQC2(13, reg::a1, 0x30),
+			SQC2(14, reg::a1, 0x40),
+			SQC2(15, reg::a1, 0x50),
+			CFC2(reg::t2, 16),
+			CFC2(reg::t3, 17),
+			ADDIU(reg::t4, reg::t1, 1),
+		});
+		g_cop2LoadedCheckTestOff = off != 0;
+		h.RunJitNoDiff();
+		g_cop2LoadedCheckTestOff = false;
+		for (u32 r = 1; r < 32; r++)
+		{
+			got[off].push_back(h.GetGpr64Jit(r));
+			for (char l : {'x', 'y', 'z', 'w'})
+				got[off].push_back(h.GetVu0VfBitsJit(r, l));
+		}
+		for (u32 vi = 16; vi < 19; vi++)
+			got[off].push_back(h.GetVu0ViJit(vi));
+		for (u32 a = 0; a < 0x60; a += 4)
+			got[off].push_back(h.ReadU32(kOut + a));
+		// An exit's event test is the harness's first one due, and the events it then runs move the
+		// counter (any superblock side exit does the same): cycles only without words to find.
+		got[off].push_back((round & 1) ? 0 : h.GetCycleDeltaJit());
+		}
+		EXPECT_EQ(anyNonzero(got[0]), true);
+		for (size_t i = 0; i < got[0].size(); i++)
+			EXPECT_EQ(got[0][i], got[1][i]) << "value " << i << " of " << got[0].size();
+	}
+	EXPECT_GT(g_cop2LoadedChecks.load(), checksBefore);
 }
 
 } // namespace recompiler_tests

@@ -39,6 +39,12 @@ private:
 	u32 m_snapshot_dump_frames = 0;
 	/// Frames the open dump still owes. Owned by the recording, set once when it is created.
 	u32 m_dump_frames = 0;
+	// Queued vsync: the privileged registers at each queued vsync (MTGS rewrites the live block at the next one),
+	// how many were queued (MTGS) and how many the back thread has run.
+	static constexpr u32 kVsyncRegSlots = 8;
+	std::unique_ptr<GSPrivRegSet[]> m_vsync_regs;
+	u32 m_vsync_pushed = 0;
+	std::atomic<u32> m_vsync_done{0};
 	u32 m_skipped_duplicate_frames = 0;
 	/// Manual frame-skip phase counter (Android "Frame Skip" 0..5). GS thread only.
 	u32 m_manual_frameskip_phase = 0;
@@ -93,6 +99,14 @@ public:
 	virtual void VSync(u32 field, bool registers_written, bool idle_frame);
 	void SubmitVsync(u32 field, bool registers_written);
 	void ExecVsyncRecord(const GSBackQueue::VsyncRecord& rec) override;
+
+	// Queued vsync (debug.armsx2.vsyncq / DEBUG_ARMSX2_VSYNCQ=1): the end of the frame goes to the back thread as a
+	// record instead of the MTGS thread draining it and presenting -- the back thread never idles at a frame end,
+	// and the MTGS thread starts on the next frame at once. MTGS thread only.
+	static bool VsyncQueueEnabled();
+	bool CanQueueVsync() const;
+	/// Copies the privileged registers for the vsync about to be queued; returns its slot.
+	u32 ReserveVsyncSlot();
 	virtual bool CanUpscale() { return false; }
 	virtual float GetUpscaleMultiplier() { return 1.0f; }
 	virtual float GetTextureScaleFactor() { return 1.0f; }

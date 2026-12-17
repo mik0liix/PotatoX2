@@ -519,6 +519,7 @@ public:
 		// Deliberately not initialized to save cycles.
 		std::array<u16, GS_MAX_PAGES> m_erase_it;
 		GSOffset::PageLooper m_pages;
+		u32 m_set_index = 0; ///< where this source is in SourceMap::m_surfaces
 
 	public:
 		Source(const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA);
@@ -569,7 +570,20 @@ public:
 	class SourceMap
 	{
 	public:
-		std::unordered_set<Source*> m_surfaces;
+		/// Every source, in no order: a dense array, each source knowing its index (garland 2: no hashing and no
+		/// allocation per source made or dropped, which happens tens of times a frame).
+		struct SourceSet
+		{
+			std::vector<Source*> v;
+			void insert(Source* s);
+			void erase(Source* s);
+			void clear() { v.clear(); }
+			size_t size() const { return v.size(); }
+			Source* operator[](size_t i) const { return v[i]; }
+			std::vector<Source*>::const_iterator begin() const { return v.begin(); }
+			std::vector<Source*>::const_iterator end() const { return v.end(); }
+		};
+		SourceSet m_surfaces;
 		std::array<FastList<Source*>, GS_MAX_PAGES> m_map;
 		/// One bit per page: set while m_map[page] holds a source. Kept by Add, RemoveAt and RemoveAll, the
 		/// only writers of m_map.
@@ -577,6 +591,11 @@ public:
 
 		/// True if any page `pos % GS_MAX_PAGES`, first <= pos < first + count, holds a source.
 		bool AnyPageUsed(u32 first, u32 count) const;
+
+		/// Calls fn(page) for every page `pos % GS_MAX_PAGES`, first <= pos < first + count, that held a source when
+		/// its 64-page word was read, in ascending position order.
+		template <typename Fn>
+		void ForUsedPages(u32 first, u32 count, Fn&& fn) const;
 
 		void Add(Source* s, const GIFRegTEX0& TEX0);
 		void SwapTexture(GSTexture* old_tex, GSTexture* new_tex);
@@ -674,6 +693,17 @@ protected:
 	/// The block hash cache of this texture cache, made at the first lookup that needs it.
 	std::unique_ptr<BlockHashCache> m_block_hash_cache;
 	BlockHashCache& SyncBlockHashCache(GSLocalMemory& mem);
+	/// The arbiter's half of the hash plate (garland 2): the blocks of an upload's rectangle whose identities are
+	/// not cached go on the plate (see GSHashPlate).
+	std::unique_ptr<u32[]> m_plate_blocks{new u32[GS_MAX_PAGES * 2]};
+
+public:
+	void PlateUpload(GSLocalMemory& mem, const GSOffset& off, const GSVector4i& r);
+	static u32 DecideOff();
+	static bool DecideVerify();
+	void VerifyDecideWalks(const GSOffset& off, const GSVector4i& rect, u32 start_bp, u32 end_bp, bool target);
+
+protected:
 	static inline bool s_block_hash_cache_enabled = true;
 	static inline bool s_block_hash_verify = false;
 
@@ -826,6 +856,10 @@ protected:
 	static constexpr u32 FILL_SLOTS = 4;
 	std::array<FillOp, FILL_SLOTS> m_fill = {};
 	u32 m_fills_pending = 0;
+	/// The local memory the fills belong to. Taken when a fill is deferred, because the renderer's teardown
+	/// (~GSRendererHW -> ~GSTextureCache -> DropAllHeld) runs with g_gs_renderer already null while the memory, a
+	/// member of the renderer's base, is still alive (2026-12-15 RG405M: SIGSEGV at 0xbb60/0xd370 on closing a game).
+	GSLocalMemory* m_fill_mem = nullptr;
 	u32 m_fill_next = 0; ///< the slot a new fill takes when all are pending
 	/// Fills stored lately, and the step of local memory after each one's stores.
 	struct FillDone

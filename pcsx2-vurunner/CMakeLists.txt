@@ -1,3 +1,10 @@
+# The repository root: the top-level build's source dir, or ARMSX2_ROOT when the Android build adds this.
+if(DEFINED ARMSX2_ROOT)
+	set(VURUNNER_ROOT "${ARMSX2_ROOT}")
+else()
+	set(VURUNNER_ROOT "${CMAKE_SOURCE_DIR}")
+endif()
+
 add_executable(pcsx2-vurunner)
 
 if(PACKAGE_MODE)
@@ -13,16 +20,16 @@ endif()
 target_sources(pcsx2-vurunner PRIVATE
 	Main.cpp
 	VuAotMode.cpp
-	${CMAKE_SOURCE_DIR}/tests/ctest/core/StubHost.cpp
-	${CMAKE_SOURCE_DIR}/tests/ctest/core/recompilers/harness/RecompilerTestEnvironment.cpp
-	${CMAKE_SOURCE_DIR}/tests/ctest/core/recompilers/harness/VuSnapshot.cpp
-	${CMAKE_SOURCE_DIR}/tests/ctest/core/recompilers/harness/VuReplay.cpp
+	${VURUNNER_ROOT}/tests/ctest/core/StubHost.cpp
+	${VURUNNER_ROOT}/tests/ctest/core/recompilers/harness/RecompilerTestEnvironment.cpp
+	${VURUNNER_ROOT}/tests/ctest/core/recompilers/harness/VuSnapshot.cpp
+	${VURUNNER_ROOT}/tests/ctest/core/recompilers/harness/VuReplay.cpp
 )
 
 target_include_directories(pcsx2-vurunner PRIVATE
 	"${CMAKE_BINARY_DIR}/common/include"
-	"${CMAKE_SOURCE_DIR}/pcsx2"
-	"${CMAKE_SOURCE_DIR}/tests/ctest/core/recompilers"
+	"${VURUNNER_ROOT}/pcsx2"
+	"${VURUNNER_ROOT}/tests/ctest/core/recompilers"
 )
 
 target_link_libraries(pcsx2-vurunner PRIVATE

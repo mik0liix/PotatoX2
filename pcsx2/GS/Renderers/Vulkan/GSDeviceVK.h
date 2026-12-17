@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "AutoPlace/Trials.h"
 #include "GS/DriverReport/GSDriverReportClassify.h"
 #include "GS/GSCacheFile.h"
 #include "GS/GSCompileQueue.h"
@@ -23,6 +24,7 @@
 #include "GS/GSRemotePlay.h"
 #endif
 
+#include <unordered_set>
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -528,6 +530,11 @@ private:
 	bool m_last_submit_failed = false;
 
 	std::map<u32, VkRenderPass> m_render_pass_cache;
+	std::unordered_map<VkRenderPass, u32> m_render_pass_keys; // the ops each pass was made with (GPU work count)
+	void CountRenderPassBytes(VkRenderPass rp, const GSVector4i& rect);
+public:
+	void PrintGpuWork() override;
+private:
 	// Keyed by the pass handle, which is unique to the ops the pass was asked for.
 	std::unordered_map<VkRenderPass, LateDepthStencilClear> m_late_depth_stencil_clears;
 
@@ -917,8 +924,31 @@ private:
 	bool ProveSourceDead(const FuseProgram& prog);
 	/// Runs a probe compute shader over `groups` groups of 64; returns its failure count, -1 if it could not run.
 	s64 RunFuseProof(const std::string& src, u32 groups);
-	std::vector<VkShaderModule> m_fused_modules;
-	std::unordered_map<std::string, u8> m_fused_ids;
+	/// Builds one fused shader (proof, source, module); its id, 0 if it cannot be fused. Any thread.
+	u8 BuildFusedShader(const FuseProgram& prog);
+	// Fused shaders are built on a worker (debug.armsx2.fuseasync, on by default): the chain that asks for one
+	// draws in order, as without fusion, until it is ready, instead of the GS back thread stalling on the
+	// proof and the compile. The worker's proof runs are submitted by the GS back thread after its own
+	// submit (SubmitFuseProofs): that thread owns the queue.
+	std::array<VkShaderModule, 255> m_fused_modules{};
+	std::atomic<u32> m_fused_count{0};
+	std::unordered_map<std::string, u8> m_fused_ids; // under m_fuse_mutex
+	std::mutex m_fuse_mutex;
+	std::condition_variable m_fuse_cv;
+	std::thread m_fuse_thread;
+	bool m_fuse_stop = false;
+	std::deque<std::pair<std::string, FuseProgram>> m_fuse_jobs;
+	std::unordered_set<std::string> m_fused_pending;
+	struct FuseSubmit
+	{
+		VkCommandBuffer cb;
+		VkFence fence;
+	};
+	std::vector<FuseSubmit> m_fuse_submits;
+	std::atomic<bool> m_fuse_submits_waiting{false};
+	void FuseWorker();
+	void StopFuseWorker();
+	void SubmitFuseProofs();
 
 public:
 	u8 CreateFusedShader(const FuseProgram& prog) override;
@@ -977,6 +1007,19 @@ private:
 	/// it does not suit frame generation. Called from DoBeginPresent before the acquire, and nowhere
 	/// a recorded command buffer uses the swap chain.
 	void UpdateFrameGeneration();
+	/// Auto settings (AutoPlace::Trials): the present mode, the swap chain's image count and the present thread,
+	/// tried in slow scenes and kept per game and GPU. Called from DoBeginPresent before the acquire; a bench property
+	/// that sets one of them (vkpmode, vkimages, vkpresent) takes that lever out.
+	void UpdateAutoPresentMode();
+	AutoPlace::Trials m_auto_trials;
+	std::string m_auto_serial;        // the game SetGameIdentity named (CPU thread writes, under the mutex)
+	std::string m_auto_serial_in_use; // the one the trials were set up for
+	std::mutex m_auto_serial_mutex;
+	bool m_auto_ready = false;
+	int m_auto_lever_pthread = -1;
+	bool m_auto_pthread_off = false;  // the trials' present thread lever: no present thread
+	u64 m_auto_pm_last = 0;           // timer value of the last present counted
+	u64 m_auto_start = 0;             // timer value when the trials were set up for this game
 	bool RebuildSwapChainForFrameGeneration();
 
 	void DestroyResources();

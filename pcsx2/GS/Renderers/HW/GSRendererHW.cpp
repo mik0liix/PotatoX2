@@ -13498,6 +13498,14 @@ __ri void GSRendererHW::DrawPrims(GSTextureCache::Target* rt, GSTextureCache::Ta
 		GSVector4i::loadh(texsize).rintersect(ComputeBoundingBoxTex(texsize, tmm.coverage, tex_region, texscale));
 
 	m_conf.scissor = (date_options.enabled && !date_options.barrier) ? m_conf.drawarea : scissor;
+	// Tight scissor: the draw area (the pixels the draw can change, ComputeBoundingBoxRT) on whole 16-pixel tiles,
+	// inside the scissor. The draw lights the same pixels; the driver sees how little of the target a pass reaches
+	// and leaves the other tiles out of its preload and write-back (malisx2 fb_trim).
+	if (TightScissorOn() && !m_channel_shuffle && !m_conf.drawarea.rempty())
+	{
+		const GSVector4i tiles = m_conf.drawarea.ralign<Align_Outside>(GSVector2i(16, 16));
+		m_conf.scissor = m_conf.scissor.rintersect(tiles);
+	}
 
 	HandleFlatShadedVertices();
 
@@ -14476,6 +14484,22 @@ static __fi GSVector4i KeepMaskedBits(const GSVector4i& old, const GSVector4i& m
 #endif
 }
 
+
+// Tight scissor's switch: DEBUG_ARMSX2_TIGHTSCISSOR=1 / debug.armsx2.tightscissor 1 (off by default until checked).
+bool GSRendererHW::TightScissorOn()
+{
+	static const bool on = [] {
+		if (const char* e = std::getenv("DEBUG_ARMSX2_TIGHTSCISSOR"))
+			return std::atoi(e) != 0;
+#ifdef __ANDROID__
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.tightscissor", v) > 0)
+			return std::atoi(v) != 0;
+#endif
+		return true; // on by default; 0 switches it off
+	}();
+	return on;
+}
 
 // The deferred clear's off bit: DEBUG_ARMSX2_FILLDEFER=0 / debug.armsx2.filldefer 0. -1 until read; FillSelfTest
 // sets it.

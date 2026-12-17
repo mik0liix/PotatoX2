@@ -1863,7 +1863,9 @@ bool EERunner::ParseCommandLineArgs(int argc, char* argv[], VMBootParameters& pa
 		// --dump-config can run without a state (it then dumps the boot-time config).
 		// --mkstate can cold-boot the disc to CREATE the first state. Every other mode
 		// replays state.
-		if (s_mode != RunMode::DumpConfig && s_mode != RunMode::MkState)
+		// A --liverun of a GS dump (--iso <file>.gs.zst) replays the dump's own GS state: no savestate.
+		if (s_mode != RunMode::DumpConfig && s_mode != RunMode::MkState &&
+			!(s_mode == RunMode::LiveRun && VMManager::IsGSDumpFileName(s_iso_path)))
 		{
 			Console.Error("No savestate provided (use --savestate <file>).");
 			return false;
@@ -5580,7 +5582,7 @@ static int RunLiveRun()
 		std::fprintf(frame_hashes, "# frame ee_cycle ee_regs ee_ram iop_ram vu0_mem vu1_mem\n");
 	}
 
-	if (!VMManager::LoadState(s_savestate_path.c_str(), &error))
+	if (!s_savestate_path.empty() && !VMManager::LoadState(s_savestate_path.c_str(), &error))
 	{
 		Console.ErrorFmt("liverun: load failed: {}", error.GetDescription());
 		return EXIT_FAILURE;
@@ -5592,10 +5594,10 @@ static int RunLiveRun()
 	s_liverun_first_frame = g_FrameCount;
 
 	// Code regions, for naming symbol-less host code in a profile.
-	std::fprintf(stderr, "REGIONS EErec=%p-%p IOPrec=%p-%p VU0rec=%p-%p VU1rec=%p-%p VIFrec=%p-%p EE2rec=%p-%p\n",
+	std::fprintf(stderr, "REGIONS EErec=%p-%p IOPrec=%p-%p VU0rec=%p-%p VU1rec=%p-%p VIFrec=%p-%p\n",
 		SysMemory::GetEERec(), SysMemory::GetEERecEnd(), SysMemory::GetIOPRec(), SysMemory::GetIOPRecEnd(),
 		SysMemory::GetVU0Rec(), SysMemory::GetVU0RecEnd(), SysMemory::GetVU1Rec(), SysMemory::GetVU1RecEnd(),
-		SysMemory::GetVIFUnpackRec(), SysMemory::GetVIFUnpackRecEnd(), SysMemory::GetEE2Rec(), SysMemory::GetEE2RecEnd());
+		SysMemory::GetVIFUnpackRec(), SysMemory::GetVIFUnpackRecEnd());
 
 	Console.WriteLn(fmt::format(
 		"LIVERUN: EE={}, VU0={}, VU1={}, MTVU={}, real GS — running up to {} frames (10s no-progress watchdog)...",
@@ -5717,6 +5719,18 @@ static int RunLiveRun()
 
 	EeRateDriver rate("liverun");
 
+	// EERUNNER_FREERUN=1: all the frames in one go, as a device runs them -- the threads overlap across frame ends
+	// instead of the VM pausing (and every thread draining) after each frame. For timing maps (DEBUG_ARMSX2_WAITMAP);
+	// the per-frame hooks below do not run.
+	if (const char* fr = std::getenv("EERUNNER_FREERUN"); fr && *fr == '1')
+	{
+		VMManager::FrameAdvance(s_frames);
+		while (VMManager::GetState() == VMState::Running)
+			VMManager::Execute();
+		s_liverun_frame.store(s_frames, std::memory_order_relaxed);
+		std::fprintf(stderr, "liverun: freerun %u frames done\n", s_frames);
+	}
+	else
 	for (uint32_t f = 0; f < s_frames && VMManager::GetState() != VMState::Shutdown; ++f)
 	{
 		const EeRateFrameTimer frame_timer; // starts before the transition: the reset is part of the frame that pays it

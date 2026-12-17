@@ -72,6 +72,14 @@ namespace GSVertexKickKernel
 	// a quad, against about 40 a vertex.
 	static constexpr u32 kScalarDecideVertices = 5;
 
+	// Parts of the kernel that can be switched off (debug.armsx2.gskickoff /
+	// DEBUG_ARMSX2_GSKICKOFF, read once by GSState): the result is the same either way.
+	enum KickOff : u32
+	{
+		kOffStripRuns = 1, // a strip's drawn runs each take the general step and a conversion job of their own
+		kOffCheckLast = 2, // the textured fold mends Q and steps round NaNs at every vertex
+	};
+
 	// Batch invariants. Everything here is fixed for the whole of a kernel entry:
 	// only a flush, a buffer switch or a register write can change any of them,
 	// and none of those can happen inside the kernel.
@@ -113,6 +121,7 @@ namespace GSVertexKickKernel
 		// Leave a zero or NaN-looking Q as the GIF wrote it (see MakePackedParseConsts).
 		// Read once per chunk, when the parse constants are built.
 		bool keep_gif_q;
+		u32 kick_off = 0; // KickOff bits
 	};
 
 	// The buffer cursor is NOT marshalled. Every field of it -- head, tail, next,
@@ -450,9 +459,13 @@ namespace GSVertexKickKernel
 		const uint16x8_t near_edge = both(static_cast<u32>(el), static_cast<u32>(et));
 		const uint16x8_t far_edge = both(static_cast<u32>(er), static_cast<u32>(eb));
 		const uint16x8_t offset = both(static_cast<u32>(kb.ofx) & 0xFFFFu, static_cast<u32>(kb.ofy) & 0xFFFFu);
+		// ~(min - offset) is (offset - 1) - min modulo 2^16.
+		const uint16x8_t offset_less_one = vsubq_u16(offset, vdupq_n_u16(1));
 		const uint16x8_t lowbits = vdupq_n_u16(static_cast<u16>(low)); // step - 1, or the key's fifteen
 		alignas(16) static constexpr u32 lane_bits[4] = {1, 2, 4, 8};
 		const uint32x4_t bits = vld1q_u32(lane_bits);
+		alignas(16) static constexpr u16 lane_bits8[8] = {1, 2, 4, 8, 16, 32, 64, 128};
+		const uint16x8_t bits8 = vld1q_u16(lane_bits8);
 
 		// The validity of the three quads a list's pattern cycles through.
 		uint32x4_t valid0 = vdupq_n_u32(0), valid1 = valid0, valid2 = valid0;
@@ -465,16 +478,13 @@ namespace GSVertexKickKernel
 
 		const auto ld = [](const u8* p) __attribute__((always_inline)) { return vld1q_u32(reinterpret_cast<const u32*>(p)); };
 
-		// The "previous" lanes start as copies of the chunk's first vertex. peq
-		// needs no particular start: it reaches only the chunk's first lane, which
-		// the copy beside it has already rejected.
+		// The "previous" lanes start as copies of the chunk's first vertex.
 		const uint16x8_t f = vreinterpretq_u16_u32(ld(pxyz));
 		const uint32x4_t fh = vreinterpretq_u32_u16(vuzp1q_u16(f, f));
 		uint32x4_t prev = vuzp1q_u32(fh, fh);
-		uint32x4_t peq = vdupq_n_u32(0);
 		uint16x8_t amn = vdupq_n_u16(0xFFFFu), amx = vdupq_n_u16(0);
 
-		// Returns the quad's four accept bits.
+		// Returns the quad's rejected lanes.
 		const auto quad = [&](uint32x4_t v0, uint32x4_t v1, uint32x4_t v2, uint32x4_t v3) __attribute__((always_inline))
 		{
 			// The even half-words of a packed position are X, Y, the low half of Z
@@ -501,8 +511,7 @@ namespace GSVertexKickKernel
 
 				const uint32x4_t eq1 = vceqq_u32(xy, xy1);
 				const uint32x4_t eq2 = vceqq_u32(xy, xy2);
-				rej32 = vorrq_u32(vorrq_u32(rej32, eq1), vorrq_u32(eq2, vextq_u32(peq, eq1, 3)));
-				peq = eq1;
+				rej32 = vorrq_u32(vorrq_u32(rej32, eq1), vorrq_u32(eq2, vceqq_u32(xy1, xy2)));
 			}
 
 			// The scissor: far side before the near edge, near side at or past the far edge.
@@ -510,15 +519,15 @@ namespace GSVertexKickKernel
 
 			// No sample point between the two sides.
 			const uint16x8_t d = vsubq_u16(mx, mn);
-			const uint16x8_t a = vsubq_u16(mn, offset);
 			if constexpr (keyed)
 			{
+				const uint16x8_t a = vsubq_u16(mn, offset);
 				const uint16x8_t one = vshrq_n_u16(vceqq_u16(vandq_u16(a, lowbits), lowbits), 15);
 				rej16 = vorrq_u16(rej16, vceqzq_u16(vqsubq_u16(d, one)));
 			}
 			else
 			{
-				rej16 = vorrq_u16(rej16, vcgeq_u16(vbicq_u16(lowbits, a), d));
+				rej16 = vorrq_u16(rej16, vcgeq_u16(vandq_u16(lowbits, vsubq_u16(offset_less_one, mn)), d));
 			}
 
 			uint32x4_t any = vorrq_u32(vreinterpretq_u32_u16(rej16), rej32);
@@ -537,6 +546,10 @@ namespace GSVertexKickKernel
 			amx = vmaxq_u16(amx, vbicq_u16(mx, vreinterpretq_u16_u32(rej)));
 
 			prev = xy;
+			return rej;
+		};
+		const auto accepted = [&](uint32x4_t rej) __attribute__((always_inline))
+		{
 			return static_cast<u64>(vaddvq_u32(vbicq_u32(bits, rej)));
 		};
 
@@ -550,15 +563,28 @@ namespace GSVertexKickKernel
 			u32 block = std::min<u32>(left, 64);
 			left -= block;
 			u32 shift = 0;
-			for (; block >= 4; block -= 4, shift += 4, p += 4 * step_bytes)
-				word |= quad(ld(p), ld(p + step_bytes), ld(p + 2 * step_bytes), ld(p + 3 * step_bytes)) << shift;
+			for (; block >= 8; block -= 8, shift += 8, p += 8 * step_bytes)
+			{
+				const u8* const h = p + 4 * step_bytes;
+				const uint32x4_t r0 = quad(ld(p), ld(p + step_bytes), ld(p + 2 * step_bytes), ld(p + 3 * step_bytes));
+				const uint32x4_t r1 = quad(ld(h), ld(h + step_bytes), ld(h + 2 * step_bytes), ld(h + 3 * step_bytes));
+				const uint16x8_t r = vuzp1q_u16(vreinterpretq_u16_u32(r0), vreinterpretq_u16_u32(r1));
+				word |= static_cast<u64>(vaddvq_u16(vbicq_u16(bits8, r))) << shift;
+			}
+			if (block >= 4)
+			{
+				word |= accepted(quad(ld(p), ld(p + step_bytes), ld(p + 2 * step_bytes), ld(p + 3 * step_bytes))) << shift;
+				block -= 4;
+				shift += 4;
+				p += 4 * step_bytes;
+			}
 			if (block != 0)
 			{
 				// The last one to three vertices of the chunk; nothing may be read
 				// past the packet.
 				const u8* const p1 = p + ((block > 1) ? step_bytes : 0);
 				const u8* const p2 = p1 + ((block > 2) ? step_bytes : 0);
-				word |= quad(ld(p), ld(p1), ld(p2), ld(p2)) << shift;
+				word |= accepted(quad(ld(p), ld(p1), ld(p2), ld(p2))) << shift;
 			}
 			accept[w] = word;
 		}
@@ -693,9 +719,16 @@ namespace GSVertexKickKernel
 				off_c = LayoutOffColour<layout>(inv.off);
 		}
 
-		// Every load is one whole descriptor of the record at `rv`, so nothing is
-		// read outside the record.
 		__forceinline void operator()(const GIFPackedReg* RESTRICT rv, uint32x4_t& m0, uint32x4_t& m1) const
+		{
+			Parse<true>(rv, m0, m1);
+		}
+
+		// Every load is one whole descriptor of the record at `rv`, so nothing is
+		// read outside the record. Without `mend_q` a triple's Q is left as the GIF
+		// wrote it: the bytes are the same wherever Q is neither +0.0 nor a NaN.
+		template <bool mend_q>
+		__forceinline void Parse(const GIFPackedReg* RESTRICT rv, uint32x4_t& m0, uint32x4_t& m1) const
 		{
 			using namespace GSVertexKernels;
 			const auto ld = [rv](u32 off) __attribute__((always_inline)) { return vld1q_u8(reinterpret_cast<const u8*>(rv + off)); };
@@ -704,8 +737,9 @@ namespace GSVertexKickKernel
 			{
 				const uint8x16x2_t st_rgba = {ld(off_a), ld(off_c)};
 				uint32x4_t v0 = vreinterpretq_u32_u8(vqtbl2q_u8(st_rgba, pat_m0));
-				v0 = vbslq_u32(Unfolded(vceqzq_u32(v0)), q_min, v0);
-				if constexpr (!LayoutIsContiguousTriple(layout))
+				if constexpr (mend_q)
+					v0 = vbslq_u32(Unfolded(vceqzq_u32(v0)), q_min, v0);
+				if constexpr (mend_q && !LayoutIsContiguousTriple(layout))
 				{
 					// FCMEQ of a lane with itself is false only for a NaN.
 					const float32x4_t f = vreinterpretq_f32_u32(v0);
@@ -844,6 +878,77 @@ namespace GSVertexKickKernel
 			cmax = vmaxq_u8(cmax, vreinterpretq_u8_u32(m0));
 		};
 
+		// The textured Gouraud stretch, two vertices a turn, as if every Q were a
+		// positive number and no coordinate a NaN, and one check when it is done.
+		// FMIN hands a NaN on from any input, so one anywhere in the stretch is a
+		// NaN in the bound at the end; a Q of zero, the other value the parse would
+		// have mended, leaves a Q bound that is not above zero. Either way the
+		// bounds are put back and the stretch is taken again by the loop that looks
+		// at every vertex, over the same slots. True if the stretch is done.
+		const auto fold_stq_run = [&](const GIFPackedReg* RESTRICT rv, GSVertex* RESTRICT out, u32 n) __attribute__((always_inline))
+		{
+			const uint32x4_t pmin0 = pmin, pmax0 = pmax;
+			const uint8x16_t cmin0 = cmin, cmax0 = cmax;
+			const float32x4_t tmin_f = vreinterpretq_f32_u32(tmin), tmax_f = vreinterpretq_f32_u32(tmax);
+			float32x4_t stlo = vcombine_f32(vget_low_f32(tmin_f), vget_low_f32(tmin_f));
+			float32x4_t sthi = vcombine_f32(vget_low_f32(tmax_f), vget_low_f32(tmax_f));
+			float32x4_t qlo = vcombine_f32(vget_high_f32(tmin_f), vget_high_f32(tmin_f));
+			float32x4_t qhi = vcombine_f32(vget_high_f32(tmax_f), vget_high_f32(tmax_f));
+
+			const auto pair = [&](uint32x4_t a0, uint32x4_t b0) __attribute__((always_inline))
+			{
+				const float32x4_t st = vreinterpretq_f32_u64(vzip1q_u64(vreinterpretq_u64_u32(a0), vreinterpretq_u64_u32(b0)));
+				const uint32x4_t cq = vreinterpretq_u32_u64(vzip2q_u64(vreinterpretq_u64_u32(a0), vreinterpretq_u64_u32(b0)));
+				const float32x4_t q = vreinterpretq_f32_u32(vtrn2q_u32(cq, cq));
+				const float32x4_t v = vdivq_f32(st, q);
+				stlo = vminq_f32(stlo, v);
+				sthi = vmaxq_f32(sthi, v);
+				qlo = vminq_f32(qlo, q);
+				qhi = vmaxq_f32(qhi, q);
+			};
+
+			for (; n >= 2; n -= 2, rv += 2 * stride, out += 2)
+			{
+				uint32x4_t a0, a1, b0, b1;
+				parse.template Parse<false>(rv, a0, a1);
+				parse.template Parse<false>(rv + stride, b0, b1);
+				put(out, a0, a1);
+				put(out + 1, b0, b1);
+				fold_position(a1);
+				fold_position(b1);
+				pair(a0, b0);
+				fold_colour(a0);
+				fold_colour(b0);
+			}
+			if (n != 0)
+			{
+				uint32x4_t a0, a1;
+				parse.template Parse<false>(rv, a0, a1);
+				put(out, a0, a1);
+				fold_position(a1);
+				pair(a0, a0);
+				fold_colour(a0);
+			}
+
+			const float32x2_t slo = vmin_f32(vget_low_f32(stlo), vget_high_f32(stlo));
+			const float32x2_t shi = vmax_f32(vget_low_f32(sthi), vget_high_f32(sthi));
+			const float32x2_t qmn = vmin_f32(vget_low_f32(qlo), vget_high_f32(qlo));
+			const float32x2_t qmx = vmax_f32(vget_low_f32(qhi), vget_high_f32(qhi));
+			const uint32x2_t good = vand_u32(vceq_f32(slo, slo), vcgtz_f32(qmn));
+			if (vget_lane_u64(vreinterpret_u64_u32(good), 0) != ~0ull) [[unlikely]]
+			{
+				pmin = pmin0;
+				pmax = pmax0;
+				cmin = cmin0;
+				cmax = cmax0;
+				return false;
+			}
+			tmin = vreinterpretq_u32_f32(vcombine_f32(slo, qmn));
+			tmax = vreinterpretq_u32_f32(vcombine_f32(shi, qmx));
+			return true;
+		};
+		[[maybe_unused]] const bool check_last = (inv.kick_off & kOffCheckLast) == 0;
+
 		uint32x4_t m0, m1;
 		for (const ConvertJob* RESTRICT q = args.jobs; q != args.jobs_end; q++)
 		{
@@ -910,7 +1015,7 @@ namespace GSVertexKickKernel
 						rv += stride;
 					} while (++out != end);
 				}
-				else
+				else if (!check_last || !fold_stq_run(rv, out, n - only))
 				{
 					do
 					{
@@ -1312,6 +1417,79 @@ namespace GSVertexKickKernel
 
 			if (!drawn)
 				break;
+
+#ifdef ARCH_ARM64
+			// A strip sent as many short ones: two vertices that draw nothing, a few
+			// that do, and again. With no more than two rejected between two runs the
+			// window never has to slide, so every later run continues this one: each
+			// vertex goes to the slot after the last, its bounds are folded in (its
+			// slot is at the watermark or above), and only the indices know where a
+			// run began. They all become part of the job just written. Flat shading
+			// wants every run's own provoking vertices and stays with the general step.
+			if constexpr (strip)
+			{
+				if (iip && (inv.kick_off & kOffStripRuns) == 0)
+				{
+					alignas(16) static constexpr u16 k_index[3][8] = {
+						{0, 1, 2, 1, 2, 3, 2, 3}, {4, 3, 4, 5, 4, 5, 6, 5}, {6, 7, 6, 7, 8, 7, 8, 9}};
+					const uint16x8_t pat0 = vld1q_u16(k_index[0]);
+					const uint16x8_t pat1 = vld1q_u16(k_index[1]);
+					const uint16x8_t pat2 = vld1q_u16(k_index[2]);
+					const u32 delta = base - done; // chunk vertex j goes to slot j + delta
+					u32 at = done;
+					for (;;)
+					{
+						if (bitsleft == 0)
+						{
+							if (word != 0)
+								break;
+							word = 1;
+							bitsleft = accept[1];
+							if (bitsleft == 0)
+								break;
+						}
+						const u32 b = static_cast<u32>(std::countr_zero(bitsleft));
+						const u32 i2 = word * 64 + b;
+						if (i2 - at > 2)
+							break;
+						// The shift brings zeros in above, so a run ends at the word's end.
+						const u32 len = static_cast<u32>(std::countr_zero(~(bitsleft >> b)));
+						// Adding the run's lowest bit carries through the run and clears it.
+						bitsleft &= bitsleft + (1ull << b);
+
+						// Eight primitives' indices at a time; what is written past the run is
+						// written over by the next one or lies past the tail. The index buffer
+						// holds six to a vertex, so there is room for it.
+						uint16x8_t first = vdupq_n_u16(static_cast<u16>(i2 + delta - 2));
+						u16* RESTRICT w = ib;
+						ib += 3 * len;
+						for (;;)
+						{
+							vst1q_u16(w, vaddq_u16(first, pat0));
+							vst1q_u16(w + 8, vaddq_u16(first, pat1));
+							vst1q_u16(w + 16, vaddq_u16(first, pat2));
+							w += 24;
+							if (w >= ib) [[likely]]
+								break;
+							first = vaddq_u16(first, vdupq_n_u16(8));
+						}
+						at = i2 + len;
+					}
+					if (at != done)
+					{
+						job[-1].to = at;
+						done = at;
+						base = at + delta;
+						next = base;
+						tail = base;
+						head = base - 2;
+						itail = static_cast<u32>(ib - ibuff);
+						if (fmm_valid)
+							watermark = base;
+					}
+				}
+			}
+#endif
 		}
 
 		// ---- pass three: conversion ---------------------------------------------

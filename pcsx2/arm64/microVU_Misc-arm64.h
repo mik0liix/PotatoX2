@@ -335,7 +335,7 @@ __fi static a64::MemOperand mVUstateMem(int64_t off)
 
 // How far VU1's data memory sits past the VURegs gprVUState points at; VU.h
 // puts the two in one object for exactly this. VU0's is not in it.
-static constexpr int64_t kVU1MemFromState = offsetof(VuStateStore, vu1Mem) - sizeof(VURegs);
+static constexpr int64_t kVU1MemFromState = offsetof(VuStateStore, vu1Mem) - (offsetof(VuStateStore, regs) + sizeof(VURegs)); // from VU1's registers
 
 // Micro mode only: &VU.Mem[0], the VU's data memory, pinned by the dispatcher
 // (mVUdispatcherAB) so a load or store whose index is already a byte offset

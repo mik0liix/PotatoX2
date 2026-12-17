@@ -1462,6 +1462,9 @@ private fun GraphicsPane(state: EmulationMenuUiState, viewModel: EmulationMenuVi
     MenuSwitchRow("VSync", settings.display.vsyncEnable, field = "vsyncEnable") {
         viewModel.updateSettings { current -> current.copy(display = current.display.copy(vsyncEnable = it)) }
     }
+    MenuSwitchRow(str("renderer.fifo.label"), settings.display.presentFifo, field = "presentFifo") {
+        viewModel.updateSettings { current -> current.copy(display = current.display.copy(presentFifo = it)) }
+    }
     MenuSwitchRow(str("renderer.shadeboost.label"), settings.graphics.shadeBoost, field = "shadeBoost") {
         viewModel.updateSettings { current -> current.copy(graphics = current.graphics.copy(shadeBoost = it)) }
     }

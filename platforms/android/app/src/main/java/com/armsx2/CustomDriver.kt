@@ -203,7 +203,7 @@ object CustomDriver {
     /** The source the first-run setup offers for [renderer]: ours for the GPU, or null when none of
      *  our drivers is built for it (the system driver stays). The two predicates never overlap. */
     private fun setupSource(renderer: String?): DriverSource? = when {
-        MALISX2_SOURCE.supports(renderer) -> MALISX2_SOURCE
+        MALISX2_SOURCE.supports(renderer) -> null // the APK carries malisx2 (ensureBuiltInMaliSX2): nothing to offer
         isArmsx2TurnipPart(renderer) -> ARMSX2_TURNIP_SOURCE
         else -> null
     }
@@ -399,6 +399,56 @@ object CustomDriver {
     fun effectiveId(gameId: String, globalId: String, installedIds: Collection<String>): String? =
         gameId.takeIf { it.isNotBlank() && it in installedIds }
             ?: globalId.takeIf { gameId.isNotBlank() && it.isNotBlank() && it in installedIds }
+
+    /** The malisx2 build this APK carries (assets/builtin_driver: meta.json + the library). On the
+     *  Mali GPUs malisx2 drives it is the driver a game runs with unless another kind of pack is
+     *  picked: nothing to download and nothing to choose. */
+    const val BUILTIN_MALISX2_ID = "builtin-malisx2"
+    private const val BUILTIN_ASSET_DIR = "builtin_driver"
+
+    /** Puts the APK's malisx2 in drivers/[BUILTIN_MALISX2_ID] when this GPU is one it drives, and
+     *  returns it. The copy is redone whenever the APK was installed or updated since it was made,
+     *  so the pack always matches the APK. Null on other GPUs, or when the APK carries none. */
+    fun ensureBuiltInMaliSX2(context: Context): InstalledDriver? {
+        if (!isMaliSX2Supported(GpuInfo.rendererName())) return null
+        val assets = context.assets
+        val metaBytes = runCatching { assets.open("$BUILTIN_ASSET_DIR/meta.json").use { it.readBytes() } }
+            .getOrNull() ?: return null
+        val libName = runCatching { JSONObject(String(metaBytes)).optString("libraryName") }.getOrNull()
+            ?.ifEmpty { null } ?: return null
+        val dir = File(driversRoot(context), BUILTIN_MALISX2_ID)
+        val stamp = File(dir, ".apk-stamp")
+        val apkStamp = runCatching {
+            context.packageManager.getPackageInfo(context.packageName, 0).lastUpdateTime.toString()
+        }.getOrDefault("0")
+        val current = runCatching { stamp.readText() }.getOrNull() == apkStamp &&
+            File(dir, libName).exists() && File(dir, "meta.json").exists()
+        if (!current) {
+            val ok = runCatching {
+                dir.mkdirs()
+                val tmp = File(dir, "$libName.tmp")
+                assets.open("$BUILTIN_ASSET_DIR/$libName").use { input ->
+                    FileOutputStream(tmp).use { input.copyTo(it) }
+                }
+                if (!tmp.renameTo(File(dir, libName))) error("rename failed")
+                File(dir, "meta.json").writeBytes(metaBytes)
+                stamp.writeText(apkStamp)
+            }.onFailure { Log.w(TAG, "built-in malisx2: extract failed", it) }.isSuccess
+            if (!ok) return null
+            Log.i(TAG, "built-in malisx2 extracted to $dir")
+        }
+        return listInstalled(context).firstOrNull { it.id == BUILTIN_MALISX2_ID }
+    }
+
+    /** The driver a boot uses once the built-in malisx2 is counted: the built-in one in place of
+     *  the system driver or of any other malisx2 pack; a pack of another kind the user picked
+     *  stays. Without a built-in pack, [picked] as it is. */
+    fun withBuiltIn(picked: InstalledDriver?, builtIn: InstalledDriver?): InstalledDriver? = when {
+        builtIn == null -> picked
+        picked == null -> builtIn
+        isMaliSX2Pack(picked.id, picked.libraryName) -> builtIn
+        else -> picked
+    }
 
     /** Recursively remove an installed driver. */
     fun delete(installed: InstalledDriver) {

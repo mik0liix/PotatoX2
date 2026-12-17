@@ -8,6 +8,9 @@
 #include "PerformanceMetrics.h"
 #include "VMManager.h"
 #include "Vif_Dynarec.h"
+#include "common/WaitMap.h"
+
+#include <chrono>
 
 #include <thread>
 
@@ -42,6 +45,153 @@ static void MTVU_Unpack(void* data, VIFregisters& vifRegs)
 	else
 		_nVifUnpack(1, (u8*)data, vifRegs.mode, isFill);
 }
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+// An UNPACK as it lies in the ring: the fields a VIF1 unpack routine is chosen by, straight from the
+// packet, find it in a table of the VU thread's own; the header is then never copied to vif / vifRegs
+// (the next packet that needs them brings its own). Anything else (a fill, a routine not seen yet, a
+// write past the end of VU1's memory) takes the full path, which fills the table. vifoff bit 4096: off.
+namespace
+{
+	struct UnpackRoutine
+	{
+		u64 regs = 0; // CYCLE and MODE
+		u64 code = 0; // NUM, the command, USN and the packet's alignment; never 0 for an UNPACK
+		u32 mask = 0; // only of a masked UNPACK
+		u32 length = 0;
+		nVifrecCall fn = nullptr;
+	};
+	constexpr u32 kUnpackBits = 10;
+	UnpackRoutine s_unpack[1u << kUnpackBits];
+	u32 s_unpackResets = 0;
+
+	// What the packet at the read position would be in the table: where (null: nowhere) and as what.
+	struct UnpackMiss
+	{
+		UnpackRoutine* slot;
+		u64 regs, code;
+		u32 mask;
+	};
+
+	constexpr size_t kTagBytes = offsetof(vifStruct, StructEnd) - offsetof(vifStruct, tag);
+	constexpr u32 kTagWords = (kTagBytes + 3) / 4;
+	constexpr u32 kUnpackHeaderWords = kTagWords + sizeof(VIFregistersMTVU) / 4 + 1;
+	static_assert(offsetof(VIFregistersMTVU, cycle) == 0 && offsetof(VIFregistersMTVU, mode) == 4);
+
+	template <typename T>
+	__fi T PacketField(const u32* p, size_t off)
+	{
+		T v;
+		std::memcpy(&v, reinterpret_cast<const u8*>(p) + off, sizeof(T));
+		return v;
+	}
+
+	void DropUnpackRoutines()
+	{
+		for (UnpackRoutine& u : s_unpack)
+			u = {};
+		s_unpackResets = g_dVif1Last.resets;
+	}
+} // namespace
+
+#ifdef PCSX2_RECOMPILER_TESTS
+// DEBUG_ARMSX2_UNPACKCHECK: every unpack the table answers is done a second time by the full path,
+// from the same memory, and the two results are compared.
+static const bool s_unpackCheck = std::getenv("DEBUG_ARMSX2_UNPACKCHECK") != nullptr;
+static __noinline void CheckUnpack(const u32* p, const UnpackRoutine& u, u32 at)
+{
+	static u8 before[0x4000], fast[0x4000];
+	static u64 s_count, s_bad;
+	const u128 row = vu1Thread.vif.MaskRow;
+	std::memcpy(before, VU1.Mem, sizeof(before));
+	u.fn(reinterpret_cast<uptr>(VU1.Mem) + at, reinterpret_cast<uptr>(p + kUnpackHeaderWords));
+	std::memcpy(fast, VU1.Mem, sizeof(fast));
+	const u128 fastRow = vu1Thread.vif.MaskRow;
+	std::memcpy(VU1.Mem, before, sizeof(before));
+	vu1Thread.vif.MaskRow = row;
+	std::memcpy(&vu1Thread.vif.tag, p, kTagBytes);
+	const VIFregistersMTVU* r = reinterpret_cast<const VIFregistersMTVU*>(p + kTagWords);
+	vu1Thread.vifRegs.cycle = r->cycle;
+	vu1Thread.vifRegs.mode = r->mode;
+	vu1Thread.vifRegs.num = r->num;
+	vu1Thread.vifRegs.mask = r->mask;
+	MTVU_Unpack(const_cast<u32*>(p + kUnpackHeaderWords), vu1Thread.vifRegs);
+	const bool bad = std::memcmp(fast, VU1.Mem, sizeof(fast)) != 0 || std::memcmp(&fastRow, &vu1Thread.vif.MaskRow, 16) != 0;
+	s_bad += bad;
+	if ((++s_count & 0xffff) == 0 || (bad && s_bad < 8))
+		Console.WriteLn("UNPACKCHECK count=%llu bad=%llu", (unsigned long long)s_count, (unsigned long long)s_bad);
+}
+#endif
+
+// Runs the UNPACK at pos (past its event word) and every one that follows it directly, up to the
+// write position `end` the caller has seen, handing each back to the writer as it is done. False:
+// pos is at the next packet's event word, or at `end`. True: the packet at pos (past its event
+// word) is one for the full path.
+static __noinline bool RunUnpacks(const u32* ring, s32& rpos, s32 end, std::atomic<int>& done, UnpackMiss& miss)
+{
+	miss.slot = nullptr;
+	if (g_vifoff & 4096) [[unlikely]]
+		return true;
+	// (other threads reset the routines only while the ring is empty)
+	if (s_unpackResets != g_dVif1Last.resets) [[unlikely]]
+		DropUnpackRoutines();
+	s32 pos = rpos;
+	for (;;)
+	{
+		const u32* const p = ring + pos;
+		const u64 regs = PacketField<u64>(p, kTagWords * 4);
+		const u32 cl = regs & 0xff, wl = (regs >> 8) & 0xff;
+		if (cl < wl || !wl) [[unlikely]] // a fill
+		{
+			miss.slot = nullptr;
+			break;
+		}
+		const u32 cmd = PacketField<u32>(p, offsetof(vifStruct, cmd) - offsetof(vifStruct, tag));
+		const u32 sign = PacketField<u16>(p, offsetof(vifStruct, usn) - offsetof(vifStruct, tag)); // usn, start_aligned
+		const u64 code = PacketField<u32>(p, kTagWords * 4 + offsetof(VIFregistersMTVU, num)) |
+						 (static_cast<u64>((sign << 16) | (cmd & 0xffff)) << 32);
+		const u32 mask = (cmd & 0x10) ? PacketField<u32>(p, kTagWords * 4 + offsetof(VIFregistersMTVU, mask)) : 0;
+		const u64 h = (regs ^ ((code >> 23) | (code << 41)) ^ (static_cast<u64>(mask) << 20)) * 0x9E3779B97F4A7C15ull;
+		UnpackRoutine& u = s_unpack[h >> (64 - kUnpackBits)];
+		const u32 at = PacketField<u32>(p, offsetof(vifStruct, tag.addr) - offsetof(vifStruct, tag)) & 0x3ff0;
+		if (u.regs != regs || u.code != code || u.mask != mask) [[unlikely]]
+		{
+			miss = {&u, regs, code, mask};
+			break;
+		}
+		if (at + u.length > 0x4000) [[unlikely]]
+		{
+			miss.slot = nullptr;
+			break;
+		}
+#ifdef PCSX2_RECOMPILER_TESTS
+		if (s_unpackCheck) [[unlikely]]
+			CheckUnpack(p, u, at);
+		else
+#endif
+			u.fn(reinterpret_cast<uptr>(VU1.Mem) + at, reinterpret_cast<uptr>(p + kUnpackHeaderWords));
+		pos += kUnpackHeaderWords + size_u32(p[kUnpackHeaderWords - 1]);
+		done.store(pos, std::memory_order_release);
+		if (pos == end || ring[pos] != MTVU_VIF_UNPACK)
+		{
+			rpos = pos;
+			return false;
+		}
+		pos++;
+	}
+	rpos = pos;
+	return true;
+}
+
+// After the full path: the routine it ran, if any, for the packet RunUnpacks stopped at.
+static __noinline void NoteUnpackRoutine(const UnpackMiss& miss)
+{
+	if (s_unpackResets != g_dVif1Last.resets)
+		DropUnpackRoutines();
+	if (miss.slot && g_dVif1Last.startPtr)
+		*miss.slot = {miss.regs, miss.code, miss.mask, g_dVif1Last.length, reinterpret_cast<nVifrecCall>(g_dVif1Last.startPtr)};
+}
+#endif
 
 // Called on Saving/Loading states...
 bool SaveStateBase::mtvuFreeze()
@@ -195,12 +345,24 @@ void VU_Thread::ExecuteRingBuffer()
 					break;
 				case MTVU_VIF_UNPACK:
 				{
+#if defined(__aarch64__) || defined(_M_ARM64)
+					UnpackMiss miss;
+					s32 pos = m_read_pos;
+					const bool full = RunUnpacks(buffer, pos, write_snapshot, m_ato_read_pos, miss);
+					m_read_pos = pos;
+					if (!full) [[likely]]
+						continue; // the read position is committed
+					g_dVif1Last.startPtr = 0;
+#endif
 					u32 vif_copy_size = static_cast<u32>((uptr)&vif.StructEnd - (uptr)&vif.tag);
 					Read(&vif.tag, vif_copy_size);
 					ReadRegs(&vifRegs);
 					u32 size = Read();
 					MTVU_Unpack(&buffer[m_read_pos], vifRegs);
 					m_read_pos += size_u32(size);
+#if defined(__aarch64__) || defined(_M_ARM64)
+					NoteUnpackRoutine(miss);
+#endif
 					break;
 				}
 				case MTVU_NULL_PACKET:
@@ -223,6 +385,7 @@ __ri void VU_Thread::WaitOnSize(s32 size, bool before_wrap)
 	// Hit on every VIF1 push, and almost always answered by one of the two breaks below,
 	// so the clock is not read until the first yield actually happens.
 	u64 wait_begin = 0;
+	std::chrono::steady_clock::time_point waitmap_t0{};
 
 	const bool seen = !(g_vifoff & 4);
 	for (bool fresh = !seen;; fresh = true)
@@ -246,7 +409,11 @@ __ri void VU_Thread::WaitOnSize(s32 size, bool before_wrap)
 		FlushDeferred(); // what this waits for must be in the VU thread's hands
 		{          // Let MTVU run to free up buffer space
 			if (wait_begin == 0)
+			{
 				wait_begin = EECycleRateSampler::BeginWait();
+				if (WaitMap::Enabled())
+					waitmap_t0 = std::chrono::steady_clock::now();
+			}
 			semaEvent.NotifyOfWork(); // not KickStart: inside a transfer that would only note it
 			// Locking might trigger a full flush of the ring buffer. Yield
 			// will be more aggressive, and only flush the minimal size.
@@ -257,7 +424,12 @@ __ri void VU_Thread::WaitOnSize(s32 size, bool before_wrap)
 	}
 
 	if (wait_begin != 0)
+	{
 		EECycleRateSampler::EndVU1Wait(wait_begin);
+		if (WaitMap::Enabled())
+			WaitMap::Note(__builtin_return_address(0), nullptr,
+				static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitmap_t0).count()));
+	}
 }
 
 // ReserveSpace's answer without its calls, from the read position seen last

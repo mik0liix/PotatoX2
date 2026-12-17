@@ -204,9 +204,10 @@ std::vector<PmuCounters::Values> BenchJitSteady(const vu_capture::CaptureRecord&
 	const int idx = static_cast<int>(rec.vu_index);
 	const u32 cycles = rec.cycle_budget;
 
+	// Without a PMU (the qemu polygon) the iterations still run, with zero samples: the host's
+	// instruction counter (a qemu plugin) measures them instead.
 	PmuCounters::Group g;
-	if (!g.Open())
-		return samples;
+	const bool pmu = g.Open();
 
 	std::vector<u8> path1_buf;
 	gif_test_hooks::g_path1_sink = &path1_buf;
@@ -224,6 +225,19 @@ std::vector<PmuCounters::Values> BenchJitSteady(const vu_capture::CaptureRecord&
 		if (i > 0)
 			ReseedFromCapture(rec);
 		path1_buf.clear();
+		if (!pmu)
+		{
+#if defined(__aarch64__)
+			// The polygon's window counter (tools/q/plug/winsn.c) counts the run between these marks.
+			__asm__ volatile("hint #93" ::: "memory");
+#endif
+			RunJitFromSeeded(idx, cycles);
+#if defined(__aarch64__)
+			__asm__ volatile("hint #94" ::: "memory");
+#endif
+			samples.push_back({});
+			continue;
+		}
 		samples.push_back(g.Measure([&]() {
 			RunJitFromSeeded(idx, cycles);
 		}));

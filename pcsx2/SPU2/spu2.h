@@ -112,5 +112,6 @@ extern u64 lClocks;
 
 extern void CounterUpdate(u32 DMAICounter);
 extern void TimeUpdate(u64 cClocks);
+extern bool SPU2MayWait(u64 clock);
 extern void SPU2_FastWrite(u32 rmem, u16 value);
 

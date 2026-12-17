@@ -1250,7 +1250,10 @@ static void mVU_FTOIx(mP, const float* addr, microOpcode opEnum)
 			return;
 		const a64::VRegister& Fs = mVU.regAlloc->allocReg(_Fs_, _Ft_, _X_Y_Z_W, !((_Fs_ == _Ft_) && (_X_Y_Z_W == 0xf)));
 
-		if (addr)
+		// The fixed-point FCVTZS takes the scale itself (vuFixedPointBits): x * 2^fb is exact, its
+		// NaN and sign are the input's, and an overflow saturates as the RZ product (FLT_MAX) does.
+		const int fb = addr ? vuFixedPointBits(opEnum == opFTOI4 ? 1 : opEnum == opFTOI12 ? 2 : 3) : 0;
+		if (addr && !fb)
 		{
 			// Scale by fixed-point multiplier before conversion
 			armAsm->Ldr(RQSCRATCH3, mVUglobMem(addr));
@@ -1269,7 +1272,10 @@ static void mVU_FTOIx(mP, const float* addr, microOpcode opEnum)
 
 		// Convert float to signed int (truncating toward zero). Finite overflow
 		// and ±Inf saturate correctly here; NaN lanes become 0 and are fixed up.
-		armAsm->Fcvtzs(Fs.V4S(), Fs.V4S());
+		if (fb)
+			armAsm->Fcvtzs(Fs.V4S(), Fs.V4S(), fb);
+		else
+			armAsm->Fcvtzs(Fs.V4S(), Fs.V4S());
 
 		// Where notNan==0 (a NaN lane), replace the Fcvtzs 0 with the saturation
 		// value; non-NaN lanes keep the converted result. BIF: dst bit <- src bit
@@ -1301,10 +1307,15 @@ static void mVU_ITOFx(mP, const float* addr, microOpcode opEnum)
 			return;
 		const a64::VRegister& Fs = mVU.regAlloc->allocReg(_Fs_, _Ft_, _X_Y_Z_W, !((_Fs_ == _Ft_) && (_X_Y_Z_W == 0xf)));
 
-		// Convert signed int to float
-		armAsm->Scvtf(Fs.V4S(), Fs.V4S());
+		// Convert signed int to float; ITOF4/12/15 as one fixed-point SCVTF when on (vuFixedPointBits:
+		// the int rounded once and scaled by 2^-fb exactly, bit for bit SCVTF then the FMUL).
+		const int fb = addr ? vuFixedPointBits(opEnum == opITOF4 ? 1 : opEnum == opITOF12 ? 2 : 3) : 0;
+		if (fb)
+			armAsm->Scvtf(Fs.V4S(), Fs.V4S(), fb);
+		else
+			armAsm->Scvtf(Fs.V4S(), Fs.V4S());
 
-		if (addr)
+		if (addr && !fb)
 		{
 			// Scale by fixed-point divisor after conversion
 			armAsm->Ldr(RQSCRATCH3, mVUglobMem(addr));

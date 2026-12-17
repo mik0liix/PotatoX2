@@ -374,6 +374,7 @@ static const void* JITCompile = nullptr;
 static const void* EnterRecompiledCode = nullptr;
 static const void* DispatchBlockDiscard = nullptr;
 static const void* DispatchPageReset = nullptr;
+static const void* DispatchCutNoisy = nullptr; // a block cut that keeps being taken (recBlockCutExit): w0 its pc, w1 the block's
 static const void* UnmappedRecLUTPage = nullptr;
 static const void* RecErrorExit = nullptr;
 
@@ -727,6 +728,19 @@ static const void* _DynGen_DispatchBlockDiscard()
 	return retval;
 }
 
+static void recCutNoisy(u32 site, u32 startpc);
+static void recClear(u32 addr, u32 size);
+static const void* _DynGen_DispatchCutNoisy()
+{
+	u8* retval = armGetCurrentCodePointer();
+	armFlushEEClobberedPins(); // lazy-dirty seam: pairs with the reload below
+	armEmitCall((void*)recCutNoisy);
+	// See _DynGen_DispatchBlockDiscard.
+	armReloadEEClobberedPins();
+	armEmitJmp(DispatcherReg);
+	return retval;
+}
+
 static const void* _DynGen_DispatchPageReset()
 {
 	u8* retval = armGetCurrentCodePointer();
@@ -820,6 +834,7 @@ static void _DynGen_Dispatchers()
 	EnterRecompiledCode = _DynGen_EnterRecompiledCode();
 	DispatchBlockDiscard = _DynGen_DispatchBlockDiscard();
 	DispatchPageReset = _DynGen_DispatchPageReset();
+	DispatchCutNoisy = _DynGen_DispatchCutNoisy();
 	UnmappedRecLUTPage = _DynGen_UnmappedRecLUTPage();
 	RecErrorExit = _DynGen_RecErrorExit(); // must follow UnmappedRecLUTPage
 
@@ -2749,9 +2764,13 @@ struct SuperblockSideExit
 	u32 branchTo;
 	u32 dsPc;
 	bool needDs;
+	bool cut; // leaves between two ops, not at a branch (recBlockCutExit)
 	BranchCompileState state;
 };
-static thread_local SuperblockSideExit s_sideExits[kMaxContSites];
+static constexpr int kMaxCutExits = 8;
+static constexpr int kMaxSideExits = kMaxContSites + kMaxCutExits;
+static thread_local SuperblockSideExit s_sideExits[kMaxSideExits];
+static thread_local int s_numCutExits = 0;
 static thread_local int s_numSideExits = 0;
 
 bool recSuperblockIsContSite(u32 branch_pc)
@@ -2769,12 +2788,13 @@ bool recSuperblockIsContSite(u32 branch_pc)
 // delay slot here.
 a64::Label* recSuperblockAddSideExit(u32 branch_target, bool need_delay_slot)
 {
-	pxAssert(s_numSideExits < kMaxContSites);
+	pxAssert(s_numSideExits < kMaxSideExits);
 	SuperblockSideExit& x = s_sideExits[s_numSideExits++];
 	x.label = std::make_unique<a64::Label>();
 	x.branchTo = branch_target;
 	x.dsPc = pc;
 	x.needDs = need_delay_slot;
+	x.cut = false;
 	x.state.capture();
 #ifdef PCSX2_RECOMPILER_TESTS
 	s_curBlockContSites.push_back(pc - 4); // pc is the delay slot; the site is its branch
@@ -2782,11 +2802,88 @@ a64::Label* recSuperblockAddSideExit(u32 branch_target, bool need_delay_slot)
 	return x.label.get();
 }
 
+// How often the cut exits are taken, by a hash of their pc. One that is taken over and over is not
+// worth its test: every kCutNoisyTakes takes it reports, and when two reports come within a second
+// of guest time the VFs that hold an exponent-255 word there are left out of that pc's test from
+// then on, and the blocks over it are compiled again.
+static constexpr u32 kCutHash = 4096;
+static constexpr u32 kCutNoisyBit = 8; // reports at 1 << 8 takes
+static u32 s_cutTakes[kCutHash]; // the cold exits count here, on the EE thread
+static u64 s_cutReported[kCutHash];
+static std::atomic<u64> s_cutNoisy[kCutHash]; // bit vf (32 = ACC); read by the garland builders
+static std::atomic<u64> s_cutTested[kCutHash]; // the VFs tested where a block was cut
+static u32 recCutSlot(u32 guest_pc)
+{
+	const u32 w = guest_pc >> 2;
+	return (w ^ (w >> 12)) & (kCutHash - 1);
+}
+
+static void recCutNoisy(u32 site, u32 startpc)
+{
+	const u32 k = recCutSlot(site);
+	s_cutTakes[k] = 0;
+	const u64 now = cpuRegs.cycle, last = s_cutReported[k];
+	s_cutReported[k] = now;
+	if (last == 0 || now - last > PS2CLK)
+		return;
+	u64 bad = 0; // the exit wrote them all back
+	for (int vf = 1; vf <= 32; vf++)
+		for (const u32 w : (vf == 32 ? VU0.ACC : VU0.VF[vf]).UL)
+			if ((w & 0x7F800000) == 0x7F800000)
+				bad |= 1ull << vf;
+	s_cutNoisy[k].fetch_or(bad ? bad : ~0ull, std::memory_order_relaxed);
+	recClear(startpc, 1); // the block with the cut
+	recClear(site, 1);    // and the one it went on to, which would cut the new one short
+}
+
+u64 recBlockCutNoisy(u32 guest_pc)
+{
+	return s_cutNoisy[recCutSlot(guest_pc)].load(std::memory_order_relaxed);
+}
+
+u64 recBlockCutTested(u32 guest_pc)
+{
+	return s_cutTested[recCutSlot(guest_pc)].load(std::memory_order_relaxed);
+}
+
+// After everything is written back and charged; the linked B follows.
+static void recEmitCutCount(u32 site)
+{
+	armMoveAddressToReg(RSCRATCHADDR, &s_cutTakes[recCutSlot(site)]);
+	armAsm->Ldr(RWSCRATCH, a64::MemOperand(RSCRATCHADDR));
+	armAsm->Add(RWSCRATCH, RWSCRATCH, 1);
+	armAsm->Str(RWSCRATCH, a64::MemOperand(RSCRATCHADDR));
+	a64::Label go_on;
+	armAsm->Tbz(RWSCRATCH, kCutNoisyBit, &go_on);
+	armAsm->Mov(RWARG1, site);
+	armAsm->Mov(RWARG2, s_curStartPc);
+	armEmitJmp(DispatchCutNoisy);
+	armAsm->Bind(&go_on);
+}
+
+// The same for an exit between two ops: the block goes on at guest_pc, whose op is not charged yet.
+a64::Label* recBlockCutExit(u32 guest_pc, u64 tested)
+{
+	if (s_numCutExits >= kMaxCutExits)
+		return nullptr;
+	s_cutTested[recCutSlot(guest_pc)].fetch_or(tested, std::memory_order_relaxed);
+	s_numCutExits++;
+	pxAssert(s_numSideExits < kMaxSideExits);
+	SuperblockSideExit& x = s_sideExits[s_numSideExits++];
+	x.label = std::make_unique<a64::Label>();
+	x.branchTo = guest_pc;
+	x.dsPc = guest_pc;
+	x.needDs = false;
+	x.cut = true;
+	x.state.capture();
+	return x.label.get();
+}
+
 // SL-10: the in-block footprint of a side exit is one island — a single far B
 // (imm26, ±128MB reaches the cold arena) that the site's short-range
 // conditional (Tbz ±32KB / B.cond ±1MB) can target. Bound after the tail,
 // patched toward the outlined exit body once the cold session has emitted it.
-static thread_local u8* s_sideExitIslands[kMaxContSites];
+static thread_local u8* s_sideExitIslands[kMaxSideExits];
 
 // A conditional call-out outlined like a side exit: B.cond to a one-word island
 // after the tail, body in the cold arena at block end, B back to the site. The
@@ -2845,7 +2942,7 @@ static void recEmitSideExitIslands()
 // cycle-update / event-check factored into the shared SuperblockExitStub.
 // Falls back to SetBranchImm for its special-case shapes (resident back-edge,
 // WaitLoop FF), which never apply to a continuation side exit in practice.
-static void recEmitSideExitTail(u32 imm)
+static void recEmitSideExitTail(u32 imm, bool cut = false)
 {
 	recEeIssueChargeExit(imm);
 	if ((s_loopResident && !s_loopBackedgeEmitted && imm == s_loopTopPc) ||
@@ -2865,6 +2962,8 @@ static void recEmitSideExitTail(u32 imm)
 	armAsm->Mov(RWARG2, scaleblockcycles_clear(EeChargeForm::MovzImm16));
 	recEeNoteChargeSite(EeChargeSite::SuperblockExit);
 	armEmitCall(SuperblockExitStub);
+	if (cut)
+		recEmitCutCount(imm);
 
 	// RET lands here: the linked B (same patch protocol as SetBranchImm).
 	a64::SingleEmissionCheckScope guard(armAsm);
@@ -2895,10 +2994,11 @@ static void recEmitColdSideExits()
 {
 	const int n = s_numSideExits;
 	s_numSideExits = 0;
+	s_numCutExits = 0;
 	if (n == 0 && s_coldIslands.empty())
 		return;
 
-	const u8* coldStart[kMaxContSites];
+	const u8* coldStart[kMaxSideExits];
 
 	armSetAsmPtr(s_coldPtr, t_coldChunkEnd - s_coldPtr, &s_eeConstantPool);
 	armStartBlock();
@@ -2913,7 +3013,9 @@ static void recEmitColdSideExits()
 			pc = x.dsPc;
 			recompileNextInstruction(true, false);
 		}
-		recEmitSideExitTail(x.branchTo);
+		if (x.cut)
+			recEeIssueChargeCut(x.branchTo);
+		recEmitSideExitTail(x.branchTo, x.cut);
 		x.label.reset();
 	}
 	for (ColdIsland& x : s_coldIslands)
@@ -3598,6 +3700,8 @@ void recompileNextInstruction(bool delayslot, bool swapped_delay_slot)
 	// corrupt or be corrupted by the cache.
 	if (!cop2OpPreservesVfCache(R5900_INSN_CODE))
 		cop2VfCacheFlush();
+	else if (!delayslot && (R5900_INSN_CODE >> 26) == 022 && g_pCurInstInfo)
+		cop2PreOp(pc, s_nEndBlock, R5900_INSN_CODE, g_pCurInstInfo[1].info, pc == s_curStartPc);
 
 	if (!delayslot)
 	{
@@ -4593,6 +4697,12 @@ static void recResetRaw()
 	// COP2 macro-mode emitters read their clamp/mask constants from the pack
 	// ([RSTATE, #imm]) — (re)write them before any block compiles.
 	cop2RecWritePackConstants();
+	std::memset(s_cutTakes, 0, sizeof(s_cutTakes));
+	std::memset(s_cutReported, 0, sizeof(s_cutReported));
+	for (auto& b : s_cutNoisy)
+		b.store(0, std::memory_order_relaxed);
+	for (auto& b : s_cutTested)
+		b.store(0, std::memory_order_relaxed);
 
 	// recQFSRV reads this ramp as its TBL index base ([RSTATE, #imm]); rewrite
 	// it here for the same reason as cop2RecWritePackConstants above.
@@ -5522,7 +5632,9 @@ static void recScanBlock(const u32 startpc)
 		// garlandoff bit 2 (a test aid): blocks do not end at other blocks' starts, so the block
 		// layout depends on the start pcs alone, not on which blocks happen to exist already.
 		// A garland upgrade (t_scanWhole) runs past them too: it is the whole superblock its cut head was.
-		if (i != startpc && pblock->GetFnptr() != (uptr)JITCompile && !(recGarlandOff() & 2) && !t_scanWhole)
+		// A block that starts where a cut exit went on is a leftover of this one, not a place to end at.
+		if (i != startpc && pblock->GetFnptr() != (uptr)JITCompile && !(recGarlandOff() & 2) && !t_scanWhole &&
+			!recBlockCutTested(i))
 		{
 			s_nEndBlock = i;
 			break;
@@ -6222,6 +6334,7 @@ static void recRecompileBody(const u32 startpc)
 		// SL-03: sweep side-exit residue the same way (recEmitPendingSideExits
 		// drains the list on every completed compile).
 		s_numSideExits = 0;
+		s_numCutExits = 0;
 		s_coldIslands.clear();
 
 		// SL-1 candidacy: a resident self-loop is a block whose terminal branch

@@ -107,6 +107,10 @@ namespace Perf
 		static const std::string s_all_prefix = [] {
 			char value[PROP_VALUE_MAX] = {};
 			__system_property_get("debug.armsx2.jitcodeall", value);
+			// The qemu polygon has no property service: DEBUG_ARMSX2_JITCODEALL there.
+			if (!value[0])
+				if (const char* e = std::getenv("DEBUG_ARMSX2_JITCODEALL"))
+					return std::string(e);
 			return std::string(value);
 		}();
 		if (!s_all_prefix.empty() && std::strncmp(symbol, s_all_prefix.c_str(), s_all_prefix.size()) == 0)

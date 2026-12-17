@@ -1961,6 +1961,8 @@ private val BASE_EN: Map<String, String> = mapOf(
     "renderer.tvShader.label" to "CRT / TV Shader",
     "renderer.upscale.description" to "Internal resolution. Higher values are sharper but can expose game-specific bloom or alignment artifacts.",
     "renderer.upscale.label" to "Upscale",
+    "renderer.fifo.label" to "FIFO presentation",
+    "renderer.fifo.description" to "Shows every frame (FIFO) instead of only the newest (Mailbox). For phones faster than their screen; on slower phones it lowers the frame rate.",
     "renderer.vsync.description" to "Sync presentation to the display refresh: less tearing/smoother, slightly more latency. Restart the game to apply.",
     "savestate.autoLoadOnBoot" to "Auto-load last state on boot",
     "savestate.autoSaveInterval.description" to "Save automatically while you play, so a crash or a flat battery costs at most this much progress. It writes the same auto-save slot as the option above, so your numbered slots stay yours. Saving pauses the game for a moment, so a short interval is felt. 5 minutes is a good starting point.",

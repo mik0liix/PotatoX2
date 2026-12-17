@@ -17,7 +17,13 @@
 #include "SPU2/regs.h"
 #include "SPU2/spu2.h"
 
+#include "common/ARCADE.h"
 #include "common/Console.h"
+
+#include <cstdlib>
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 
 s16 spu2regs[0x010000 / sizeof(s16)];
 s16 _spu2mem[0x200000 / sizeof(s16)];
@@ -38,6 +44,7 @@ s32 (*ReverbDownsample)(V_Core& core, bool right);
 
 // Function pointer for multi-isa mixer 
 void (*spu2Mix)();
+void (*spu2MixBlock)(u32 samples);
 
 static bool psxmode = false;
 
@@ -314,6 +321,56 @@ __forceinline void CheckDMAProgress(int cid)
 static constexpr uint TickInterval = 768;
 static constexpr int SanityInterval = 4800;
 
+// Parts that can be switched off: debug.armsx2.spuoff / DEBUG_ARMSX2_SPUOFF.
+enum : u32
+{
+	SPU2_OFF_BLOCK_MIX = 1, // several samples in one go, voice by voice (spu2MixBlock)
+	SPU2_OFF_WAIT = 2, // letting samples wait while nobody can tell (SPU2MayWait)
+};
+
+static u32 SPU2Off()
+{
+	static const u32 off = [] {
+		u32 v = 0;
+		if (const char* e = std::getenv("DEBUG_ARMSX2_SPUOFF"); e && *e)
+			v = static_cast<u32>(std::atoi(e));
+#if defined(__ANDROID__)
+		char p[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.spuoff", p) > 0)
+			v = static_cast<u32>(std::atoi(p));
+#endif
+		return v;
+	}();
+	return off;
+}
+
+// The SPU2's own timer asks for a sample every TickInterval. Every access to the chip brings it up to date first (TimeUpdate),
+// so a sample that raises nothing can as well be made later, together with the ones after it. What a sample can raise: an
+// IRQ on an address, the end of a transfer, and, with auto-DMA running, the refill of an input buffer half, which happens
+// on the samples where the position is a multiple of 0x40 (0x80, or 0x40 in bypass mode: see ReadInput).
+bool SPU2MayWait(u64 clock)
+{
+	static constexpr u32 MAX_WAITING = 32;
+	const u32 waiting = static_cast<u32>(clock - lClocks);
+	if (waiting >= MAX_WAITING * TickInterval || (SPU2Off() & SPU2_OFF_WAIT))
+		return false;
+
+	bool adma = false;
+	for (const V_Core& core : Cores)
+	{
+		if (core.IRQEnable || core.DMAICounter > 0 || core.InputDataTransferred != 0)
+			return false;
+		adma |= core.InputDataLeft != 0 || (core.AutoDMACtrl & 3) != 0;
+	}
+	if (adma)
+	{
+		const u32 pos = OutPos & 0x3f;
+		if (pos == 0 || pos + waiting / TickInterval > 0x40)
+			return false;
+	}
+	return !psxmode && !Arcade::IsActive();
+}
+
 __forceinline void TimeUpdate(u64 cClocks)
 {
 	u32 dClocks = cClocks - lClocks;
@@ -340,10 +397,8 @@ __forceinline void TimeUpdate(u64 cClocks)
 	//Update Mixing Progress
 	while (dClocks >= TickInterval)
 	{
-		dClocks -= TickInterval;
-		lClocks += TickInterval;
-		Cycles++;
-
+		// Voices are started and stopped by register writes, and nothing writes one in here: only the first sample has any
+		// to start or stop.
 		for(int c = 0; c < 2; c++)
 		{
 			if (Cores[c].KeyOff)
@@ -359,7 +414,19 @@ __forceinline void TimeUpdate(u64 cClocks)
 			}
 		}
 
-		spu2Mix();
+		if (const u32 ticks = dClocks / TickInterval; ticks > 1 && !(SPU2Off() & SPU2_OFF_BLOCK_MIX))
+		{
+			dClocks -= ticks * TickInterval;
+			lClocks += ticks * TickInterval;
+			spu2MixBlock(ticks);
+		}
+		else
+		{
+			dClocks -= TickInterval;
+			lClocks += TickInterval;
+			Cycles++;
+			spu2Mix();
+		}
 	}
 
 	CheckDMAProgress(0);

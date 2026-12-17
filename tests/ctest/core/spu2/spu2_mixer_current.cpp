@@ -14,3 +14,18 @@ void CurrentSpu2Mix()
 {
 	isa_current::spu2Mix();
 }
+
+void CurrentSpu2MixBlock(u32 samples)
+{
+	// The block falls back to single samples through the pointer, which the core sets at reset.
+	isa_current::spu2MixBlock(samples);
+}
+
+bool CurrentSpu2BlockIsSelfContained(u32 samples)
+{
+#if defined(__aarch64__)
+	return isa_current::BlockIsSelfContained(samples);
+#else
+	return false;
+#endif
+}

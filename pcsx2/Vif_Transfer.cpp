@@ -21,7 +21,9 @@
 // 256 the express decoder (vif1Express), 512 a DMA chain walked on in one
 // event (vif1Interrupt, Vif1_Dma.cpp), 1024 its plain steps on a short path
 // (vif1ChainFast), 2048 the express decoder's unpack packet written in line
-// (VU_Thread::VifUnpackHeld).
+// (VU_Thread::VifUnpackHeld), 4096 the VU thread runs an unpack straight from
+// the queue through its own table of routines (RunUnpacks, MTVU.cpp), 8192 the unpack
+// routines widen V4-8, V4-16 and V2-16 rows several at a time (EmitWidenRows).
 #include <cstdio>
 #include <cstdlib>
 #ifdef __ANDROID__

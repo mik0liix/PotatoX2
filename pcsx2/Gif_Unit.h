@@ -520,6 +520,24 @@ struct Gif_Path
 		gifTag.isValid = false;
 	}
 
+	// MTVU: a whole packet, ending in EOP, whose tags the caller walked: copied and taken as processed,
+	// as CopyGSPacketData and ExecuteGSPacketMTVU leave it (its A+D writes are the caller's). False, with
+	// nothing done, when the buffer must be realigned or waited for, or holds a partial packet.
+	__fi bool AppendWholeGSPacketMTVU(const u8* pMem, u32 size)
+	{
+		const u32 at = curSize;
+		if (at + size > buffSize || at > buffLimit || curOffset != at) [[unlikely]]
+			return false;
+		const s32 readPos = static_cast<s32>(at - gsPack.size) - getReadAmount();
+		if (readPos < 0 && static_cast<s32>(buffLimit) + readPos <= static_cast<s32>(at + size)) [[unlikely]]
+			return false;
+		gsPack.size += size;
+		curSize = curOffset = at + size;
+		gifTag.isValid = false;
+		memcpy(&buffer[at], pMem, size);
+		return true;
+	}
+
 	// MTVU: Gets called after VU1 execution on MTVU thread
 	void FinishGSPacketMTVU()
 	{
