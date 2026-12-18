@@ -3828,9 +3828,10 @@ void recompileNextInstruction(bool delayslot, bool swapped_delay_slot)
 #else
 		constexpr bool forcedInterp = false;
 #endif
+		const bool interp = !shift_pair_second && (isBranchInDelaySlot || !opcode.recompile || forcedInterp);
 		if (shift_pair_second)
 			; // emitted with the first half
-		else if (isBranchInDelaySlot || !opcode.recompile || forcedInterp)
+		else if (interp)
 		{
 			if ((opcode.flags & IS_BRANCH) && !isBranchInDelaySlot)
 				recBranchCall(opcode.interpret);
@@ -3839,6 +3840,7 @@ void recompileNextInstruction(bool delayslot, bool swapped_delay_slot)
 		}
 		else
 			opcode.recompile();
+		recFmBaseAfterInsn(R5900_INSN_CODE, interp);
 	}
 
 	// SP misalignment check disabled: MMI/COP2 instructions legitimately use

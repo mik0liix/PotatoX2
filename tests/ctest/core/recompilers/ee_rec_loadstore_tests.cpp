@@ -15,6 +15,8 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+
 using namespace recompiler_tests;
 using namespace mips;
 
@@ -1443,4 +1445,112 @@ TEST(EeRecLoadStore, ConstCounterReadEventTestExitResumesAtNextPc)
 	// Shape: the counter read stayed on the const-paddr shortcut.
 	EXPECT_FALSE(vtlb_IsFaultingPC(RecompilerTestEnvironment::kProgramPc + 4))
 		<< "counter read degraded off the const-paddr shortcut";
+}
+
+// ===========================================================================
+//  Shared fastmem base: accesses of one block off the same unchanged base
+//  share one host register (RFASTMEMBASE + base, & ~15 for the 16-byte kind).
+//  The interpreter diff in Run() is the oracle; each test also checks the
+//  shared form was really compiled (g_fmBaseUses).
+// ===========================================================================
+
+extern std::atomic<u32> g_fmBaseUses;
+
+TEST(EeRecLoadStore, SharedBaseEveryWidthMatchesInterp)
+{
+	EeRecTestHarness h;
+	h.EnableCop1();
+	for (u32 i = 0; i < 0x1200; i += 4)
+		h.WriteU32(kScratch + i, 0x9E3779B9u * (i + 1));
+	h.WriteU32(0x140, 0xCAFEF00Du);
+	h.SetGpr64(reg::t0, kScratch + 0x24); // unpinned, not 16-aligned
+	h.SetGpr64(reg::a0, kScratch + 0x400); // pinned
+	h.TrackMemWindow(kScratch + 0x800, 0x100);
+	h.TrackMemWindow(0x100, 0x80);
+	const u32 before = g_fmBaseUses.load();
+	h.LoadProgram({
+		LW(reg::t1, 0x0, reg::t0),
+		LB(reg::t2, 0x3, reg::t0),       // ldur
+		LBU(reg::t3, 0x7FF, reg::t0),
+		LH(reg::t4, 0x6, reg::t0),
+		LHU(reg::t5, 0x1FE, reg::t0),
+		ee::LD(reg::t6, 0x1C, reg::t0),      // (t0 + 0x1C) is 8-aligned
+		ee::LWU(reg::t7, 0xFFC, reg::t0),
+		ee::LQ(reg::s2, 0x10, reg::t0),      // (t0 + 0x10) & ~15
+		ee::LQ(reg::s3, 0x40, reg::t0),
+		SW(reg::t1, 0x400, reg::a0),     // a0 base: kScratch + 0x800
+		SB(reg::t2, 0x405, reg::a0),
+		SH(reg::t4, 0x40A, reg::a0),
+		ee::SD(reg::t6, 0x410, reg::a0),
+		ee::SQ(reg::s2, 0x420, reg::a0),
+		ee::SQ(reg::s3, 0x430, reg::a0),
+		ee::LWC1(2, 0x8, reg::t0),
+		ee::SWC1(2, 0x440, reg::a0),
+		LW(reg::s4, 0x140, reg::zero),   // base $zero: RFASTMEMBASE itself
+		SW(reg::s4, 0x104, reg::zero),
+		ADDIU(reg::t0, reg::t0, 0x30),   // a new base value: the old one must go
+		LW(reg::s5, 0x0, reg::t0),
+		LW(reg::s6, 0x4, reg::t0),
+		ee::LQ(reg::s7, 0x0, reg::t0),
+		ee::LQ(reg::t8, 0x10, reg::t0),
+		LUI(reg::t9, 0x0002),            // a const base
+		LW(reg::v0, 0x40, reg::t9),
+		LW(reg::v1, 0x44, reg::t9),
+		LW(reg::t0, 0x8, reg::t0),       // writes its own base
+		ADDU(reg::a1, reg::t0, reg::t0),
+	});
+	h.Run();
+	EXPECT_GE(g_fmBaseUses.load() - before, 12u);
+}
+
+TEST(EeRecLoadStore, SharedBaseFaultRebuildsAddress)
+{
+	EeRecTestHarness h;
+	h.WriteU32(kScratch + 0, 0x00003000u);
+	h.SetGpr64(reg::a0, kScratch);
+	ResetMmioReg();
+	h.SetGpr64(reg::t3, kMmioReg); // MMIO page through a shared base → fault → thunk
+	h.SetGpr128(reg::t4, 0x1111'2222'3333'4444ull, 0x5555'6666'7777'8888ull);
+	vtlb_ClearLoadStoreInfo();
+	const u32 before = g_fmBaseUses.load();
+	h.LoadProgram({
+		LW(reg::t0, 0, reg::a0),
+		LW(reg::v1, 0x0, reg::t3),        // INTC_STAT
+		LW(reg::t1, 0x10, reg::t3),       // INTC_MASK: the offset is rebuilt from the access
+		SW(reg::zero, 0x0, reg::t3),
+		ADDU(reg::v0, reg::t0, reg::t0),
+		ee::PADDW(reg::t6, reg::t4, reg::t4),
+	});
+	h.Run();
+	h.ExpectGpr64(reg::v0, 0x6000ull);
+	EXPECT_GE(g_fmBaseUses.load() - before, 3u);
+	bool faulted = false;
+	for (u32 a = RecompilerTestEnvironment::kProgramPc; a < RecompilerTestEnvironment::kProgramPc + 0x20; a += 4)
+		faulted |= vtlb_IsFaultingPC(a);
+	EXPECT_TRUE(faulted) << "MMIO access off a shared base did not fault";
+}
+
+TEST(EeRecLoadStore, SharedBaseWrapLandsInGuard)
+{
+	// base + imm wraps the 32-bit guest space: the 64-bit host sum is in the
+	// guard past the window, the fault's thunk rebuilds the wrapped address.
+	EeRecTestHarness h;
+	h.WriteU32(0x8, 0x01234567u);
+	h.WriteU32(0xC, 0x89ABCDEFu);
+	h.WriteU32(0x20, 0x0BADBEEFu);
+	h.SetGpr64(reg::t0, 0xFFFFFFFFFFFFFFF8ull);
+	h.SetGpr64(reg::t5, 0xFFFFFFFFFFFFFFF4ull); // & ~15 = ...F0
+	h.TrackMemWindow(0x0, 0x40);
+	vtlb_ClearLoadStoreInfo();
+	const u32 before = g_fmBaseUses.load();
+	h.LoadProgram({
+		LW(reg::t1, 0x10, reg::t0), // guest 0x8
+		LW(reg::t2, 0x14, reg::t0), // guest 0xC
+		SW(reg::t1, 0x20, reg::t0), // guest 0x18
+		ee::LQ(reg::s0, 0x30, reg::t5), // guest 0x20
+		ee::SQ(reg::s0, 0x40, reg::t5), // guest 0x30
+	});
+	h.Run();
+	h.ExpectGpr64(reg::t1, 0x01234567ull);
+	EXPECT_GE(g_fmBaseUses.load() - before, 4u);
 }

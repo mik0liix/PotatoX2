@@ -98,7 +98,8 @@ enum arm64gprtype : u8
 	ARM64TYPE_VIREG = 3,     // VU integer register
 	ARM64TYPE_PCWRITEBACK = 4,
 	ARM64TYPE_PSX = 5,       // IOP GPR
-	ARM64TYPE_PSX_PCWRITEBACK = 6
+	ARM64TYPE_PSX_PCWRITEBACK = 6,
+	ARM64TYPE_FMBASE = 7     // RFASTMEMBASE + an EE GPR (reg = guest | 32 for the & ~15 form); no writeback
 };
 
 struct _arm64gprregs

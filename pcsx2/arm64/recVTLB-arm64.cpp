@@ -22,11 +22,94 @@
 #include "common/Assertions.h"
 #include "arm64/RecInsnCode.h" // compile-time decode reads the per-thread word (garland)
 
+#include <atomic>
+#include <cstdlib>
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
+
 extern void vu0Sync();
 
 namespace a64 = vixl::aarch64;
 
 using namespace vtlb_private;
+
+bool g_fmBaseTestOff = false; // test hook: the shared fastmem base off (eememoff 1)
+std::atomic<u32> g_fmBaseUses{0}; // test hook: accesses compiled off a shared base
+
+u32 eeMemOffBits()
+{
+	static const u32 s_bits = [] {
+		if (const char* e = std::getenv("DEBUG_ARMSX2_EEMEMOFF"))
+			return static_cast<u32>(std::strtoul(e, nullptr, 0));
+#if defined(__ANDROID__)
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.eememoff", v) > 0)
+			return static_cast<u32>(std::strtoul(v, nullptr, 0));
+#endif
+		return 0u;
+	}();
+	return s_bits;
+}
+
+// May the EE instruction `code` write GPR r? A superset: every instruction but the stores and
+// the branches may write its rt and rd fields, SPECIAL writes rd only (JALR included), and the
+// linking branches write $ra. No R5900 instruction writes its rs.
+static bool fmInsnMayWrite(u32 code, u32 r)
+{
+	const u32 op = code >> 26, rt = (code >> 16) & 31, rd = (code >> 11) & 31;
+	switch (op)
+	{
+		case 0x00: return r == rd;
+		case 0x01: return r == 31 && (rt & 0x1C) == 0x10; // BLTZAL/BGEZAL(L)
+		case 0x02: return false; // J
+		case 0x03: return r == 31; // JAL
+		case 0x04: case 0x05: case 0x06: case 0x07:
+		case 0x14: case 0x15: case 0x16: case 0x17: return false; // conditional branches
+		case 0x1F: // SQ
+		case 0x28: case 0x29: case 0x2A: case 0x2B: case 0x2C: case 0x2D: case 0x2E: case 0x2F:
+		case 0x39: case 0x3E: case 0x3F: return false; // stores, CACHE
+		default: return r == rt || r == rd;
+	}
+}
+
+// Bytes moved by an EE access the shared base can serve (0: none). LQ/SQ/LQC2/SQC2 are the
+// 16-byte, address & ~15 kind.
+static u32 fmAccessBytes(u32 code)
+{
+	switch (code >> 26)
+	{
+		case 0x20: case 0x24: case 0x28: return 1; // LB LBU SB
+		case 0x21: case 0x25: case 0x29: return 2; // LH LHU SH
+		case 0x23: case 0x27: case 0x2B: case 0x31: case 0x39: return 4; // LW LWU SW LWC1 SWC1
+		case 0x37: case 0x3F: return 8; // LD SD
+		case 0x1E: case 0x1F: case 0x36: case 0x3E: return 16; // LQ SQ LQC2 SQC2
+		default: return 0;
+	}
+}
+
+// Does [xB, #off] reach it in one instruction, inside the 64 KB guard? Never negative: below the
+// window there is no guard.
+static bool fmOffsetFits(u32 bytes, s32 off)
+{
+	if (off < 0 || off >= 0x10000)
+		return false;
+	if (bytes == 16)
+		return (off & 15) == 0; // scaled: up to 65520
+	if (off % static_cast<s32>(bytes) == 0 && off / static_cast<s32>(bytes) < 4096)
+		return true;
+	return off < 256; // ldur/stur
+}
+
+void recFmBaseAfterInsn(u32 code, bool all)
+{
+	for (int i = 0; i < NUM_ARM_GPR_REGS; i++)
+	{
+		if (arm64gprs[i].inuse && arm64gprs[i].type == ARM64TYPE_FMBASE &&
+			(all || fmInsnMayWrite(code, static_cast<u32>(arm64gprs[i].reg) & 31)))
+			_freeArm64GPRWithoutWriteback(i);
+	}
+}
 
 
 // =====================================================================================================
@@ -208,6 +291,36 @@ namespace Interp = R5900::Interpreter::OpcodeImpl;
 //  Fastmem helpers
 // =====================================================================================================
 
+// A fastmem address: [RFASTMEMBASE, w<reg>, UXTW] (the old shape), or with `based` [x<reg>, #off]
+// off a shared base (below). The backpatch record marks the based form with bit 7 of the address
+// register; the thunk (RecStubs.cpp) takes the offset from the access's own encoding.
+struct FmAddr
+{
+	u8 reg = 9;
+	bool based = false;
+	s32 off = 0;
+	FmAddr() = default;
+	FmAddr(int w) : reg(static_cast<u8>(w)) {}
+	static FmAddr Based(int x, s32 o)
+	{
+		FmAddr a;
+		a.reg = static_cast<u8>(x);
+		a.based = true;
+		a.off = o;
+		return a;
+	}
+};
+
+static a64::MemOperand fmMem(const FmAddr& a)
+{
+	return a.based ? a64::MemOperand(armXRegister(a.reg), a.off) : a64::MemOperand(RFASTMEMBASE, armWRegister(a.reg), a64::UXTW);
+}
+
+static u8 fmInfoReg(const FmAddr& a)
+{
+	return static_cast<u8>(a.based ? (0x80 | a.reg) : a.reg);
+}
+
 // Build bitmasks of currently allocated ARM64 GPR and NEON registers.
 // The backpatch thunk uses these to save/restore live registers around
 // the vtlb C call, preventing corruption of JIT register allocator state.
@@ -243,14 +356,14 @@ static void vtlbGetLiveRegisterMasks(u32& gpr_bitmask, u32& fpr_bitmask)
 // addr_wreg: W register index holding the 32-bit guest virtual address
 // dest_reg: register index where the result goes (W or X based on bits)
 // Result is in dest_reg after the load (or after backpatch thunk on fault).
-static void vtlbFastmemRead(int addr_wreg, int dest_reg, u32 bits, bool sign)
+static void vtlbFastmemRead(const FmAddr& addr, int dest_reg, u32 bits, bool sign)
 {
 	u32 gpr_bitmask, fpr_bitmask;
 	vtlbGetLiveRegisterMasks(gpr_bitmask, fpr_bitmask);
 
 	const u8* codeStart = armGetCurrentCodePointer();
 
-	a64::MemOperand mem(RFASTMEMBASE, armWRegister(addr_wreg), a64::UXTW);
+	const a64::MemOperand mem = fmMem(addr);
 	switch (bits)
 	{
 		case 8:
@@ -276,20 +389,21 @@ static void vtlbFastmemRead(int addr_wreg, int dest_reg, u32 bits, bool sign)
 			break;
 	}
 
+	pxAssertRel(armGetCurrentCodePointer() - codeStart == 4, "fastmem load is not one instruction");
 	recEeAddLoadStoreInfo((uptr)codeStart, 4, pc, gpr_bitmask, fpr_bitmask,
-		static_cast<u8>(addr_wreg), static_cast<u8>(dest_reg),
+		fmInfoReg(addr), static_cast<u8>(dest_reg),
 		static_cast<u8>(bits), sign, true, false);
 }
 
 // Emit a single fastmem store instruction and register backpatch info.
-static void vtlbFastmemWrite(int addr_wreg, int value_reg, u32 bits)
+static void vtlbFastmemWrite(const FmAddr& addr, int value_reg, u32 bits)
 {
 	u32 gpr_bitmask, fpr_bitmask;
 	vtlbGetLiveRegisterMasks(gpr_bitmask, fpr_bitmask);
 
 	const u8* codeStart = armGetCurrentCodePointer();
 
-	a64::MemOperand mem(RFASTMEMBASE, armWRegister(addr_wreg), a64::UXTW);
+	const a64::MemOperand mem = fmMem(addr);
 	switch (bits)
 	{
 		case 8:  armAsm->Strb(armWRegister(value_reg), mem); break;
@@ -298,8 +412,9 @@ static void vtlbFastmemWrite(int addr_wreg, int value_reg, u32 bits)
 		case 64: armAsm->Str(armXRegister(value_reg), mem);  break;
 	}
 
+	pxAssertRel(armGetCurrentCodePointer() - codeStart == 4, "fastmem store is not one instruction");
 	recEeAddLoadStoreInfo((uptr)codeStart, 4, pc, gpr_bitmask, fpr_bitmask,
-		static_cast<u8>(addr_wreg), static_cast<u8>(value_reg),
+		fmInfoReg(addr), static_cast<u8>(value_reg),
 		static_cast<u8>(bits), false, false, false);
 }
 
@@ -308,17 +423,17 @@ static void vtlbFastmemWrite(int addr_wreg, int value_reg, u32 bits)
 // iFlushCall'd so q0 is allocator-detached); GE-14 passes an allocated
 // NEONTYPE_GPRREG slot and the backpatch thunk lands the slow-path result
 // there. Mirrors x86 PCSX2's alloc-callback MOVAPS pattern (ix86-32/recVTLB.cpp).
-static void vtlbFastmemRead128(int addr_wreg, int dest_qreg)
+static void vtlbFastmemRead128(const FmAddr& addr, int dest_qreg)
 {
 	u32 gpr_bitmask, fpr_bitmask;
 	vtlbGetLiveRegisterMasks(gpr_bitmask, fpr_bitmask);
 
 	const u8* codeStart = armGetCurrentCodePointer();
-	armAsm->Ldr(a64::QRegister(dest_qreg),
-		a64::MemOperand(RFASTMEMBASE, armWRegister(addr_wreg), a64::UXTW));
+	armAsm->Ldr(a64::QRegister(dest_qreg), fmMem(addr));
 
+	pxAssertRel(armGetCurrentCodePointer() - codeStart == 4, "fastmem load is not one instruction");
 	recEeAddLoadStoreInfo((uptr)codeStart, 4, pc, gpr_bitmask, fpr_bitmask,
-		static_cast<u8>(addr_wreg), static_cast<u8>(dest_qreg),
+		fmInfoReg(addr), static_cast<u8>(dest_qreg),
 		/*size_in_bits*/ 128, /*is_signed*/ false, /*is_load*/ true, /*is_fpr*/ true);
 }
 
@@ -327,17 +442,17 @@ static void vtlbFastmemRead128(int addr_wreg, int dest_qreg)
 // dest-alloc-callback model. The backpatch thunk's is_fpr load tail already
 // lands the slow-path C-handler result with Fmov S<n>, w0, and its save-mask
 // logic skips the load dest (RecStubs.cpp).
-static void vtlbFastmemReadFPR32(int addr_wreg, int dest_neonreg)
+static void vtlbFastmemReadFPR32(const FmAddr& addr, int dest_neonreg)
 {
 	u32 gpr_bitmask, fpr_bitmask;
 	vtlbGetLiveRegisterMasks(gpr_bitmask, fpr_bitmask);
 
 	const u8* codeStart = armGetCurrentCodePointer();
-	armAsm->Ldr(a64::SRegister(dest_neonreg),
-		a64::MemOperand(RFASTMEMBASE, armWRegister(addr_wreg), a64::UXTW));
+	armAsm->Ldr(a64::SRegister(dest_neonreg), fmMem(addr));
 
+	pxAssertRel(armGetCurrentCodePointer() - codeStart == 4, "fastmem load is not one instruction");
 	recEeAddLoadStoreInfo((uptr)codeStart, 4, pc, gpr_bitmask, fpr_bitmask,
-		static_cast<u8>(addr_wreg), static_cast<u8>(dest_neonreg),
+		fmInfoReg(addr), static_cast<u8>(dest_neonreg),
 		/*size_in_bits*/ 32, /*is_signed*/ false, /*is_load*/ true, /*is_fpr*/ true);
 }
 
@@ -345,17 +460,17 @@ static void vtlbFastmemReadFPR32(int addr_wreg, int dest_neonreg)
 // src_qreg 0 = the legacy q0-temp shape (SQC2 — caller iFlushCall'd first);
 // GE-14 passes the allocator-resident source quad and the backpatch thunk's
 // slow path hands it to the C write handler.
-static void vtlbFastmemWrite128(int addr_wreg, int src_qreg)
+static void vtlbFastmemWrite128(const FmAddr& addr, int src_qreg)
 {
 	u32 gpr_bitmask, fpr_bitmask;
 	vtlbGetLiveRegisterMasks(gpr_bitmask, fpr_bitmask);
 
 	const u8* codeStart = armGetCurrentCodePointer();
-	armAsm->Str(a64::QRegister(src_qreg),
-		a64::MemOperand(RFASTMEMBASE, armWRegister(addr_wreg), a64::UXTW));
+	armAsm->Str(a64::QRegister(src_qreg), fmMem(addr));
 
+	pxAssertRel(armGetCurrentCodePointer() - codeStart == 4, "fastmem store is not one instruction");
 	recEeAddLoadStoreInfo((uptr)codeStart, 4, pc, gpr_bitmask, fpr_bitmask,
-		static_cast<u8>(addr_wreg), static_cast<u8>(src_qreg),
+		fmInfoReg(addr), static_cast<u8>(src_qreg),
 		/*size_in_bits*/ 128, /*is_signed*/ false, /*is_load*/ false, /*is_fpr*/ true);
 }
 
@@ -438,6 +553,86 @@ static void recStoreLoadResult(const a64::Register& result = a64::x0)
 		GPR_DEL_CONST(_Rt_);
 		_eeStoreGPRDestReg(_Rt_, result);
 	}
+}
+
+// =====================================================================================================
+//  Shared fastmem base
+// =====================================================================================================
+// Accesses of one block off the same unchanged base GPR share a host register holding
+// RFASTMEMBASE + base (base & ~15 for the 16-byte kind): [xB, #imm] instead of forming rs + imm in
+// w9 each time. Exact: imm is never negative and below 64 KB, so where the 32-bit guest sum would
+// wrap, the 64-bit host sum lands in the 64 KB guard after the window and faults; the backpatch
+// thunk then rebuilds the guest address as xB - RFASTMEMBASE + imm truncated to 32 bits, which is
+// the wrapped sum. The 16-byte kind needs imm % 16 == 0: then (rs + imm) & ~15 == (rs & ~15) + imm.
+// Base $zero needs no register (RFASTMEMBASE itself).
+// The base is an allocator entry (ARM64TYPE_FMBASE, reg = guest | 32 for the 16-byte kind, never
+// written back): seams, eviction and the branch/loop state snapshots treat it like any other entry,
+// and recFmBaseAfterInsn drops it after any instruction that may write its GPR. A new base is made
+// only when a later access in the block can use it (one more instruction otherwise).
+// eememoff bit 1 switches it off.
+static bool fmBaseReusedLater(u32 rs, bool quad)
+{
+	if (fmInsnMayWrite(R5900_INSN_CODE, rs))
+		return false; // this instruction rewrites it (LW rs, imm(rs))
+	const u32 end = recCurrentBlockEndPC();
+	u32 at = g_recompilingDelaySlot ? pc + 4 : pc;
+	for (int n = 0; n < 64 && at < end; n++, at += 4)
+	{
+		const u32 code = memRead32(at);
+		const u32 bytes = fmAccessBytes(code);
+		if (bytes && ((code >> 21) & 31) == rs && (bytes == 16) == quad &&
+			fmOffsetFits(bytes, static_cast<s16>(code & 0xFFFF)) && !vtlb_IsFaultingPC(at))
+			return true;
+		if (fmInsnMayWrite(code, rs))
+			return false;
+	}
+	return false;
+}
+
+// The current access (`bytes` wide) off a shared base, or false for the old shape.
+static bool recFmBaseAddr(u32 bytes, FmAddr& out)
+{
+	if ((eeMemOffBits() & 1) || g_fmBaseTestOff)
+		return false;
+	const u32 rs = _Rs_;
+	const s32 imm = _Imm_;
+	const bool quad = bytes == 16;
+	if (!fmOffsetFits(bytes, imm))
+		return false;
+	if (rs == 0)
+	{
+		out = FmAddr::Based(RFASTMEMBASE.GetCode(), imm);
+		return true;
+	}
+	const int key = static_cast<int>(rs) | (quad ? 32 : 0);
+	int r = _checkArm64GPR(ARM64TYPE_FMBASE, key, 0);
+	if (r < 0)
+	{
+		if (!fmBaseReusedLater(rs, quad))
+			return false;
+		r = _allocArm64GPR(ARM64TYPE_FMBASE, key, 0);
+		const a64::Register xb = armXRegister(r);
+		if (GPR_IS_CONST1(rs))
+		{
+			armAsm->Mov(xb.W(), g_cpuConstRegs[rs].UL[0] & (quad ? ~0xFu : ~0u));
+			armAsm->Add(xb, RFASTMEMBASE, a64::Operand(xb.W(), a64::UXTW));
+		}
+		else
+		{
+			// After the alloc: an eviction it made has written its value back first.
+			const a64::Register src = _eeGetGPRSourceReg(a64::w9, rs);
+			if (quad)
+			{
+				armAsm->And(a64::w9, src.W(), ~0xFu);
+				armAsm->Add(xb, RFASTMEMBASE, a64::Operand(a64::w9, a64::UXTW));
+			}
+			else
+				armAsm->Add(xb, RFASTMEMBASE, a64::Operand(src.W(), a64::UXTW));
+		}
+	}
+	out = FmAddr::Based(r, imm);
+	g_fmBaseUses.fetch_add(1, std::memory_order_relaxed);
+	return true;
 }
 
 // =====================================================================================================
@@ -598,7 +793,11 @@ static void recLoad(u32 bits, bool sign)
 	const bool useFastmem = CHECK_FASTMEM && !vtlb_IsFaultingPC(pc);
 
 	unsigned addr_reg = 9;
-	if (useFastmem)
+	FmAddr fa;
+	if (useFastmem && recFmBaseAddr(bits / 8, fa))
+	{
+	}
+	else if (useFastmem)
 	{
 		// GE-07: the fastmem path emits no C call, so the blanket
 		// iFlushCall eviction (which clipped FPU/MMI allocator residency at
@@ -688,7 +887,7 @@ static void recLoad(u32 bits, bool sign)
 		// load result. Freed before mask capture so the thunk skips it too.
 		if (!dpin && arm64gprs[0].inuse)
 			_freeArm64GPR(0);
-		vtlbFastmemRead(addr_reg, dpin ? static_cast<unsigned>(dpin->GetCode()) : 0, bits, sign);
+		vtlbFastmemRead(fa.based ? fa : FmAddr(addr_reg), dpin ? static_cast<unsigned>(dpin->GetCode()) : 0, bits, sign);
 		recStoreLoadResult(dpin ? *dpin : a64::Register(a64::x0));
 	}
 	else
@@ -793,7 +992,11 @@ static void recStore(u32 bits)
 			_flushEEreg(_Rs_, false);
 
 		unsigned addr_reg = 9;
-		if (GPR_IS_CONST1(_Rs_))
+		FmAddr fa;
+		if (recFmBaseAddr(bits / 8, fa))
+		{
+		}
+		else if (GPR_IS_CONST1(_Rs_))
 		{
 			armAsm->Mov(a64::w9, g_cpuConstRegs[_Rs_].UL[0] + _Imm_);
 		}
@@ -826,7 +1029,7 @@ static void recStore(u32 bits)
 			value_reg = static_cast<unsigned>(_eeGetGPRSourceReg(bits <= 32 ? a64::w10 : a64::x10, _Rt_).GetCode());
 		}
 
-		vtlbFastmemWrite(addr_reg, value_reg, bits);
+		vtlbFastmemWrite(fa.based ? fa : FmAddr(addr_reg), value_reg, bits);
 		return;
 	}
 
@@ -977,11 +1180,13 @@ void recLQ()
 		// Address BEFORE the dest alloc (rt may alias rs, and the MODE_WRITE
 		// alloc invalidates rt's prior GPR/const residency).
 		// w9 is immune to both: the alloc's evictions are NEON stores.
-		recComputeAddrMasked(~0xFu);
+		FmAddr fa;
+		if (!recFmBaseAddr(16, fa))
+			recComputeAddrMasked(~0xFu);
 
 		const int qd = _allocGPRtoNEONreg(_Rt_, MODE_WRITE);
 		_validateRegs();
-		vtlbFastmemRead128(9, qd);
+		vtlbFastmemRead128(fa, qd);
 		return;
 	}
 
@@ -1018,10 +1223,12 @@ void recSQ()
 	if (useFastmem)
 	{
 		// Address first (w9 is immune to the alloc emissions — see recLQ).
-		recComputeAddrMasked(~0xFu);
+		FmAddr fa;
+		if (!recFmBaseAddr(16, fa))
+			recComputeAddrMasked(~0xFu);
 		const int qs = _allocGPRtoNEONreg(_Rt_, MODE_READ);
 		_validateRegs();
-		vtlbFastmemWrite128(9, qs);
+		vtlbFastmemWrite128(fa, qs);
 		return;
 	}
 
@@ -1070,7 +1277,10 @@ void recLWC1()
 		// is-load-dest skip excludes it from the save set).
 		const int ftreg = _allocFPtoNEONreg(_Rt_, MODE_WRITE);
 		// The address after the alloc, read from wherever the base lives.
-		vtlbFastmemReadFPR32(recAddrOperand().GetCode(), ftreg);
+		FmAddr fa;
+		if (!recFmBaseAddr(4, fa))
+			fa = FmAddr(recAddrOperand().GetCode());
+		vtlbFastmemReadFPR32(fa, ftreg);
 		if (CHECK_FPU_FULL)
 		{
 			// The load lands the architectural word; on the double tier the
@@ -1117,7 +1327,10 @@ void recSWC1()
 	if (useFastmem)
 	{
 		// Address from wherever the base lives.
-		vtlbFastmemWrite(recAddrOperand().GetCode(), 10, 32);
+		FmAddr fa;
+		if (!recFmBaseAddr(4, fa))
+			fa = FmAddr(recAddrOperand().GetCode());
+		vtlbFastmemWrite(fa, 10, 32);
 	}
 	else
 	{
@@ -1717,16 +1930,18 @@ void recLQC2()
 	// before this emitter ran, and VF regs are never EE-allocator-tracked).
 	if (useFastmem)
 	{
-		recComputeAddrMasked(~0xFu);
+		FmAddr fa;
+		if (!recFmBaseAddr(16, fa))
+			recComputeAddrMasked(~0xFu);
 		if (_Rt_ && cop2WideCache())
 		{
 			// Straight into VF[rt]'s cache slot (dirty): no round trip through VU0 memory. The
-			// claim's eviction writeback only stores off x24 (w9 survives); a fault's thunk lands
-			// the slow-path quad in the slot and keeps the other occupied slots.
-			vtlbFastmemRead128(9, cop2VfCacheClaimForWrite(_Rt_));
+			// claim's eviction writeback only stores off x24 (w9 and a base survive); a fault's
+			// thunk lands the slow-path quad in the slot and keeps the other occupied slots.
+			vtlbFastmemRead128(fa, cop2VfCacheClaimForWrite(_Rt_));
 			return;
 		}
-		vtlbFastmemRead128(9, RQSCRATCH.GetCode());
+		vtlbFastmemRead128(fa, RQSCRATCH.GetCode());
 		if (_Rt_)
 			armAsm->Str(RQSCRATCH, armVU0Mem(&VU0.VF[_Rt_]));
 		return;
@@ -1756,7 +1971,9 @@ void recSQC2()
 	// flushed (dirty writebacks emitted) before this emitter ran.
 	if (useFastmem)
 	{
-		recComputeAddrMasked(~0xFu);
+		FmAddr fa;
+		if (!recFmBaseAddr(16, fa))
+			recComputeAddrMasked(~0xFu);
 		if (cop2WideCache())
 		{
 			// A cached VF is stored from its slot (its memory may be stale); otherwise memory is
@@ -1764,12 +1981,12 @@ void recSQC2()
 			const int slot_q = cop2VfCacheFind(_Rt_);
 			if (slot_q >= 0)
 			{
-				vtlbFastmemWrite128(9, slot_q);
+				vtlbFastmemWrite128(fa, slot_q);
 				return;
 			}
 		}
 		armAsm->Ldr(RQSCRATCH, armVU0Mem(&VU0.VF[_Rt_]));
-		vtlbFastmemWrite128(9, RQSCRATCH.GetCode());
+		vtlbFastmemWrite128(fa, RQSCRATCH.GetCode());
 		return;
 	}
 

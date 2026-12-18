@@ -87,6 +87,34 @@ void vtlb_DynBackpatchLoadStore(uptr code_address, u32 code_size, u32 guest_pc, 
 	// At this point, all host registers still have their original JIT values
 	// (STR only reads, doesn't modify the source register).
 
+	// A shared-base access ([xB, #off], recVTLB-arm64.cpp): the guest address is xB - RFASTMEMBASE
+	// + off truncated to 32 bits (a sum the 32-bit guest wraps lands in the guard). The offset is
+	// read back from the access itself: LDR/STR unsigned offset (scaled by the access size) or
+	// LDUR/STUR (signed 9 bits). From here on the address is in w9 like the old shape's.
+	if (address_register & 0x80)
+	{
+		const u32 insn = *reinterpret_cast<const u32*>(code_address);
+		const u32 base = (insn >> 5) & 31;
+		pxAssertRel(base == (address_register & 31u), "fastmem backpatch: base register mismatch");
+		s32 off;
+		if ((insn & 0x3B000000u) == 0x39000000u)
+		{
+			u32 scale = insn >> 30;
+			if (((insn >> 26) & 1) && ((insn >> 23) & 1))
+				scale = 4; // Q
+			off = static_cast<s32>(((insn >> 10) & 0xFFF) << scale);
+		}
+		else
+		{
+			pxAssertRel((insn & 0x3B200C00u) == 0x38000000u, "fastmem backpatch: unknown based access");
+			off = static_cast<s32>(insn << 11) >> 23;
+		}
+		armAsm->Sub(a64::x9, a64::XRegister(base), RFASTMEMBASE);
+		if (off != 0)
+			armAsm->Add(a64::w9, a64::w9, off);
+		address_register = 9;
+	}
+
 	// Flush cpuRegs.pc and cpuRegs.code for exception handling.
 	// The fastmem path skips iFlushCall, so these may be stale.
 	// If the vtlb handler reports a TLB miss or raises an exception,

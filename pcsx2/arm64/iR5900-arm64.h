@@ -945,6 +945,10 @@ Cop2VfCacheState cop2VfCacheGetState();               // fork-tail peek support
 void cop2VfCacheSetState(const Cop2VfCacheState&);
 // Ahead of a COP2 FMAC: the loaded VFs it and its followers read, tested once for exponent 255.
 void cop2PreOp(u32 at, u32 end, u32 code, u32 info, bool block_start);
+// Shared fastmem base (recVTLB-arm64.cpp): drop the bases an instruction may have rewritten
+// (all of them after an interpreter call).
+void recFmBaseAfterInsn(u32 code, bool all);
+u32 eeMemOffBits(); // debug.armsx2.eememoff / DEBUG_ARMSX2_EEMEMOFF: 1 = no shared fastmem base
 // A cold exit of the block being compiled that goes on at guest_pc, in front of the next op; null: no room.
 vixl::aarch64::Label* recBlockCutExit(u32 guest_pc, u64 tested);
 u64 recBlockCutTested(u32 guest_pc); // the VFs an exit to guest_pc tested
