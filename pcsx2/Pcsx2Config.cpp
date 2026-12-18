@@ -22,6 +22,9 @@
 #include "USB/USB.h"
 
 #include "fmt/format.h"
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 #ifdef _WIN32
 #include "common/RedtapeWindows.h"
 #include <KnownFolders.h>
@@ -822,6 +825,7 @@ Pcsx2Config::GSOptions::GSOptions()
 	HWMipmap = true;
 	HWAccurateAlphaTest = false;
 	HWAA1 = false;
+	HalfPrecisionColor = true;
 	UseDebugBlend = false;
 	HWROV = false;
 	HWROVLogging = false;
@@ -1004,6 +1008,7 @@ bool Pcsx2Config::GSOptions::IsRestartOption(const char* ini_key)
 		"DepthFeedbackMode",
 		"GSBackThreadMode",
 		"HWAA1",
+		"HalfPrecisionColor",
 		"ExclusiveFullscreenControl",
 	};
 
@@ -1034,6 +1039,7 @@ bool Pcsx2Config::GSOptions::RestartOptionsAreEqual(const GSOptions& right) cons
 		   OpEqu(DepthFeedbackMode) &&
 		   OpEqu(BackThread) &&
 		   OpEqu(HWAA1) &&
+		   OpEqu(HalfPrecisionColor) && // a shader-header macro: the device rebuilds its shaders
 		   OpEqu(ExclusiveFullscreenControl);
 }
 
@@ -1175,12 +1181,22 @@ void Pcsx2Config::GSOptions::LoadSave(SettingsWrapper& wrap)
 	SettingsWrapBitBoolEx(HWMipmap, "hw_mipmap");
 	SettingsWrapBitBool(HWAccurateAlphaTest);
 	SettingsWrapBitBool(HWAA1);
+	SettingsWrapBitBool(HalfPrecisionColor);
 	SettingsWrapBitBool(UseDebugBlend);
 	SettingsWrapBitBool(HWROV);
 	SettingsWrapBitBool(HWROVLogging);
 	SettingsWrapBitBool(HWROVBarriersVK);
 	SettingsWrapBitBool(CoalesceRenderPasses);
 	SettingsWrapIntEnumEx(AccurateBlendingUnit, "accurate_blending_unit");
+#ifdef __ANDROID__
+	// Measurement: debug.armsx2.blendlevel 0..5 overrides the blending accuracy (5 = every blend in the shader).
+	if (wrap.IsLoading())
+	{
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.blendlevel", v) > 0 && v[0] >= '0' && v[0] <= '5')
+			AccurateBlendingUnit = static_cast<AccBlendLevel>(v[0] - '0');
+	}
+#endif
 	SettingsWrapIntEnumEx(TextureFiltering, "filter");
 	SettingsWrapIntEnumEx(TexturePreloading, "texture_preloading");
 	{

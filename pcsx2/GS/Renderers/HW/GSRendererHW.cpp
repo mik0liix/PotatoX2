@@ -36,6 +36,74 @@
 using PS_ATST  = GSShader::PS_ATST;
 using PS_AFAIL = GSShader::PS_AFAIL;
 
+// Half-precision colour on whole texels (tfx.glsl PS_HALF_INT): on with the option; debug.armsx2.halfint 0 /
+// DEBUG_ARMSX2_HALFINT=0 switches it off (the texel and its filter back at 32 bits).
+static bool HalfFilt2()
+{
+	static const bool off = [] {
+		if (const char* e = std::getenv("DEBUG_ARMSX2_HALFFILT"))
+			return e[0] == '0';
+#ifdef __ANDROID__
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.halffilt", v) > 0 && v[0] == '0')
+			return true;
+#endif
+		return false;
+	}();
+	return !off;
+}
+
+// debug.armsx2.halfswb 0 / DEBUG_ARMSX2_HALFSWB=0: keep those blend modes on the hardware blender (colour 32-bit there);
+// 2: blend them in the shader at 32 bits too (the 32-bit reference for the 16-bit picture).
+static bool HalfSwBlend()
+{
+	static const int mode = [] {
+		if (const char* e = std::getenv("DEBUG_ARMSX2_HALFSWB"))
+			return e[0] - '0';
+#ifdef __ANDROID__
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.halfswb", v) > 0)
+			return v[0] - '0';
+#endif
+		return 0; // off: tfx.glsl HCOLB keeps those modes on the hardware blender with a 32-bit blend stage (cheaper)
+	}();
+	return mode == 2 || (mode != 0 && GSHWDrawConfig::s_half_color_aref);
+}
+
+// Measurement: debug.armsx2.halfswmask, which of HalfSwBlend's mode groups go to the shader (default all 31):
+// 1 blend mix, 2 colour-dest blend, 4 zero-to-one range, 8 multipass group, 16 BLEND_HW2/3.
+static int HalfSwMask()
+{
+	static const int mask = [] {
+		if (const char* e = std::getenv("DEBUG_ARMSX2_HALFSWMASK"))
+			return static_cast<int>(std::strtol(e, nullptr, 10));
+#ifdef __ANDROID__
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.halfswmask", v) > 0)
+			return static_cast<int>(std::strtol(v, nullptr, 10));
+#endif
+		return 31;
+	}();
+	return mask;
+}
+
+// Off by default (2026-12-18): the GS's integer filter is exact to the GS but not to the 32-bit picture and cost +16%
+// frag on the G52; without it 16-bit colour matched 32 bits to 0 px at equal speed. debug.armsx2.halfint 1 turns it on.
+static bool HalfIntTexels()
+{
+	static const int off = [] {
+		if (const char* e = std::getenv("DEBUG_ARMSX2_HALFINT"))
+			return e[0] == '1' ? 0 : 1;
+#ifdef __ANDROID__
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.halfint", v) > 0 && v[0] == '1')
+			return 0;
+#endif
+		return 1;
+	}();
+	return !off && GSHWDrawConfig::s_half_color_aref;
+}
+
 GSRendererHW::GSRendererHW()
 	: GSRenderer()
 {
@@ -9880,7 +9948,13 @@ void GSRendererHW::EmulateBlending(const GSDrawRows::AlphaRange& rt_alpha, DATEO
 			!blend_mix_factor_alpha_pass && !accumulation_without_dual_source) ||
 
 		// Force SW blending with barriers.
-		GSConfig.UseDebugBlend;
+		GSConfig.UseDebugBlend ||
+
+		// 16-bit colour: the hardware blend modes that hand the blender fractions (blend mix, the BLEND_HW 2..6
+		// rewrites) would need the colour at 32 bits; blended in the shader they are whole GS numbers, exact at 16.
+		(HalfSwBlend() && (((HalfSwMask() & 1) && blend_mix) || ((HalfSwMask() & 2) && (color_dest_blend || color_dest_blend2)) ||
+			((HalfSwMask() & 4) && blend_zero_to_one_range) || ((HalfSwMask() & 8) && blend_multipass_group) ||
+			((HalfSwMask() & 16) && (blend_flag & (BLEND_HW2 | BLEND_HW3)))));
 
 	if (force_sw_blending)
 	{
@@ -11119,8 +11193,12 @@ __ri void GSRendererHW::EmulateTextureSampler(const GSTextureCache::Target* rt, 
 
 	m_conf.ps.tcc = m_cached_ctx.TEX0.TCC;
 
-	m_conf.ps.ltf = bilinear && shader_emulated_sampler;
-	m_conf.ps.point_sampler = g_gs_device->Features().broken_point_sampler && GSConfig.GPUPaletteConversion && !target_region && (!bilinear || shader_emulated_sampler);
+	// Half-precision colour, whole numbers only: a bilinear draw on an 8-bit texture is filtered in the shader the
+	// GS's way (4-bit weights, integer lerp; tfx.glsl PS_HALF_INT), so no texel is ever fractional.
+	const bool half_ltf = HalfIntTexels() && bilinear && tex->m_texture->GetFormat() == GSTexture::Format::Color && !psm.depth;
+	const bool emu_sampler = shader_emulated_sampler || half_ltf;
+	m_conf.ps.ltf = bilinear && emu_sampler;
+	m_conf.ps.point_sampler = g_gs_device->Features().broken_point_sampler && GSConfig.GPUPaletteConversion && !target_region && (!bilinear || emu_sampler);
 
 	const int tw = static_cast<int>(1 << m_cached_ctx.TEX0.TW);
 	const int th = static_cast<int>(1 << m_cached_ctx.TEX0.TH);
@@ -11213,7 +11291,7 @@ __ri void GSRendererHW::EmulateTextureSampler(const GSTextureCache::Target* rt, 
 	// Only enable clamping in CLAMP mode. REGION_CLAMP will be done manually in the shader
 	m_conf.sampler.tau = (wms == CLAMP_REPEAT && !target_region);
 	m_conf.sampler.tav = (wmt == CLAMP_REPEAT && !target_region);
-	if (shader_emulated_sampler)
+	if (emu_sampler)
 	{
 		m_conf.sampler.biln = 0;
 		m_conf.ps.sw_aniso = 0;
@@ -11238,6 +11316,18 @@ __ri void GSRendererHW::EmulateTextureSampler(const GSTextureCache::Target* rt, 
 	// clamp to base level if we're not providing or generating mipmaps
 	// manual trilinear causes the chain to be uploaded, auto causes it to be generated
 	m_conf.sampler.lodclamp = !(trilinear_manual || trilinear_auto);
+
+	// Every texel the shader reads is a whole 8-bit value: an 8-bit texture, no hardware filter, no blend between
+	// mip levels (GS_MIN_FILTER 3 and 5), no depth read as colour. Then it is read at 16 bits, exactly.
+	m_conf.ps.half_int = HalfIntTexels() && tex->m_texture->GetFormat() == GSTexture::Format::Color && !m_conf.sampler.biln &&
+		m_conf.sampler.triln != 3 && m_conf.sampler.triln != 5 && !m_conf.ps.depth_fmt && !psm.depth;
+	// The 2-read filter (PS_HALF_LTF2): a plain 32-bit texture the hardware can blend along a row itself -- no palette,
+	// no AEM, no region clamp/repeat, no feedback read. Its sampler filters linearly; debug.armsx2.halffilt 0 keeps 4 reads.
+	m_conf.ps.half_ltf2 = m_conf.ps.half_int && m_conf.ps.ltf && HalfFilt2() && m_conf.ps.aem_fmt == 0 && m_conf.ps.pal_fmt == 0 &&
+		m_conf.ps.wms < 2 && m_conf.ps.wmt < 2 && !m_conf.ps.region_rect && !m_conf.ps.tex_is_fb && !m_conf.ps.shuffle &&
+		!m_conf.ps.channel;
+	if (m_conf.ps.half_ltf2)
+		m_conf.sampler.biln = 1;
 
 	// A sprite that minifies a GS-memory texture under a nearest sampler reads the texel its NATIVE
 	// pixel would have read, not the one its own device sample point lands on. The whole rule, the

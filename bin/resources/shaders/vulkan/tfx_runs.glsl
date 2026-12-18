@@ -25,6 +25,13 @@
 // Specialisation: each per-draw state the run holds one value of arrives as a compile-time constant RUN_C_<state>; only
 // the states that vary inside the run are read from the row.
 
+// Half-precision colour stays off here: whether a draw's colour is whole (flat, or made whole by the texture
+// at once) is known per row at run time, and 16 bits are exact only on whole numbers (tfx.glsl). The 16-bit
+// forms below are kept for a per-row split later; HCOL_ON 0 compiles the 32-bit ones.
+#define HCOL
+#define HCOL_ON 0
+#define HCOLV
+
 layout(std140, set = 0, binding = 0) uniform RunHeader
 {
 	vec2 VertexScale;
@@ -56,8 +63,8 @@ layout(location = 7) in uint a_fword; // the same FOG word: fog in its low byte,
 layout(location = 0) out VSOutput
 {
 	vec4 t;
-	vec4 c;
-	flat vec4 cf;
+	HCOLV vec4 c;
+	flat HCOLV vec4 cf;
 	flat uvec4 s0;
 	flat vec4 s1;
 } vsOut;
@@ -88,22 +95,36 @@ void main()
 
 #if defined(FRAGMENT_SHADER)
 
+#if defined(HALF_RTZ) && HALF_RTZ
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4468], 4463, 16); // see tfx.glsl
+#endif
+#if HCOL_ON && defined(HALF_RTZ) && HALF_RTZ
+HCOL vec4 trunc_fma(HCOL vec4 a, HCOL vec4 b, HCOL vec4 c) { return trunc(fma(a, b, c)); }
+HCOL vec3 trunc_fma(HCOL vec3 a, HCOL vec3 b, HCOL vec3 c) { return trunc(fma(a, b, c)); }
+HCOL float trunc_fma(HCOL float a, HCOL float b, HCOL float c) { return trunc(fma(a, b, c)); }
+#elif HCOL_ON
+// tfx.glsl's: the exact floor of a * b + c at 16 bits from the residual.
+HCOL vec4 trunc_fma(HCOL vec4 a, HCOL vec4 b, HCOL vec4 c) { HCOL vec4 r = trunc(fma(a, b, c)); return r + floor(fma(a, b, c - r)); }
+HCOL vec3 trunc_fma(HCOL vec3 a, HCOL vec3 b, HCOL vec3 c) { HCOL vec3 r = trunc(fma(a, b, c)); return r + floor(fma(a, b, c - r)); }
+HCOL float trunc_fma(HCOL float a, HCOL float b, HCOL float c) { HCOL float r = trunc(fma(a, b, c)); return r + floor(fma(a, b, c - r)); }
+#endif
+
 layout(set = 1, binding = 0) uniform sampler2D RunTextures[];
 
 layout(location = 0) in VSOutput
 {
 	vec4 t;
-	vec4 c;
-	flat vec4 cf;
+	HCOLV vec4 c;
+	flat HCOLV vec4 cf;
 	flat uvec4 s0;
 	flat vec4 s1;
 } vsIn;
 
 #if RUN_DUAL
-layout(location = 0, index = 0) out vec4 o_col0;
-layout(location = 0, index = 1) out vec4 o_col1;
+layout(location = 0, index = 0) out HCOL vec4 o_col0;
+layout(location = 0, index = 1) out HCOL vec4 o_col1;
 #else
-layout(location = 0) out vec4 o_col0;
+layout(location = 0) out HCOL vec4 o_col0;
 #endif
 
 #if RUN_ZFLOOR
@@ -238,18 +259,26 @@ void main()
 	vec2 st = vsIn.t.xy / vsIn.t.w;
 	vec2 uv = st * STScale;
 
-	vec4 T = vec4(0.0f);
+	HCOL vec4 T = vec4(0.0f);
 	if (tfx != 4u)
 	{
 		uint ti = s0.y;
 		uint lod_mode = S_LOD;
-		vec4 c;
+		HCOL vec4 c;
 		// The same three calls tfx.glsl's sample_c makes, on the draw's own texture and sampler. The row's values are
 		// the same across a quad (a quad never spans two primitives), so the hardware lod's implicit derivatives are
 		// the classic draw's even where the call sits under a branch on them.
 #ifdef RUN_FETCH
-		if ((ti & RUN_FETCH_ROW) != 0u)
-			c = run_filter(ti & 0xFFFFu, ti, uv);
+		// The hand filter's value has 16 fraction bits (Adreno only): its integer comes from it at 32 bits.
+		vec4 cfetch = vec4(0.0f);
+		const bool fetched = (ti & RUN_FETCH_ROW) != 0u;
+		if (fetched)
+		{
+			cfetch = run_filter(ti & 0xFFFFu, ti, uv);
+			if (S_RTASRC != 0u)
+				cfetch.a = cfetch.a * (128.5f / 255.0f);
+			cfetch = trunc(cfetch * 255.0f + 0.05f);
+		}
 		else
 #endif
 		if (lod_mode == 2u)
@@ -258,15 +287,29 @@ void main()
 			c = textureLod(RunTextures[nonuniformEXT(ti)], uv, min(s1.x - log2(abs(vsIn.t.w)) * s1.y, s1.w) - s1.z);
 		else
 			c = textureLod(RunTextures[nonuniformEXT(ti)], uv, 0);
+#if HCOL_ON
+		T = trunc(fma(c, vec4(255.0f), vec4(0.5f))); // tfx.glsl U8_OF4: exact
+		if (S_RTASRC != 0u)
+			T.a = trunc_fma(T.a, 0.50390625f, 0.0525f); // PS_RTA_SRC_CORRECTION, exact (tfx.glsl)
+#else
 		if (S_RTASRC != 0u)
 			c.a = c.a * (128.5f / 255.0f); // PS_RTA_SRC_CORRECTION
 		T = trunc(c * 255.0f + 0.05f);
+#endif
+#ifdef RUN_FETCH
+		if (fetched)
+			T = cfetch;
+#endif
 	}
 
 	// tfx()
-	vec4 Cv = (S_IIP != 0u) ? vsIn.c : vsIn.cf;
+	HCOL vec4 Cv = (S_IIP != 0u) ? vsIn.c : vsIn.cf;
+#if HCOL_ON
+	HCOL vec4 FxT = trunc_fma(Cv * (1.0f / 128.0f), T, vec4(0.0f));
+#else
 	vec4 FxT = trunc((Cv * T) / 128.0f);
-	vec4 C;
+#endif
+	HCOL vec4 C;
 	if (tfx == 0u)
 		C = FxT;
 	else if (tfx == 1u)
@@ -285,15 +328,26 @@ void main()
 	// fog()
 	if (S_FOG != 0u)
 	{
+#if HCOL_ON
+		HCOL vec3 F = vec3(float(fld(s0.z, 0, 8)), float(fld(s0.z, 8, 8)), float(fld(s0.z, 16, 8)));
+		float w = (vsIn.t.z * 255.0f) / 256.0f; // tfx.glsl fog(): head and tail at 16 bits
+		HCOL float wh = w;
+		HCOL float wl = w - wh;
+		HCOL vec3 d = C.rgb - F;
+		HCOL vec3 r = trunc(fma(d, vec3(wh), F));
+		HCOL vec3 e = fma(d, vec3(wh), F - r);
+		C.rgb = r + floor(fma(d, vec3(wl), e));
+#else
 		vec3 fog_color = vec3(float(fld(s0.z, 0, 8)), float(fld(s0.z, 8, 8)), float(fld(s0.z, 16, 8)));
 		C.rgb = trunc(mix(fog_color, C.rgb, (vsIn.t.z * 255.0f) / 256.0f));
+#endif
 	}
 
 	// atst(), alpha fail KEEP
 	uint atst = S_ATST;
 	if (atst != 0u)
 	{
-		float aref = uintBitsToFloat(s0.w);
+		HCOL float aref = uintBitsToFloat(s0.w); // on the 16-bit grid under HCOL (GSHWDrawConfig::HalfGridAref)
 		bool pass = true;
 		if (atst == 1u)
 			pass = (C.a <= aref);
@@ -307,21 +361,25 @@ void main()
 			discard;
 	}
 
-	vec4 alpha_blend = vec4(C.a / 128.0f);
+	HCOL vec4 alpha_blend = vec4(C.a / 128.0f);
 	uint way = S_WAY;
 
 	// ps_blend() for the family (A = Cs, B = 0, D = 0, BLEND_MIX), then ps_color_clamp_wrap()
 	if (way <= 1u)
 	{
-		float Cb = (way == 0u) ? alpha_blend.a : (float(fld(s0.z, 24, 8)) / 128.0f);
+		HCOL float Cb = (way == 0u) ? alpha_blend.a : (float(fld(s0.z, 24, 8)) / 128.0f);
 		C.rgb = (C.rgb * min(Cb, 1.0f)) - (124.0f / 256.0f);
 		C.rgb = clamp(C.rgb, vec3(0.0f), vec3(255.0f));
 	}
 	else if (way == 4u || way == 5u)
 	{
 		// BLEND_MIX 0: C unclamped, the product truncated (tfx.glsl's trunc((A - B) * C + D))
-		float Cb = (way == 4u) ? alpha_blend.a : (float(fld(s0.z, 24, 8)) / 128.0f);
+		HCOL float Cb = (way == 4u) ? alpha_blend.a : (float(fld(s0.z, 24, 8)) / 128.0f);
+#if HCOL_ON
+		C.rgb = clamp(trunc_fma(C.rgb, vec3(Cb), vec3(0.0f)), vec3(0.0f), vec3(255.0f));
+#else
 		C.rgb = clamp(trunc(C.rgb * Cb), vec3(0.0f), vec3(255.0f));
+#endif
 	}
 
 #if RUN_RTA_CORRECTION

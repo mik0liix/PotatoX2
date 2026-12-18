@@ -257,6 +257,7 @@ namespace GSRunsPolicy
 		m.rta_correction = 1;
 		m.zfloor = 1;
 		m.af_in_src1 = 1;
+		m.half_int = 1; // the run program reads its texels at 32 bits (tfx_runs.glsl): the same integers
 		return m;
 	}
 	/// Built once, at namespace scope, so a draw's check reads two words with no initialisation guard.

@@ -1,5 +1,9 @@
 #version 460 core
 #extension GL_EXT_samplerless_texture_functions : require
+#if defined(HALF_TYPES) && HALF_TYPES
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#endif
 
 // Based on CAS_Shader.glsl
 // Copyright(c) 2019 Advanced Micro Devices, Inc.All rights reserved.
@@ -32,6 +36,10 @@ layout(constant_id=0) const int sharpenOnly = 0;
 
 #define A_GPU 1
 #define A_GLSL 1
+// Half-precision colour (HALF_TYPES from the Vulkan backend): AMD's packed 16-bit path, two tiles per call.
+#if defined(HALF_TYPES) && HALF_TYPES
+#define A_HALF 1
+#endif
 
 #include "ffx_a.h"
 
@@ -43,6 +51,13 @@ AF3 CasLoad(ASU2 p)
 // Lets you transform input from the load into a linear color space between 0 and 1. See ffx_cas.h
 // In this case, our input is already linear and between 0 and 1
 void CasInput(inout AF1 r, inout AF1 g, inout AF1 b) {}
+#ifdef A_HALF
+AH3 CasLoadH(ASW2 p)
+{
+    return AH3(texelFetch(imgSrc, srcOffset + ivec2(p), 0).rgb);
+}
+void CasInputH(inout AH2 r, inout AH2 g, inout AH2 b) {}
+#endif
 
 #include "ffx_cas.h"
 
@@ -52,6 +67,20 @@ void main()
     // Do remapping of local xy in workgroup for a more PS-like swizzle pattern.
     AU2 gxy = ARmp8x8(gl_LocalInvocationID.x)+AU2(gl_WorkGroupID.x<<4u,gl_WorkGroupID.y<<4u);
 
+#ifdef A_HALF
+    // Packed: each call filters the 8x8 tile at gxy and the one 8 to its right.
+    AH4 c0, c1;
+    AH2 cR, cG, cB;
+    CasFilterH(cR, cG, cB, gxy, const0, const1, sharpenOnly != 0);
+    CasDepack(c0, c1, cR, cG, cB);
+    imageStore(imgDst, ASU2(gxy), AF4(c0));
+    imageStore(imgDst, ASU2(gxy) + ASU2(8, 0), AF4(c1));
+    gxy.y += 8u;
+    CasFilterH(cR, cG, cB, gxy, const0, const1, sharpenOnly != 0);
+    CasDepack(c0, c1, cR, cG, cB);
+    imageStore(imgDst, ASU2(gxy), AF4(c0));
+    imageStore(imgDst, ASU2(gxy) + ASU2(8, 0), AF4(c1));
+#else
     // Filter.
     AF4 c = vec4(0.0f);
     CasFilter(c.r, c.g, c.b, gxy, const0, const1, sharpenOnly != 0);
@@ -68,4 +97,5 @@ void main()
 
     CasFilter(c.r, c.g, c.b, gxy, const0, const1, sharpenOnly != 0);
     imageStore(imgDst, ASU2(gxy), c);
+#endif
 }

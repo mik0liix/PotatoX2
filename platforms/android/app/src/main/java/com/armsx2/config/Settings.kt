@@ -749,6 +749,8 @@ data class GraphicsSettings(
     // ---- EmuCore/GS — renderer accuracy / quality ----
     /** EmuCore/GS/hw_mipmap. */
     val hwMipmap: Boolean = true,
+    /** EmuCore/GS/HalfPrecisionColor: colour maths of the GS pixel shader at half precision (FP16). */
+    val halfPrecisionColor: Boolean = true,
     /** EmuCore/GS/accurate_blending_unit — AccBlendLevel:
      *  0 Min · 1 Basic · 2 Medium · 3 High · 4 Full · 5 Maximum. */
     val accurateBlendingUnit: Int = 1,
@@ -1626,6 +1628,7 @@ data class Settings(
             ),
             graphics = this.graphics.copy(
                 hwMipmap = boolAt("EmuCore/GS/hw_mipmap") ?: this.graphics.hwMipmap,
+                halfPrecisionColor = boolAt("EmuCore/GS/HalfPrecisionColor") ?: this.graphics.halfPrecisionColor,
                 accurateBlendingUnit = intAt("EmuCore/GS/accurate_blending_unit") ?: this.graphics.accurateBlendingUnit,
                 textureFiltering = intAt("EmuCore/GS/filter") ?: this.graphics.textureFiltering,
                 displayBilinear = intAt("EmuCore/GS/linear_present_mode") ?: this.graphics.displayBilinear,
@@ -1805,6 +1808,7 @@ data class Settings(
         put("EmuCore/GS", "FramerateNTSC", "float", output.framerateNtsc.toString())
         put("EmuCore/GS", "FrameratePAL", "float", output.frameratePal.toString())
         put("EmuCore/GS", "hw_mipmap", "bool", graphics.hwMipmap.toString())
+        put("EmuCore/GS", "HalfPrecisionColor", "bool", graphics.halfPrecisionColor.toString())
         put("EmuCore/GS", "accurate_blending_unit", "int", graphics.accurateBlendingUnit.toString())
         put("EmuCore/GS", "filter", "int", graphics.textureFiltering.toString())
         put("EmuCore/GS", "linear_present_mode", "int", graphics.displayBilinear.coerceIn(0, 2).toString())
@@ -2178,6 +2182,7 @@ data class Settings(
         put("vu1InlineDrainTestPipes", cpu.vu1InlineDrainTestPipes)
         put("vu1FmacInstanceRouting", cpu.vu1FmacInstanceRouting)
         put("hwMipmap", graphics.hwMipmap)
+        put("halfPrecisionColor", graphics.halfPrecisionColor)
         put("accurateBlendingUnit", graphics.accurateBlendingUnit)
         put("textureFiltering", graphics.textureFiltering)
         put("displayBilinear", graphics.displayBilinear)
@@ -2589,6 +2594,7 @@ data class Settings(
                 ),
                 graphics = GraphicsSettings(
                     hwMipmap = json.optBoolean("hwMipmap", def.graphics.hwMipmap),
+                    halfPrecisionColor = json.optBoolean("halfPrecisionColor", def.graphics.halfPrecisionColor),
                     accurateBlendingUnit = json.optInt("accurateBlendingUnit", def.graphics.accurateBlendingUnit),
                     textureFiltering = json.optInt("textureFiltering", def.graphics.textureFiltering),
                     displayBilinear = json.optInt("displayBilinear", def.graphics.displayBilinear),
@@ -2844,6 +2850,7 @@ data class Settings(
             if (current.cpu.vu1InlineDrainTestPipes != base.cpu.vu1InlineDrainTestPipes) j.put("vu1InlineDrainTestPipes", current.cpu.vu1InlineDrainTestPipes)
             if (current.cpu.vu1FmacInstanceRouting != base.cpu.vu1FmacInstanceRouting) j.put("vu1FmacInstanceRouting", current.cpu.vu1FmacInstanceRouting)
             if (current.graphics.hwMipmap            != base.graphics.hwMipmap)            j.put("hwMipmap", current.graphics.hwMipmap)
+            if (current.graphics.halfPrecisionColor  != base.graphics.halfPrecisionColor)  j.put("halfPrecisionColor", current.graphics.halfPrecisionColor)
             if (current.graphics.accurateBlendingUnit!= base.graphics.accurateBlendingUnit)j.put("accurateBlendingUnit", current.graphics.accurateBlendingUnit)
             if (current.graphics.textureFiltering    != base.graphics.textureFiltering)    j.put("textureFiltering", current.graphics.textureFiltering)
             if (current.graphics.displayBilinear     != base.graphics.displayBilinear)     j.put("displayBilinear", current.graphics.displayBilinear)
@@ -3194,6 +3201,7 @@ data class Settings(
             ),
             graphics = GraphicsSettings(
                 hwMipmap = if (overrides.has("hwMipmap")) overrides.getBoolean("hwMipmap") else base.graphics.hwMipmap,
+                halfPrecisionColor = if (overrides.has("halfPrecisionColor")) overrides.getBoolean("halfPrecisionColor") else base.graphics.halfPrecisionColor,
                 accurateBlendingUnit = if (overrides.has("accurateBlendingUnit")) overrides.getInt("accurateBlendingUnit") else base.graphics.accurateBlendingUnit,
                 textureFiltering = if (overrides.has("textureFiltering")) overrides.getInt("textureFiltering") else base.graphics.textureFiltering,
                 displayBilinear = if (overrides.has("displayBilinear")) overrides.getInt("displayBilinear") else base.graphics.displayBilinear,

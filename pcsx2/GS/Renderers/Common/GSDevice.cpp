@@ -26,6 +26,11 @@
 #include "imgui.h"
 
 #include <algorithm>
+#include <cstring>
+#include <string>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 #include <cmath>
 #include <ostream>
 #include <fstream>
@@ -535,7 +540,57 @@ static const std::map<std::string, const unsigned char*> s_baked_shaders = {
 };
 #endif
 
+static std::optional<std::string> ReadShaderSourceFile(const char* filename);
+
+// Measurement (debug.armsx2.halfoff / DEBUG_ARMSX2_HALFOFF, a bit mask): half-precision colour off in one
+// shader file only, to find which one moves the picture. 1 tfx, 2 convert, 4 present, 8 interlace,
+// 16 merge, 32 shadeboost, 64 imgui.
 std::optional<std::string> GSDevice::ReadShaderSource(const char* filename)
+{
+	std::optional<std::string> src = ReadShaderSourceFile(filename);
+	static const int mask = [] {
+		if (const char* e = std::getenv("DEBUG_ARMSX2_HALFOFF"))
+			return static_cast<int>(std::strtol(e, nullptr, 10));
+#ifdef __ANDROID__
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.halfoff", v) > 0)
+			return static_cast<int>(std::strtol(v, nullptr, 10));
+#endif
+		return 0;
+	}();
+	if (mask && src.has_value())
+	{
+		static const char* const names[] = {"tfx.glsl", "convert.glsl", "present.glsl", "interlace.glsl", "merge.glsl",
+			"shadeboost.glsl", "imgui.glsl"};
+		for (int i = 0; i < 7; i++)
+			if ((mask >> i) & 1 && std::strstr(filename, names[i]) && !std::strstr(filename, "tfx_runs"))
+				src->insert(0, "#undef HALF_COLOR\n#define HALF_COLOR 0\n");
+	}
+	// Measurement for convert.glsl: debug.armsx2.halfcvt is a mask of shader groups kept at 32 bits (see the groups
+	// there), debug.armsx2.halfcvtout 1 writes the 8-bit outputs at 16 bits under RTZ too.
+	if (src.has_value() && std::strstr(filename, "convert.glsl"))
+	{
+		auto prop = [](const char* env, const char* name) {
+			if (const char* e = std::getenv(env))
+				return static_cast<int>(std::strtol(e, nullptr, 10));
+#ifdef __ANDROID__
+			char v[PROP_VALUE_MAX] = {};
+			if (__system_property_get(name, v) > 0)
+				return static_cast<int>(std::strtol(v, nullptr, 10));
+#endif
+			return 0;
+		};
+		static const int cvt = prop("DEBUG_ARMSX2_HALFCVT", "debug.armsx2.halfcvt");
+		static const int cvtout = prop("DEBUG_ARMSX2_HALFCVTOUT", "debug.armsx2.halfcvtout");
+		if (cvt)
+			src->insert(0, "#define HALF_CVT_OFF " + std::to_string(cvt) + "\n");
+		if (cvtout)
+			src->insert(0, "#define HALF_CVT_RTZOUT 1\n");
+	}
+	return src;
+}
+
+static std::optional<std::string> ReadShaderSourceFile(const char* filename)
 {
 #ifdef ARMSX2_EMBEDDED_RESOURCES
 	// The built-in copy wins: it always matches the code that compiles it. A copy

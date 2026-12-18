@@ -89,6 +89,10 @@ public:
 		/// shaderFloat16, for LSFG's half-precision shaders. Unlike the two above it is asked for
 		/// only while GSConfig.LsfgFp16 is on, so nobody else's device changes.
 		bool vk_khr_shader_float16_int8 : 1;
+		/// VK_KHR_shader_float_controls with shaderRoundingModeRTZFloat16: the half-precision colour
+		/// option's exact 16-bit truncation (tfx.glsl HALF_RTZ). Asked for only while that option is on.
+		bool vk_khr_shader_float_controls : 1;
+		bool rtz_float16 : 1;
 		bool vk_ext_device_fault : 1;
 		/// VK_EXT_image_compression_control: an image can be created without framebuffer
 		/// compression. Requested on Adreno only; used by the Adreno 613's destination-alpha loop to
@@ -127,6 +131,7 @@ public:
 	__fi const VkPhysicalDeviceProperties& GetDeviceProperties() const { return m_device_properties; }
 	__fi const VkPhysicalDeviceDriverPropertiesKHR& GetDeviceDriverProperties() const { return m_device_driver_properties; }
 	__fi const OptionalExtensions& GetOptionalExtensions() const { return m_optional_extensions; }
+	__fi const VkPhysicalDeviceFeatures& GetDeviceFeatures() const { return m_device_features; }
 
 	/// Which memory the six stream rings are allocated from, decided once in CheckFeatures from the
 	/// device's memory-type table and the driver database. VKStreamBuffer::Create reads it; nothing

@@ -22,6 +22,10 @@
 
 #define A_GPU 1
 #define A_GLSL 1
+// Half-precision colour (HALF_TYPES from the Vulkan backend): AMD's 16-bit EASU and RCAS.
+#if defined(HALF_TYPES) && HALF_TYPES
+#define A_HALF 1
+#endif
 
 // FSR needs the 2021 revision of the portability header; ffx_a.h in this directory is the 2019 one
 // that ffx_cas.h and the Metal backend are patched against, and must not be used here.
@@ -43,11 +47,20 @@ layout(push_constant) uniform const_buffer
 layout(set=0, binding=0) uniform sampler2D imgSrc;
 layout(set=0, binding=1, rgba8) uniform writeonly image2D imgDst;
 
-#if FSR_PASS_EASU
+#if FSR_PASS_EASU && defined(A_HALF)
+    #define FSR_EASU_H 1
+    AH4 FsrEasuRH(AF2 p) { return AH4(textureGather(imgSrc, p, 0)); }
+    AH4 FsrEasuGH(AF2 p) { return AH4(textureGather(imgSrc, p, 1)); }
+    AH4 FsrEasuBH(AF2 p) { return AH4(textureGather(imgSrc, p, 2)); }
+#elif FSR_PASS_EASU
     #define FSR_EASU_F 1
     AF4 FsrEasuRF(AF2 p) { return textureGather(imgSrc, p, 0); }
     AF4 FsrEasuGF(AF2 p) { return textureGather(imgSrc, p, 1); }
     AF4 FsrEasuBF(AF2 p) { return textureGather(imgSrc, p, 2); }
+#elif defined(A_HALF)
+    #define FSR_RCAS_H 1
+    AH4 FsrRcasLoadH(ASW2 p) { return AH4(texelFetch(imgSrc, ASU2(p), 0)); }
+    void FsrRcasInputH(inout AH1 r, inout AH1 g, inout AH1 b) {}
 #else
     #define FSR_RCAS_F 1
     AF4 FsrRcasLoadF(ASU2 p) { return texelFetch(imgSrc, ASU2(p), 0); }
@@ -59,11 +72,20 @@ layout(set=0, binding=1, rgba8) uniform writeonly image2D imgDst;
 
 void CurrFilter(AU2 pos)
 {
-    AF3 c;
-#if FSR_PASS_EASU
-    FsrEasuF(c, pos, Const0, Const1, Const2, Const3);
+#if defined(A_HALF)
+    AH3 c;
+  #if FSR_PASS_EASU
+    FsrEasuH(c, pos, Const0, Const1, Const2, Const3);
+  #else
+    FsrRcasH(c.r, c.g, c.b, pos, Const0);
+  #endif
 #else
+    AF3 c;
+  #if FSR_PASS_EASU
+    FsrEasuF(c, pos, Const0, Const1, Const2, Const3);
+  #else
     FsrRcasF(c.r, c.g, c.b, pos, Const0);
+  #endif
 #endif
 
     // Sample.x selects AMD's gamma2 output path, which we never want - the host zeroes it. It is
@@ -71,7 +93,7 @@ void CurrFilter(AU2 pos)
     if (Sample.x == 1u)
         c *= c;
 
-    imageStore(imgDst, ASU2(pos), AF4(c, 1.0));
+    imageStore(imgDst, ASU2(pos), AF4(AF3(c), 1.0));
 }
 
 layout(local_size_x=64) in;

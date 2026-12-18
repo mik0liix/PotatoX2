@@ -1,6 +1,43 @@
 // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
 // SPDX-License-Identifier: GPL-3.0+
 
+// HALF_COLOR (GS option "half-precision colour"): the colour path -- the vertex colour, the
+// texel after it is made a whole 0..255 number, the modulate/fog/blend/dither/clamp arithmetic --
+// runs at mediump (RelaxedPrecision: FP16 on mobile GPUs). Coordinates, depth, the RT read and
+// every 16-bit-range colour (COLCLIP_HW, x65535) stay highp: there FP16 cannot hold the values.
+// HALF_COLOR 1: only the vertex colour crosses from the vertex to the pixel shader at half
+// precision (HCOLV: half the varying traffic); 2: the colour arithmetic too (HCOL).
+// Exact: every 16-bit step works on whole numbers 0..255 (checked for every input). HALF_GS 1 (default):
+// the GS's own whole numbers -- the Gouraud colour stored per pixel as a byte (floor), the fog factor
+// floored and Cf + floor((Cv - Cf) * F / 256), the bilinear filter with 4-bit weights (PS_HALF_INT) --
+// as the software renderer does (GSDrawScanline), so nothing is fractional. HALF_GS 0: the original's
+// fractions kept at 32 bits; a Gouraud colour that stays fractional to the output keeps the shader 32-bit.
+// PS_BLEND_HW 2..6 hand the blend unit fractions it multiplies with (Alpha * 128 / 255, Cs * Alpha, (A - 1) * 255):
+// those stay 32-bit as the output does (device 2026-12-18: 10k px of a frame 1-2 low under RTZ).
+#if defined(HALF_COLOR) && HALF_COLOR >= 2 && !(defined(PS_COLCLIP_HW) && PS_COLCLIP_HW) && \
+	!(defined(PS_IIP) && PS_IIP != 0 && !(defined(HALF_GS) && HALF_GS) && \
+		!(defined(PS_TFX) && (PS_TFX == 0 || PS_TFX == 1) && defined(PS_TCC) && PS_TCC == 1))
+	#define HCOL mediump
+	#define HCOL_ON 1
+#else
+	#define HCOL
+	#define HCOL_ON 0
+#endif
+// The blend stage's precision. PS_BLEND_HW 2..6 and blend mix hand the hardware blender fractions (Alpha * 128 / 255,
+// Cs * Alpha, (A - 1) * 255, +-124/256 near 255) that 16 bits cannot hold: there the colour after ps_color() -- the
+// blend maths, dither, clamp and the output -- runs at 32 bits, everything before it stays 16. Blending those in the
+// shader instead (HalfSwBlend) was exact too but cost up to +16% frag on the G52 (fp16cost 2026-12-18).
+#if HCOL_ON && ((defined(PS_BLEND_HW) && PS_BLEND_HW >= 2) || (defined(PS_BLEND_MIX) && PS_BLEND_MIX > 0))
+	#define HCOLB highp
+#else
+	#define HCOLB HCOL
+#endif
+#if defined(HALF_COLOR) && HALF_COLOR >= 1 && !(defined(HALF_VARY) && HALF_VARY == 0)
+	#define HCOLV mediump // the flat colour only (whole numbers); a Gouraud one stays 32-bit
+#else
+	#define HCOLV
+#endif
+
 //////////////////////////////////////////////////////////////////////
 // Vertex Shader
 //////////////////////////////////////////////////////////////////////
@@ -35,7 +72,7 @@ layout(location = 0) out VSOutput
 	#if VS_IIP != 0
 		vec4 c;
 	#else
-		flat vec4 c;
+		flat HCOLV vec4 c;
 	#endif
 
 	float inv_cov; // We use the inverse to make it simpler to interpolate.
@@ -543,6 +580,52 @@ void main()
 
 #ifdef FRAGMENT_SHADER
 
+#if defined(HALF_RTZ) && HALF_RTZ
+// 16-bit float arithmetic rounds toward zero (SPV_KHR_float_controls RoundingModeRTZ, width 16; the driver runs
+// the mediump colour maths at 16 bits). Then trunc(fma(a, b, c)) of the PS2's 8-bit colour values is exactly the
+// 32-bit result: the rounded sum never passes the integer below it, nor, for a negative sum, the one above.
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4468], 4463, 16);
+#endif
+
+#if (defined(HALF_COLOR) && HALF_COLOR >= 3) || (defined(HALF_RTZ) && HALF_RTZ && defined(HALF_COLOR) && HALF_COLOR >= 2)
+// Round-toward-zero 16-bit maths (HALF_RTZ): exact in one fused step. Level 3 without it: one off at times (measuring only).
+HCOL vec4 trunc_fma(HCOL vec4 a, HCOL vec4 b, HCOL vec4 c) { return trunc(fma(a, b, c)); }
+HCOL vec3 trunc_fma(HCOL vec3 a, HCOL vec3 b, HCOL vec3 c) { return trunc(fma(a, b, c)); }
+HCOL float trunc_fma(HCOL float a, HCOL float b, HCOL float c) { return trunc(fma(a, b, c)); }
+#elif defined(HALF_COLOR) && HALF_COLOR >= 2 && !(defined(PS_COLCLIP_HW) && PS_COLCLIP_HW)
+// floor(a * b + c) exactly as at 32 bits for the PS2's 8-bit colour values: the 16-bit sum may round across an
+// integer; fma(a, b, c - r) is the small residual, exact at 16 bits, and its floor moves r back onto the integer.
+// Equal to the 32-bit trunc for sums >= 0 and, after the 0..255 clamp, for negative ones (not for colclip wrap).
+HCOL vec4 trunc_fma(HCOL vec4 a, HCOL vec4 b, HCOL vec4 c)
+{
+	HCOL vec4 r = trunc(fma(a, b, c));
+	return r + floor(fma(a, b, c - r));
+}
+HCOL vec3 trunc_fma(HCOL vec3 a, HCOL vec3 b, HCOL vec3 c)
+{
+	HCOL vec3 r = trunc(fma(a, b, c));
+	return r + floor(fma(a, b, c - r));
+}
+HCOL float trunc_fma(HCOL float a, HCOL float b, HCOL float c)
+{
+	HCOL float r = trunc(fma(a, b, c));
+	return r + floor(fma(a, b, c - r));
+}
+#else
+vec4 trunc_fma(vec4 a, vec4 b, vec4 c) { return trunc(a * b + c); }
+vec3 trunc_fma(vec3 a, vec3 b, vec3 c) { return trunc(a * b + c); }
+float trunc_fma(float a, float b, float c) { return trunc(a * b + c); }
+#endif
+
+#if HCOL_ON
+// An 8-bit unorm channel read at 16 bits back to its integer 0..255: k/255 * 255 + 0.5 truncates to k exactly whether
+// the channel reached 16 bits rounded to nearest (the texture or tile unit) or toward zero (the shader's own conversion
+// under RTZ), and under either rounding of the fma: checked for all 256 in all four cases (any offset 0.125..0.875 is). The 16-bit forms below start from that integer: each constant and offset was
+// checked against the 32-bit expression for all 256 inputs, under both round-toward-zero and the exact floor.
+#define U8_OF(x) trunc(fma(x, 255.0f, 0.5f))
+#define U8_OF4(x) trunc(fma(x, vec4(255.0f), vec4(0.5f)))
+#endif
+
 #define FMT_32 0
 #define FMT_24 1
 #define FMT_16 2
@@ -713,18 +796,37 @@ layout(location = 0) in VSOutput
 	#if PS_IIP != 0
 		vec4 c;
 	#else
-		flat vec4 c;
+		flat HCOLV vec4 c;
 	#endif
 	float inv_cov; // We use the inverse to make it simpler to interpolate.
 	flat uint interior; // 1 for triangle interior; 0 for edge;
 } vsIn;
 
+// The output at 16 bits with HALF_OUT (default). Measured 2026-12-18 under RTZ (since off by default): a 16-bit
+// C / 255 rounded toward zero moved pixels by 1-3 under blending; HALF_OUT 0 keeps it 32-bit.
+// Under RTZ the 16-bit C / 255 is rounded down on its way out (device: 45k px of a frame lower by 1-3): 32-bit there.
+// Without hardware blending (PS_HALF_OUT_NB) the 16-bit output is fine under RTZ: malisx2 writes every 16-bit value as
+// the nearest byte (f16probe 2026-12-18), so a whole C / 255 lands on C; the 1-3 moves came from the blender.
+#ifndef PS_HALF_OUT_NB
+	#define PS_HALF_OUT_NB 0
+#endif
+#if HCOL_ON && defined(HALF_OUT) && HALF_OUT && (!(defined(HALF_RTZ) && HALF_RTZ) || PS_HALF_OUT_NB) && \
+	!(defined(PS_COLCLIP_HW) && PS_COLCLIP_HW) && PS_DATE != 1 && PS_DATE != 2
+	#define HOUT mediump
+	#define HOUT_P mediump
+#else
+	#define HOUT
+	// A 32-bit output fed to the blender: the 16-bit whole colour divided at 32 bits, so the blender gets the exact
+	// k / 255 (at 16 bits under RTZ it is a hair lower and the blender's rounding goes down on its .5 cases: device
+	// fp16ab7 2026-12-18, 10-17k px of a frame lower by 1-2).
+	#define HOUT_P highp
+#endif
 #if PS_RETURN_COLOR
 	#if !PS_NO_COLOR1
-		layout(location = 0, index = 0) out vec4 o_col0;
-		layout(location = 0, index = 1) out vec4 o_col1;
+		layout(location = 0, index = 0) out HOUT vec4 o_col0;
+		layout(location = 0, index = 1) out HOUT vec4 o_col1;
 	#elif !PS_NO_COLOR
-		layout(location = 0) out vec4 o_col0;
+		layout(location = 0) out HOUT vec4 o_col0;
 	#endif
 #elif PS_RETURN_COLOR_ROV
 	vec4 o_col0;
@@ -1095,7 +1197,7 @@ mat4 sample_4c(vec4 uv)
 
 uvec4 sample_4_index(vec4 uv)
 {
-	vec4 c;
+	HCOL vec4 c;
 
 	c.x = sample_c(uv.xy).a;
 	c.y = sample_c(uv.zy).a;
@@ -1104,7 +1206,9 @@ uvec4 sample_4_index(vec4 uv)
 
 	// Denormalize value
 
-#if PS_RTA_SRC_CORRECTION
+#if PS_RTA_SRC_CORRECTION && HCOL_ON
+	uvec4 i = uvec4(trunc_fma(U8_OF4(c), vec4(0.5029296875f), vec4(0.5045f))); // round(c * 128.25)
+#elif PS_RTA_SRC_CORRECTION
 	uvec4 i = uvec4(round(c * 128.25f));
 #else
 	uvec4 i = uvec4(c * 255.5f);
@@ -1357,12 +1461,132 @@ vec4 fetch_gXbY(ivec2 xy)
 	#endif
 }
 
-vec4 sample_color(vec2 st)
+#if HCOL_ON
+// floor(d * w) at 16 bits for d a whole -255..255 and w a sixteenth: the product rounded, then its residual
+// (exact at 16 bits) moves it onto the true floor (checked for every d and w, both roundings: halfint.py).
+HCOL vec4 floor_mul(HCOL vec4 d, HCOL float w)
+{
+	HCOL vec4 r = floor(d * w);
+	return r + floor(fma(d, vec4(w), -r));
+}
+HCOL vec3 floor_mul(HCOL vec3 d, HCOL float w)
+{
+	HCOL vec3 r = floor(d * w);
+	return r + floor(fma(d, vec3(w), -r));
+}
+// The GS's bilinear step (GSVector4i::lerp16_4): a + ((b - a) * f >> 4), f the 4-bit weight.
+HCOL vec4 lerp_gs(HCOL vec4 a, HCOL vec4 b, HCOL float w)
+{
+#if defined(HALF_RTZ) && HALF_RTZ
+	// One rounding toward zero of a value >= 0 never passes below an integer: its floor is exact (rtzlerp.py).
+	return floor(fma(b - a, vec4(w), a));
+#else
+	return a + floor_mul(b - a, w);
+#endif
+}
+#endif
+
+HCOL vec4 sample_color(vec2 st)
 {
 	#if PS_TCOFFSETHACK
 	st += TC_OffsetHack.xy;
 	#endif
 
+#if HCOL_ON && PS_HALF_INT
+	// Every texel is a whole 8-bit value (GSRendererHW HalfIntTexels): read at 16 bits and made the integer
+	// exactly (U8_OF4), and a bilinear draw is filtered here the way the GS does it, with 4-bit weights and an
+	// integer lerp. All at 16 bits, every step exact.
+	HCOL mat4 c;
+	HCOL vec2 w;
+
+	#if PS_LTF == 0 && PS_AEM_FMT == FMT_32 && PS_PAL_FMT == 0 && PS_REGION_RECT == 0 && PS_WMS < 2 && PS_WMT < 2
+	{
+		c[0] = sample_c(st);
+	}
+	#else
+	{
+		vec4 uv;
+		#if PS_LTF
+		{
+			uv = st.xyxy + HalfTexel;
+			vec2 dd = fract(st * WH.zw - 0.5f); // the same texel-space value the 2-read filter floors (one rounding path)
+			#if PS_FST == 0
+				dd = clamp(dd, vec2(0.0f), vec2(0.9999999f));
+			#endif
+			w = floor(dd * 16.0f) * (1.0f / 16.0f); // the GS's 4-bit fraction
+		}
+		#else
+			uv = st.xyxy;
+		#endif
+
+#if PS_LTF && PS_HALF_LTF2
+		// 2 reads: the hardware filter (linear sampler) blends each row's two texels at the 4-bit weight, sampled at
+		// the texel centre plus w.x so the row is exact; rows at their centres. a + (b - a) * f / 16 is a sixteenth-step
+		// value: its floor (+1/32 against the filter's rounding) is the GS's a + floor((b - a) * f / 16).
+		{
+			// Texel space once; 1 / size from HalfTexel (0.5 / size) instead of a divide.
+			vec2 inv = HalfTexel.zw * 2.0f;
+			vec2 p = st * WH.zw - 0.5f;
+			vec2 i = floor(p);
+			float x = (i.x + 0.5f + float(w.x)) * inv.x;
+			float y0 = (i.y + 0.5f) * inv.y;
+			vec4 r0 = sample_c(vec2(x, y0));
+			vec4 r1 = sample_c(vec2(x, y0 + inv.y));
+			c[0] = floor(fma(r0, vec4(255.0f), vec4(1.0f / 32.0f)));
+			c[2] = floor(fma(r1, vec4(255.0f), vec4(1.0f / 32.0f)));
+		}
+#else
+		uv = clamp_wrap_uv(uv);
+#if PS_PAL_FMT != 0
+		c = sample_4p(sample_4_index(uv));
+#else
+		c = sample_4c(uv);
+#endif
+#endif
+	}
+	#endif
+
+	#if PS_LTF && PS_HALF_LTF2
+		const uint taps = 0u; // already whole
+	#elif PS_LTF
+		const uint taps = 4u;
+	#else
+		const uint taps = 1u;
+	#endif
+	for (uint i = 0; i < taps; i++)
+	{
+		c[i] = U8_OF4(c[i]);
+		#if (PS_AEM_FMT == FMT_24)
+			c[i].a = (PS_AEM == 0 || any(notEqual(c[i].rgb, vec3(0.0f)))) ? U8_OF(TA.x) : 0.0f;
+		#elif (PS_AEM_FMT == FMT_16)
+			c[i].a = (c[i].a >= 127.5f) ? U8_OF(TA.y) : ((PS_AEM == 0 || any(bvec3(gpu_bitwise_and(ivec3(c[i].rgb), ivec3(0xF8))))) ? U8_OF(TA.x) : 0.0f);
+		#endif
+	}
+
+	#if PS_LTF && PS_HALF_LTF2 && defined(HALF_RTZ) && HALF_RTZ
+		// a + floor((b - a) * f / 16) in one rounding: the exact value is >= 0 and toward-zero rounding never passes
+		// below an integer, so its floor is the GS's (exact for every a, b, f).
+		HCOL vec4 t = floor(fma(c[2] - c[0], vec4(w.y), c[0]));
+	#elif PS_LTF && PS_HALF_LTF2
+		HCOL vec4 t = lerp_gs(c[0], c[2], w.y);
+	#elif PS_LTF
+		HCOL vec4 t = lerp_gs(lerp_gs(c[0], c[1], w.x), lerp_gs(c[2], c[3], w.x), w.y);
+	#else
+		HCOL vec4 t = c[0];
+	#endif
+	#if PS_AEM_FMT == FMT_32 && PS_PAL_FMT == 0 && PS_RTA_SRC_CORRECTION
+		t.a = trunc_fma(t.a, 0.50390625f, 0.0525f); // trunc(a * 128.5 / 255 + 0.05), exact (halfint.py)
+	#endif
+	#if PS_REPLACEMENT_ALPHA_SNAP
+		if (abs(t.a - 128.0f) <= 8.0f)
+			t.a = 128.0f;
+	#endif
+	return t;
+#else
+
+	// The texel and its filter at 32 bits, as the original: a filtered texel is fractional, and its
+	// integer, trunc(t * 255 + 0.05), needs the 32-bit value (16 bits keep 1/8 of a step near 255).
+	// The integer (0..255) is what is narrowed, exactly, on the return.
 	vec4 t;
 	mat4 c;
 	vec2 dd;
@@ -1430,14 +1654,27 @@ vec4 sample_color(vec2 st)
 		t.a = 128.0f;
 #endif
 	return t;
+#endif
 }
 
 #endif // NEEDS_TEX
 
-vec4 tfx(vec4 T, vec4 C)
+
+#if PS_IIP != 0 && !(HCOL_ON && HALF_GS)
+	#define CVTX // the Gouraud colour: 32-bit
+#else
+	#define CVTX HCOL
+#endif
+HCOL vec4 tfx(HCOL vec4 T, CVTX vec4 C)
 {
-	vec4 C_out;
+	HCOL vec4 C_out;
+#if HCOL_ON && PS_IIP != 0 && !HALF_GS
+	HCOL vec4 FxT = trunc((C * T) / 128.0f); // fractional C: at 32 bits, as the original; the result is whole
+#elif HCOL_ON
+	HCOL vec4 FxT = trunc_fma(C * (1.0f / 128.0f), T, vec4(0.0f));
+#else
 	vec4 FxT = trunc((C * T) / 128.0f);
+#endif
 
 #if (PS_TFX == 0)
 	C_out = FxT;
@@ -1465,25 +1702,32 @@ vec4 tfx(vec4 T, vec4 C)
 	return C_out;
 }
 
-bool atst(vec4 C)
+bool atst(HCOL vec4 C)
 {
+#if HCOL_ON
+	// At 16 bits; the CPU put AREF on the 16-bit grid (GSHWDrawConfig::HalfGridAref), so every outcome is the 32-bit one.
+	HCOL float a = C.a;
+	HCOL float aref = AREF;
+#else
 	float a = C.a;
+	float aref = AREF;
+#endif
 
 #if PS_ATST == PS_ATST_LEQUAL
 
-	return (a <= AREF);
+	return (a <= aref);
 
 #elif PS_ATST == PS_ATST_GEQUAL
 
-	return (a >= AREF);
+	return (a >= aref);
 
 #elif PS_ATST == PS_ATST_EQUAL
 
-	return (abs(a - AREF) <= 0.5f);
+	return (abs(a - aref) <= 0.5f);
 
 #elif PS_ATST == PS_ATST_NOTEQUAL
 
-	return (abs(a - AREF) >= 0.5f);
+	return (abs(a - aref) >= 0.5f);
 
 #else
 
@@ -1492,16 +1736,28 @@ bool atst(vec4 C)
 #endif
 }
 
-vec4 fog(vec4 c, float f)
+HCOL vec4 fog(HCOL vec4 c, float f)
 {
-	#if PS_FOG
-		c.rgb = trunc(mix(FogColor, c.rgb, (f * 255.0f) / 256.0f));
+	#if PS_FOG && HCOL_ON && HALF_GS
+		// The GS's fog: F floored, Cf + floor((Cv - Cf) * F / 256), at 16 bits (exact: halffog.py).
+		HCOL float F = trunc(f * 255.0f) * (1.0f / 256.0f);
+		HCOL vec3 Cf = FogColor;
+	#if defined(HALF_RTZ) && HALF_RTZ
+		c.rgb = floor(fma(c.rgb - Cf, vec3(F), Cf)); // >= 0, one toward-zero rounding: exact (as lerp_gs)
+	#else
+		c.rgb = Cf + floor_mul(c.rgb - Cf, F);
+	#endif
+	#elif PS_FOG
+		// At 32 bits, as the original: the fog factor is interpolated (fractional), and its mix needs the 32-bit
+		// value to truncate where the original does. The result is whole and goes back to 16 bits exactly.
+		vec3 cf = c.rgb;
+		c.rgb = trunc(mix(FogColor, cf, (f * 255.0f) / 256.0f));
 	#endif
 
 	return c;
 }
 
-vec4 ps_color()
+HCOL vec4 ps_color()
 {
 #if PS_FST == 0
 	vec2 st = vsIn.t.xy / vsIn.t.w;
@@ -1550,23 +1806,23 @@ vec4 ps_color()
 #endif
 
 #if !NEEDS_TEX
-	vec4 T = vec4(0.0f);
+	HCOL vec4 T = vec4(0.0f);
 #elif PS_CHANNEL_FETCH == 1
-	vec4 T = fetch_red(ivec2(gl_FragCoord.xy + ChannelShuffleOffset));
+	HCOL vec4 T = fetch_red(ivec2(gl_FragCoord.xy + ChannelShuffleOffset));
 #elif PS_CHANNEL_FETCH == 2
-	vec4 T = fetch_green(ivec2(gl_FragCoord.xy + ChannelShuffleOffset));
+	HCOL vec4 T = fetch_green(ivec2(gl_FragCoord.xy + ChannelShuffleOffset));
 #elif PS_CHANNEL_FETCH == 3
-	vec4 T = fetch_blue(ivec2(gl_FragCoord.xy + ChannelShuffleOffset));
+	HCOL vec4 T = fetch_blue(ivec2(gl_FragCoord.xy + ChannelShuffleOffset));
 #elif PS_CHANNEL_FETCH == 4
-	vec4 T = fetch_alpha(ivec2(gl_FragCoord.xy + ChannelShuffleOffset));
+	HCOL vec4 T = fetch_alpha(ivec2(gl_FragCoord.xy + ChannelShuffleOffset));
 #elif PS_CHANNEL_FETCH == 5
-	vec4 T = fetch_rgb(ivec2(gl_FragCoord.xy + ChannelShuffleOffset));
+	HCOL vec4 T = fetch_rgb(ivec2(gl_FragCoord.xy + ChannelShuffleOffset));
 #elif PS_CHANNEL_FETCH == 6
-	vec4 T = fetch_gXbY(ivec2(gl_FragCoord.xy + ChannelShuffleOffset));
+	HCOL vec4 T = fetch_gXbY(ivec2(gl_FragCoord.xy + ChannelShuffleOffset));
 #elif PS_DEPTH_FMT > 0
 	vec4 T = sample_depth(st_int, ivec2(gl_FragCoord.xy));
 #else
-	vec4 T = sample_color(st);
+	HCOL vec4 T = sample_color(st);
 #endif
 
 	#if PS_SHUFFLE && !PS_READ16_SRC && !PS_SHUFFLE_SAME && !(PS_PROCESS_BA == SHUFFLE_READWRITE && PS_PROCESS_RG == SHUFFLE_READWRITE)
@@ -1586,7 +1842,11 @@ vec4 ps_color()
 		T.a = ((T.a >= 127.5f) ? TA.y : ((PS_AEM == 0 || any(bvec3(gpu_bitwise_and(ivec3(T.rgb), ivec3(0xF8))))) ? TA.x : 0.0f)) * 255.0f;
 	#endif
 
-	vec4 C = tfx(T, vsIn.c);
+#if HCOL_ON && HALF_GS && PS_IIP != 0
+	HCOL vec4 C = tfx(T, trunc(max(vsIn.c, vec4(0.0f)))); // the GS stores the Gouraud colour per pixel as a byte
+#else
+	HCOL vec4 C = tfx(T, vsIn.c);
+#endif
 
 	C = fog(C, vsIn.t.z);
 
@@ -1611,11 +1871,19 @@ uvec4 quantize_color(vec4 C)
 void ps_fbmask(inout vec4 C)
 {
 	#if PS_FBMASK
+	#if HCOL_ON
+		HCOL vec4 RT = sample_from_rt();
+		RT = U8_OF4(RT);
+		#if PS_RTA_CORRECTION
+		RT.a = trunc_fma(RT.a, 0.501953125f, 0.5f); // round(a * 128)
+		#endif
+	#else
 		float multi_rgb = PS_COLCLIP_HW != 0 ? 65535.0f : 255.0f;
 		float multi_a = PS_RTA_CORRECTION != 0 ? 128.0f : 255.0f;
 		vec4 RT = sample_from_rt();
 		RT.rgb = trunc(RT.rgb * multi_rgb + 0.1f);
 		RT.a = round(RT.a * multi_a);
+	#endif
 		C = vec4(gpu_bitwise_and(quantize_color(C), ~FbMask) | gpu_bitwise_and(uvec4(RT), FbMask));
 	#elif PS_QUANTIZE_COLOR || PS_SUBSTITUTE_ALPHA
 		uvec4 Cq = quantize_color(C);
@@ -1626,7 +1894,7 @@ void ps_fbmask(inout vec4 C)
 	#endif
 }
 
-void ps_dither(inout vec3 C, float As)
+void ps_dither(inout HCOLB vec3 C, float As)
 {
 	#if PS_DITHER > 0 && PS_DITHER < 3
 		ivec2 fpos;
@@ -1671,7 +1939,7 @@ void ps_dither(inout vec3 C, float As)
 	#endif
 }
 
-void ps_color_clamp_wrap(inout vec3 C)
+void ps_color_clamp_wrap(inout HCOLB vec3 C)
 {
 	// When dithering the bottom 3 bits become meaningless and cause lines in the picture
 	// so we need to limit the color depth on dithered items
@@ -1695,7 +1963,11 @@ void ps_color_clamp_wrap(inout vec3 C)
 	// GPU: Color = 1/255, Alpha = 255/255 * 255/128 => output 1.9921875
 #if PS_DST_FMT == FMT_16 && PS_DITHER != 3 && (PS_BLEND_MIX == 0 || PS_DITHER > 0)
 	// In 16 bits format, only 5 bits of colors are used. It impacts shadows computation of Castlevania
+	#if HCOL_ON && PS_COLCLIP == 0
+	C = 8.0f * floor(C * 0.125f); // C clamped to 0..255 above: the same as & 0xF8, without leaving 16-bit floats
+	#else
 	C = vec3(gpu_bitwise_and(ivec3(C), ivec3(0xF8)));
+	#endif
 #elif PS_COLCLIP == 1 || PS_COLCLIP_HW == 1
 	C = vec3(gpu_bitwise_and(ivec3(C), ivec3(0xFF)));
 #endif
@@ -1705,7 +1977,7 @@ void ps_color_clamp_wrap(inout vec3 C)
 #endif
 }
 
-void ps_blend(inout vec4 Color, inout vec4 As_rgba)
+void ps_blend(inout HCOLB vec4 Color, inout HCOLB vec4 As_rgba)
 {
 	float As = As_rgba.a;
 
@@ -1725,6 +1997,13 @@ void ps_blend(inout vec4 Color, inout vec4 As_rgba)
 		#endif
 
 		#if SW_BLEND_NEEDS_RT
+		#if HCOL_ON
+			HCOLB vec4 RT = sample_from_rt();
+			RT = U8_OF4(RT);
+			#if PS_RTA_CORRECTION
+			RT.a = trunc_fma(RT.a, 0.501953125f, 0.1015f); // trunc(a * 128 + 0.1)
+			#endif
+		#else
 			vec4 RT = sample_from_rt();
 			#if PS_COLCLIP_HW
 				float color_multi = 65535.0f;
@@ -1738,6 +2017,7 @@ void ps_blend(inout vec4 Color, inout vec4 As_rgba)
 			#endif
 			RT.rgb = trunc(RT.rgb * color_multi + 0.1f);
 			RT.a = trunc(RT.a * alpha_multi + 0.1f);
+		#endif
 		#else
 			// Not used, but we define it to make the selection below simpler.
 			vec4 RT = vec4(0.0f);
@@ -1758,45 +2038,45 @@ void ps_blend(inout vec4 Color, inout vec4 As_rgba)
 			#endif
 		#endif
 
-		float Ad = RT.a / 128.0f;
-		vec3 Cd = RT.rgb;
-		vec3 Cs = Color.rgb;
+		HCOLB float Ad = RT.a / 128.0f;
+		HCOLB vec3 Cd = RT.rgb;
+		HCOLB vec3 Cs = Color.rgb;
 
 		#if PS_BLEND_A == 0
-			vec3 A = Cs;
+			HCOLB vec3 A = Cs;
 		#elif PS_BLEND_A == 1
-			vec3 A = Cd;
+			HCOLB vec3 A = Cd;
 		#else
-			vec3 A = vec3(0.0f);
+			HCOLB vec3 A = vec3(0.0f);
 		#endif
 
 		#if PS_BLEND_B == 0
-			vec3 B = Cs;
+			HCOLB vec3 B = Cs;
 		#elif PS_BLEND_B == 1
-			vec3 B = Cd;
+			HCOLB vec3 B = Cd;
 		#else
-			vec3 B = vec3(0.0f);
+			HCOLB vec3 B = vec3(0.0f);
 		#endif
 
 		#if PS_BLEND_C == 0
-			float C = As;
+			HCOLB float C = As;
 		#elif PS_BLEND_C == 1
-			float C = Ad;
+			HCOLB float C = Ad;
 		#else
-			float C = Af;
+			HCOLB float C = Af;
 		#endif
 
 		#if PS_BLEND_D == 0
-			vec3 D = Cs;
+			HCOLB vec3 D = Cs;
 		#elif PS_BLEND_D == 1
-			vec3 D = Cd;
+			HCOLB vec3 D = Cd;
 		#else
-			vec3 D = vec3(0.0f);
+			HCOLB vec3 D = vec3(0.0f);
 		#endif
 
 		// As/Af clamp alpha for Blend mix
 		// We shouldn't clamp blend mix with blend hw 1 as we want alpha higher
-		float C_clamped = C;
+		HCOLB float C_clamped = C;
 		#if PS_BLEND_MIX > 0 && PS_BLEND_HW != 1 && PS_BLEND_HW != 2
 			C_clamped = min(C_clamped, 1.0f);
 		#endif
@@ -1815,7 +2095,11 @@ void ps_blend(inout vec4 Color, inout vec4 As_rgba)
 		#elif PS_BLEND_MIX == 1
 			Color.rgb = ((A - B) * C_clamped + D) - (124.0f/256.0f);
 		#else
-			Color.rgb = trunc((A - B) * C + D);
+		#if PS_COLCLIP == 1
+			Color.rgb = trunc((vec3(A) - vec3(B)) * float(C) + vec3(D)); // wrap keeps negative sums: 32-bit trunc
+		#else
+			Color.rgb = trunc_fma(A - B, vec3(C), D);
+		#endif
 		#endif
 
 		#if PS_BLEND_HW == 1
@@ -1848,9 +2132,9 @@ void ps_blend(inout vec4 Color, inout vec4 As_rgba)
 	#else
 
 		#if PS_BLEND_C == 2
-			vec3 Alpha = vec3(Af);
+			HCOLB vec3 Alpha = vec3(Af);
 		#else
-			vec3 Alpha = vec3(As);
+			HCOLB vec3 Alpha = vec3(As);
 		#endif
 
 		#if PS_BLEND_HW == 1
@@ -1994,7 +2278,7 @@ void main()
 	}
 #endif
 
-	vec4 C = ps_color();
+	HCOLB vec4 C = ps_color();
 
 #if PS_AA1
 	#if PS_AA1 == PS_AA1_LINE
@@ -2027,17 +2311,23 @@ void main()
 	// instead. Af is AFIX/128, the same number vkCmdSetBlendConstants would have carried, and the
 	// blend unit multiplies by it the same way either road. Only set when nothing else claims the
 	// second output -- see GSBlendConstantPolicy.h.
-	vec4 alpha_blend = vec4(Af);
+	HCOLB vec4 alpha_blend = vec4(Af);
 #elif SW_AD_TO_HW
-	#if PS_RTA_CORRECTION
+	#if HCOL_ON
+		HCOL vec4 RT = sample_from_rt();
+		RT = U8_OF4(RT);
+		#if PS_RTA_CORRECTION
+		RT.a = trunc_fma(RT.a, 0.501953125f, 0.1015f); // trunc(a * 128 + 0.1)
+		#endif
+	#elif PS_RTA_CORRECTION
 		vec4 RT = trunc(sample_from_rt() * 128.0f + 0.1f);
 	#else
 		vec4 RT = trunc(sample_from_rt() * 255.0f + 0.1f);
 	#endif
 
-	vec4 alpha_blend = vec4(RT.a / 128.0f);
+	HCOLB vec4 alpha_blend = vec4(RT.a / 128.0f);
 #else
-	vec4 alpha_blend = vec4(C.a / 128.0f);
+	HCOLB vec4 alpha_blend = vec4(C.a / 128.0f);
 #endif
 
 	// Correct the ALPHA value based on the output format
@@ -2118,20 +2408,25 @@ void main()
 	#endif
 
 	// Output color scaling
+	#if !PS_NO_COLOR && HCOL_ON
+		HOUT_P vec4 Cout = C;
+	#else
+		#define Cout C
+	#endif
 	#if !PS_NO_COLOR
 		#if PS_BLEND_FACTOR_IN_ALPHA
 			// No dual-source blend unit here. Nothing is keeping this pass's alpha, so hand the
 			// blend factor to fixed-function SRC_ALPHA through it instead of a second output.
 			o_col0.a = alpha_blend.a;
 		#elif PS_RTA_CORRECTION
-			o_col0.a = C.a / 128.0f;
+			o_col0.a = Cout.a / 128.0f;
 		#else
-			o_col0.a = C.a / 255.0f;
+			o_col0.a = Cout.a / 255.0f;
 		#endif
 		#if PS_COLCLIP_HW == 1
 			o_col0.rgb = vec3(C.rgb / 65535.0f);
 		#else
-			o_col0.rgb = C.rgb / 255.0f;
+			o_col0.rgb = Cout.rgb / 255.0f;
 		#endif
 		#if !PS_NO_COLOR1
 			o_col1 = alpha_blend;

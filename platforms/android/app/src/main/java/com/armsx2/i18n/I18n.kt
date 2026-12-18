@@ -1700,6 +1700,8 @@ private val BASE_EN: Map<String, String> = mapOf(
     "renderer.hwAa1.label" to "HW AA1 (edge anti-aliasing)",
     "renderer.hwMipmapping.description" to "Uses mipmaps in hardware renderers. Can fix texture shimmer or broken effects.",
     "renderer.hwMipmapping.label" to "HW Mipmapping",
+    "renderer.halfPrecisionColor.label" to "Half-Precision Colour",
+    "renderer.halfPrecisionColor.description" to "Colour maths of the graphics shaders in half precision: less GPU work and heat. A colour may differ by one step out of 255 here and there. Turn off for exact colours.",
     "renderer.import.bootGameFirst" to "Boot a game before importing its texture pack.",
     "renderer.import.failed" to "Texture pack import failed.",
     "renderer.importTexturePack.bootFirst" to "Boot a game first so ARMSX2 knows the serial.",

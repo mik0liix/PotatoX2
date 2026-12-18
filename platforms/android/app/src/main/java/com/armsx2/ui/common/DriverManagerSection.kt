@@ -157,7 +157,9 @@ fun DriverManagerSection() {
                 }
             }
         }
-        DriverRow(
+        // Where the APK's malisx2 drives this GPU the system driver is not offered (same picture, more work).
+        val shownId = CustomDriver.shownId(effectiveId, installed)
+        if (CustomDriver.offersSystemDriver(installed)) DriverRow(
             controllerId = "driver.system",
             title = str("backend.driver.systemVulkan"),
             subtitle = str("renderer.orientation.device"),
@@ -170,12 +172,12 @@ fun DriverManagerSection() {
                 title = driver.name,
                 subtitle = listOf(driver.vendor, driver.version).filter(String::isNotBlank).joinToString(" · ")
                     .ifBlank { str("backend.driver.installed") },
-                selected = effectiveId == driver.id,
+                selected = shownId == driver.id,
                 onClick = { selectDriver(driver.id) },
-                onDelete = {
+                onDelete = if (driver.id == CustomDriver.BUILTIN_MALISX2_ID) null else ({
                     CustomDriver.delete(driver)
                     refreshInstalled()
-                },
+                }),
             )
         }
 
@@ -490,19 +492,21 @@ private fun Ps2DriverSection(c: com.armsx2.ui.ps2.Ps2Collector) {
         }
     }
 
-    val node = com.armsx2.ui.ps2.Ps2Node.Folder("driver.manager", title, sub = installed.firstOrNull { it.id == effectiveId }?.name ?: systemTitle, live = true) {
+    val shownId = CustomDriver.shownId(effectiveId, installed)
+    val node = com.armsx2.ui.ps2.Ps2Node.Folder("driver.manager", title, sub = installed.firstOrNull { it.id == shownId }?.name ?: systemTitle, live = true) {
         buildList {
             add(com.armsx2.ui.ps2.Ps2Node.Line("driver.gpu", gpuLine, com.armsx2.ui.ps2.Ps2LineStyle.DIM))
             mali?.let { pack ->
                 add(com.armsx2.ui.ps2.Ps2Node.Action("driver.mali", switchMali, sub = maliNotSelected.format(CustomDriver.maliSX2Label(pack))) { selectDriver(pack.id) })
             }
-            add(com.armsx2.ui.ps2.Ps2Node.Action("driver.system", systemTitle, sub = if (effectiveId == null) active else null) { selectDriver(null) })
+            if (CustomDriver.offersSystemDriver(installed))
+                add(com.armsx2.ui.ps2.Ps2Node.Action("driver.system", systemTitle, sub = if (effectiveId == null) active else null) { selectDriver(null) })
             installed.forEach { d ->
                 add(
                     com.armsx2.ui.ps2.Ps2Node.Action(
                         "driver.${d.id}", d.name,
-                        sub = if (effectiveId == d.id) active else listOf(d.vendor, d.version).filter(String::isNotBlank).joinToString(" "),
-                        options = listOf(com.armsx2.ui.ps2.Ps2Option(deleteWord) {
+                        sub = if (shownId == d.id) active else listOf(d.vendor, d.version).filter(String::isNotBlank).joinToString(" "),
+                        options = if (d.id == CustomDriver.BUILTIN_MALISX2_ID) emptyList() else listOf(com.armsx2.ui.ps2.Ps2Option(deleteWord) {
                             controller.ask("$deleteWord\n${d.name}", yes = deleteWord) { CustomDriver.delete(d); refresh() }
                         }),
                     ) { selectDriver(d.id) },

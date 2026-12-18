@@ -112,6 +112,7 @@ private val BASE_SEARCH_INDEX: List<SettingsSearchEntry> = listOf(
     SettingsSearchEntry("renderer.accurateAlphaTest.label", true, SettingsCategory.Graphics, listOf("renderer.section.blendingAdvanced")),
     SettingsSearchEntry("renderer.hwAa1.label", true, SettingsCategory.Graphics, listOf("renderer.section.blendingAdvanced")),
     SettingsSearchEntry("renderer.hwMipmapping.label", true, SettingsCategory.Graphics, listOf("renderer.section.blendingAdvanced")),
+    SettingsSearchEntry("renderer.halfPrecisionColor.label", true, SettingsCategory.Graphics, listOf("renderer.section.blendingAdvanced")),
     SettingsSearchEntry("renderer.brightness.label", true, SettingsCategory.Graphics, listOf("renderer.section.displayEffects")),
     SettingsSearchEntry("renderer.contrast.label", true, SettingsCategory.Graphics, listOf("renderer.section.displayEffects")),
     SettingsSearchEntry("renderer.saturation.label", true, SettingsCategory.Graphics, listOf("renderer.section.displayEffects")),

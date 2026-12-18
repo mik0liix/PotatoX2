@@ -18,8 +18,15 @@ void main()
 
 #ifdef FRAGMENT_SHADER
 
+// Half-precision colour (tfx.glsl HCOL, the same option): colour at 16 bits; positions stay 32-bit.
+#if defined(HALF_COLOR) && HALF_COLOR >= 2
+	#define HCOL mediump
+#else
+	#define HCOL
+#endif
+
 layout(location = 0) in vec2 v_tex;
-layout(location = 0) out vec4 o_col0;
+layout(location = 0) out HCOL vec4 o_col0;
 
 layout(push_constant) uniform cb0
 {
@@ -41,17 +48,17 @@ void ps_main0()
 	const int field = idx & 1;             // current field
 	const int vpos  = int(gl_FragCoord.y); // vertical position of destination texture
 
-	if ((vpos & 1) == field)
-	{
-		// Rows [pad.x, pad.y) were never drawn for this field, so read the first row that was
-		// instead of the cleared hole. The band starts where the display rect does. At 1x it is
-		// one row and the field's own lowest row is its next, so nothing moves; at 2x it is two
-		// rows and this is what fills the black device row.
-		const float src_row = (float(vpos) >= FieldPad.x && float(vpos) < FieldPad.y) ? FieldPad.y : float(vpos);
-		o_col0 = textureLod(samp0, v_tex + vec2(0.0f, (src_row - float(vpos)) * ZrH.y), 0);
-	}
-	else
+	// The other field's rows are left as they are. Discard first and write unconditionally: an output
+	// written in a branch joins in a 32-bit phi, which keeps the texel from being read at 16 bits.
+	if ((vpos & 1) != field)
 		discard;
+
+	// Rows [pad.x, pad.y) were never drawn for this field, so read the first row that was
+	// instead of the cleared hole. The band starts where the display rect does. At 1x it is
+	// one row and the field's own lowest row is its next, so nothing moves; at 2x it is two
+	// rows and this is what fills the black device row.
+	const float src_row = (float(vpos) >= FieldPad.x && float(vpos) < FieldPad.y) ? FieldPad.y : float(vpos);
+	o_col0 = textureLod(samp0, v_tex + vec2(0.0f, (src_row - float(vpos)) * ZrH.y), 0);
 }
 #endif
 
@@ -70,9 +77,9 @@ void ps_main1()
 void ps_main2()
 {
 	vec2 vstep = vec2(0.0f, ZrH.y);
-	vec4 c0 = textureLod(samp0, v_tex - vstep, 0);
-	vec4 c1 = textureLod(samp0, v_tex, 0);
-	vec4 c2 = textureLod(samp0, v_tex + vstep, 0);
+	HCOL vec4 c0 = textureLod(samp0, v_tex - vstep, 0);
+	HCOL vec4 c1 = textureLod(samp0, v_tex, 0);
+	HCOL vec4 c2 = textureLod(samp0, v_tex + vstep, 0);
 
 	o_col0 = (c0 + c1 * 2.0f + c2) / 4.0f;
 }
@@ -99,17 +106,15 @@ void ps_main3()
 
 	// if the index of current destination line belongs to the current fiels we update it, otherwise
 	// we leave the old line in the destination buffer
-	if ((vpos & 1) == field)
-	{
-		// Same undrawn band as the weave shader. This pass writes one bank of a target twice the
-		// source's height, so the source row a fragment reads is its row within the bank, and one
-		// source row is 1 / vres of the texture coordinate.
-		const int   srow    = int(gl_FragCoord.y) - bank * vres;
-		const float src_row = (float(srow) >= FieldPad.x && float(srow) < FieldPad.y) ? FieldPad.y : float(srow);
-		o_col0 = textureLod(samp0, v_tex + vec2(0.0f, (src_row - float(srow)) / float(vres)), 0);
-	}
-	else
-		discard;
+	if ((vpos & 1) != field)
+		discard; // first, then the write unconditional (see the weave shader)
+
+	// Same undrawn band as the weave shader. This pass writes one bank of a target twice the
+	// source's height, so the source row a fragment reads is its row within the bank, and one
+	// source row is 1 / vres of the texture coordinate.
+	const int   srow    = int(gl_FragCoord.y) - bank * vres;
+	const float src_row = (float(srow) >= FieldPad.x && float(srow) < FieldPad.y) ? FieldPad.y : float(srow);
+	o_col0 = textureLod(samp0, v_tex + vec2(0.0f, (src_row - float(srow)) / float(vres)), 0);
 }
 #endif
 
@@ -125,8 +130,8 @@ void ps_main4()
 	const int   bank         = idx >> 1;                           // current bank
 	const int   field        = idx & 1;                            // current field
 	const int   vpos         = int(gl_FragCoord.y);                // vertical position of destination texture
-	const float sensitivity  = ZrH.w;                              // passed from CPU, higher values mean more likely to use weave
-	const vec3  motion_thr   = vec3(1.0, 1.0, 1.0) * sensitivity;  //
+	const HCOL float sensitivity  = ZrH.w;                              // passed from CPU, higher values mean more likely to use weave
+	const HCOL vec3  motion_thr   = vec3(1.0, 1.0, 1.0) * sensitivity;  //
 	const vec2  bofs         = vec2(0.0f, 0.5f);                   // position of the bank 1 relative to source texture size
 	const vec2  vscale       = vec2(1.0f, 0.5f);                   // scaling factor from source to destination texture
 	const vec2  lofs         = vec2(0.0f, ZrH.y) * vscale;         // distance between two adjacent lines relative to source texture size
@@ -167,30 +172,30 @@ void ps_main4()
 
 	// calculating motion, only relevant for missing lines where the "center line" is pointed by p_t1
 
-	vec4 hn = textureLod(samp0, p_t0 - lofs, 0); // new high pixel
-	vec4 cn = textureLod(samp0, p_t1, 0);        // new center pixel
-	vec4 ln = textureLod(samp0, p_t0 + lofs, 0); // new low pixel
+	HCOL vec4 hn = textureLod(samp0, p_t0 - lofs, 0); // new high pixel
+	HCOL vec4 cn = textureLod(samp0, p_t1, 0);        // new center pixel
+	HCOL vec4 ln = textureLod(samp0, p_t0 + lofs, 0); // new low pixel
 
-	vec4 ho = textureLod(samp0, p_t2 - lofs, 0); // old high pixel
-	vec4 co = textureLod(samp0, p_t3, 0);        // old center pixel
-	vec4 lo = textureLod(samp0, p_t2 + lofs, 0); // old low pixel
+	HCOL vec4 ho = textureLod(samp0, p_t2 - lofs, 0); // old high pixel
+	HCOL vec4 co = textureLod(samp0, p_t3, 0);        // old center pixel
+	HCOL vec4 lo = textureLod(samp0, p_t2 + lofs, 0); // old low pixel
 
-	vec3 mh = hn.rgb - ho.rgb; // high pixel motion
-	vec3 mc = cn.rgb - co.rgb; // center pixel motion
-	vec3 ml = ln.rgb - lo.rgb; // low pixel motion
+	HCOL vec3 mh = hn.rgb - ho.rgb; // high pixel motion
+	HCOL vec3 mc = cn.rgb - co.rgb; // center pixel motion
+	HCOL vec3 ml = ln.rgb - lo.rgb; // low pixel motion
 
 	mh = max(mh, -mh) - motion_thr;
 	mc = max(mc, -mc) - motion_thr;
 	ml = max(ml, -ml) - motion_thr;
 
 	#if 1 // use this code to evaluate each color motion separately
-		float mh_max = max(max(mh.x, mh.y), mh.z);
-		float mc_max = max(max(mc.x, mc.y), mc.z);
-		float ml_max = max(max(ml.x, ml.y), ml.z);
+		HCOL float mh_max = max(max(mh.x, mh.y), mh.z);
+		HCOL float mc_max = max(max(mc.x, mc.y), mc.z);
+		HCOL float ml_max = max(max(ml.x, ml.y), ml.z);
 	#else // use this code to evaluate average color motion
-		float mh_max = mh.x + mh.y + mh.z;
-		float mc_max = mc.x + mc.y + mc.z;
-		float ml_max = ml.x + ml.y + ml.z;
+		HCOL float mh_max = mh.x + mh.y + mh.z;
+		HCOL float mc_max = mc.x + mc.y + mc.z;
+		HCOL float ml_max = ml.x + ml.y + ml.z;
 	#endif
 
 	// selecting deinterlacing output
@@ -198,7 +203,8 @@ void ps_main4()
 	if ((vpos & 1) == field) // output coordinate present on current field
 	{
 		// output coordinate present on current field
-		o_col0 = textureLod(samp0, p_t0, 0);
+		HCOL vec4 t = textureLod(samp0, p_t0, 0);
+		o_col0 = t;
 	}
 	else if ((iptr.y > 0.5f - lofs.y) || (iptr.y < 0.0 + lofs.y))
 	{
@@ -218,14 +224,14 @@ void ps_main4()
 			{
 				// Check the diff with the above and below lines, if the difference is smaller between the new high and low lines
 				// compared to the new centre line and the high line (with some threshold of about 25 color steps), then reconstruct.
-				vec3 mhln = hn.rgb - ln.rgb;
-				vec3 mchn = hn.rgb - cn.rgb;
+				HCOL vec3 mhln = hn.rgb - ln.rgb;
+				HCOL vec3 mchn = hn.rgb - cn.rgb;
 
 				mhln = max(mhln, -mhln) - motion_thr;
 				mchn = max(mchn, -mchn) - motion_thr;
 
-				float mhln_max = max(max(mhln.x, mhln.y), mhln.z);
-				float mchn_max = max(max(mchn.x, mchn.y), mchn.z);
+				HCOL float mhln_max = max(max(mhln.x, mhln.y), mhln.z);
+				HCOL float mchn_max = max(max(mchn.x, mchn.y), mchn.z);
 
 				// The new centre line is a fair chunk different from those surrounding it, so quite likely incorrect.
 				if (mhln_max < 0.0f && mchn_max >= (mhln_max * 0.90f))
@@ -254,7 +260,7 @@ void ps_main5()
 {
 	const int   field = int(ZrH.x) & 1;
 	const int   native_line = int(floor((gl_FragCoord.y - FieldPad.w) / FieldPad.z));
-	const vec4  c     = textureLod(samp0, v_tex, 0);
+	const HCOL vec4  c     = textureLod(samp0, v_tex, 0);
 	if ((native_line & 1) == field)
 	{
 		o_col0 = c;
@@ -262,16 +268,16 @@ void ps_main5()
 	}
 
 	const vec2  step = vec2(0.0f, FieldPad.z * ZrH.y); // one native line
-	const vec4  a    = textureLod(samp0, v_tex - step, 0);
-	const vec4  b    = textureLod(samp0, v_tex + step, 0);
+	const HCOL vec4  a    = textureLod(samp0, v_tex - step, 0);
+	const HCOL vec4  b    = textureLod(samp0, v_tex + step, 0);
 	const vec3  luma = vec3(0.299f, 0.587f, 0.114f);
-	const float lc   = dot(c.rgb, luma);
-	const float la   = dot(a.rgb, luma);
-	const float lb   = dot(b.rgb, luma);
-	const float lown = 0.5f * (dot(textureLod(samp0, v_tex - 2.0f * step, 0).rgb, luma) +
+	const HCOL float lc   = dot(c.rgb, luma);
+	const HCOL float la   = dot(a.rgb, luma);
+	const HCOL float lb   = dot(b.rgb, luma);
+	const HCOL float lown = 0.5f * (dot(textureLod(samp0, v_tex - 2.0f * step, 0).rgb, luma) +
 	                           dot(textureLod(samp0, v_tex + 2.0f * step, 0).rgb, luma));
-	const float out_of = ((lc - la) * (lc - lb) > 0.0f) ? min(abs(lc - la), abs(lc - lb)) : 0.0f;
-	const float comb   = smoothstep(0.02f, 0.06f, out_of - abs(lc - lown));
+	const HCOL float out_of = ((lc - la) * (lc - lb) > 0.0f) ? min(abs(lc - la), abs(lc - lb)) : 0.0f;
+	const HCOL float comb   = smoothstep(0.02f, 0.06f, out_of - abs(lc - lown));
 	o_col0 = mix(c, 0.5f * (a + b), comb);
 }
 #endif

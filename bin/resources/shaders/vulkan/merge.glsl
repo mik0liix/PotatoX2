@@ -18,8 +18,15 @@ void main()
 
 #ifdef FRAGMENT_SHADER
 
+// Half-precision colour (tfx.glsl HCOL, the same option): colour at 16 bits; positions stay 32-bit.
+#if defined(HALF_COLOR) && HALF_COLOR >= 2
+	#define HCOL mediump
+#else
+	#define HCOL
+#endif
+
 layout(location = 0) in vec2 v_tex;
-layout(location = 0) out vec4 o_col0;
+layout(location = 0) out vec4 o_col0; // 32-bit: blended (tfx.glsl HOUT)
 
 layout(push_constant) uniform cb10
 {
@@ -30,7 +37,7 @@ layout(set = 0, binding = 0) uniform sampler2D samp0;
 
 void ps_main0()
 {
-		vec4 c = texture(samp0, v_tex);
+		HCOL vec4 c = texture(samp0, v_tex);
 		// Note: clamping will be done by fixed unit
 		c.a *= 2.0f;
 		o_col0 = c;
@@ -38,7 +45,7 @@ void ps_main0()
 
 void ps_main1()
 {
-		vec4 c = texture(samp0, v_tex);
+		HCOL vec4 c = texture(samp0, v_tex);
 		c.a = BGColor.a;
 		o_col0 = c;
 }

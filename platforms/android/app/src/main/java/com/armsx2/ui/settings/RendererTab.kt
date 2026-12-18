@@ -730,6 +730,15 @@ fun RendererTab(state: MutableState<Settings>) {
                 apply(s.copy(graphics = s.graphics.copy(hwMipmap = it)))
             }
             SettingsDivider()
+            ToggleRow(
+                str("renderer.halfPrecisionColor.label"),
+                s.graphics.halfPrecisionColor,
+                description = str("renderer.halfPrecisionColor.description"),
+                field = "halfPrecisionColor",
+            ) {
+                apply(s.copy(graphics = s.graphics.copy(halfPrecisionColor = it)))
+            }
+            SettingsDivider()
             // TriFilter is signed (-1 = Auto). Map enum range onto 0..3.
             val triLabels = listOf("Auto", "Off", "PS2", "Forced")
             val triIdx = (s.hwFixes.triFilter + 1).coerceIn(0, 3)

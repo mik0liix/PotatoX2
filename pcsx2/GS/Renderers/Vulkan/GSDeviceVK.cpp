@@ -653,7 +653,10 @@ bool GSDeviceVK::SelectDeviceExtensions(ExtensionList* extension_list)
 	// LSFG's half-precision shaders, only while that option is on (the rest of the renderer has no
 	// fp16), so it takes effect from the next device, which is the next game.
 	m_optional_extensions.vk_khr_shader_float16_int8 =
-		GSConfig.LsfgFp16 && SupportsExtension(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME, false);
+		(GSConfig.LsfgFp16 || GSConfig.HalfPrecisionColor) && SupportsExtension(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME, false);
+	// Half-precision colour only (tfx.glsl HALF_RTZ); checked for round-toward-zero FP16 below.
+	m_optional_extensions.vk_khr_shader_float_controls =
+		GSConfig.HalfPrecisionColor && SupportsExtension(VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME, false);
 
 #ifdef __ANDROID__
 	// Remote play hands its frames to the video encoder as AHardwareBuffers, so they never pass
@@ -683,6 +686,8 @@ bool GSDeviceVK::SelectDeviceFeatures()
 	// Enable the features we use.
 	m_device_features.dualSrcBlend = available_features.dualSrcBlend;
 	m_device_features.largePoints = available_features.largePoints;
+	// Half-precision colour: FSR's and CAS's own 16-bit paths (A_HALF) take 16-bit integers as well.
+	m_device_features.shaderInt16 = GSConfig.HalfPrecisionColor && available_features.shaderInt16;
 	m_device_features.wideLines = available_features.wideLines;
 	m_device_features.fragmentStoresAndAtomics = available_features.fragmentStoresAndAtomics;
 	m_device_features.textureCompressionBC = available_features.textureCompressionBC;
@@ -1223,8 +1228,15 @@ bool GSDeviceVK::ProcessDeviceExtensions()
 	if (m_optional_extensions.vk_khr_push_descriptor)
 		Vulkan::AddPointerToChain(&properties2, &push_descriptor_properties);
 
+	VkPhysicalDeviceFloatControlsPropertiesKHR float_controls_properties = {
+		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES_KHR};
+	if (m_optional_extensions.vk_khr_shader_float_controls)
+		Vulkan::AddPointerToChain(&properties2, &float_controls_properties);
+
 	// query
 	vkGetPhysicalDeviceProperties2(m_physical_device, &properties2);
+	m_optional_extensions.rtz_float16 = m_optional_extensions.vk_khr_shader_float_controls &&
+		float_controls_properties.shaderRoundingModeRTZFloat16 == VK_TRUE;
 	// The properties struct is chained only when the extension is enabled; without it the device has
 	// no push descriptors to count.
 	ResolveDeviceIdentity(
@@ -6891,7 +6903,23 @@ static void AddMacro(std::stringstream& ss, const char* name, int value)
 	ss << "#define " << name << " " << value << "\n";
 }
 
-static void AddShaderHeader(std::stringstream& ss, bool nonuniform = false)
+static void AddShaderHeader(std::stringstream& ss, bool nonuniform = false);
+
+// CAS and FSR carry their own #version and take no shader header: under half-precision colour, with
+// 16-bit types enabled, they get HALF_TYPES right after that line (their A_HALF paths).
+static void InsertHalfTypes(std::string& src)
+{
+	std::stringstream hs;
+	AddShaderHeader(hs);
+	if (hs.str().find("#define HALF_TYPES 1") == std::string::npos)
+		return;
+	const size_t v = src.find("#version");
+	const size_t eol = v == std::string::npos ? std::string::npos : src.find('\n', v);
+	if (eol != std::string::npos)
+		src.insert(eol + 1, "#define HALF_TYPES 1\n");
+}
+
+static void AddShaderHeader(std::stringstream& ss, bool nonuniform)
 {
 	const GSDeviceVK* dev = GSDeviceVK::GetInstance();
 	const GSDevice::FeatureSupport features = dev->Features();
@@ -6913,6 +6941,94 @@ static void AddShaderHeader(std::stringstream& ss, bool nonuniform = false)
 	{
 		ss << "#extension GL_ARB_fragment_shader_interlock : require\n";
 		ss << "#extension GL_ARB_shader_image_load_store : require\n";
+	}
+
+	// The GS option "half-precision colour" (tfx.glsl HCOL); DEBUG_ARMSX2_HALFCOLOR overrides it
+	// for the headless runner.
+	{
+		static const int half_force = [] {
+			if (const char* e = std::getenv("DEBUG_ARMSX2_HALFCOLOR"))
+				return static_cast<int>(std::strtol(e, nullptr, 10));
+#ifdef __ANDROID__
+			char v[PROP_VALUE_MAX] = {};
+			if (__system_property_get("debug.armsx2.halfcolor", v) > 0 && v[0] >= '0' && v[0] <= '3')
+				return v[0] - '0';
+#endif
+			return -1;
+		}();
+		// 1 = the vertex colour varying only, 2 = the colour arithmetic as well (tfx.glsl).
+		const int half = half_force >= 0 ? half_force : (GSConfig.HalfPrecisionColor ? 2 : 0);
+		AddMacro(ss, "HALF_COLOR", half);
+		GSHWDrawConfig::s_half_color_aref = half >= 2 && !(std::getenv("DEBUG_ARMSX2_HALFAREF") && std::getenv("DEBUG_ARMSX2_HALFAREF")[0] == '0'); // the alpha test compares at 16 bits (GSHWDrawConfig::HalfGridAref)
+		// Round-toward-zero FP16 makes the 16-bit truncations exact in one step. Only on our own driver, which
+		// runs the RelaxedPrecision maths at 16 bits under that mode; elsewhere tfx.glsl corrects each one.
+		// DEBUG_ARMSX2_HALFRTZ=0 / debug.armsx2.halfrtz 0 keeps the correction (for an A/B of the two).
+		static const int rtz_force = [] {
+			if (const char* e = std::getenv("DEBUG_ARMSX2_HALFRTZ"))
+				return e[0] == '0' ? 0 : 1;
+#ifdef __ANDROID__
+			char v[PROP_VALUE_MAX] = {};
+			if (__system_property_get("debug.armsx2.halfrtz", v) > 0 && (v[0] == '0' || v[0] == '1'))
+				return v[0] - '0';
+#endif
+			return -1;
+		}();
+		// (2026-12-18: RTZ once cost 14 render passes a frame: its spirv_intrinsics header left the palette declared in
+		// the fused post-effect shader, which GSFuseGenVK then refused. Fixed there: the palette counts only when read.)
+		const bool rtz = half >= 2 && rtz_force != 0 && dev->GetOptionalExtensions().rtz_float16 && dev->IsDeviceMaliSX2();
+		if (rtz)
+			ss << "#extension GL_EXT_spirv_intrinsics : require\n";
+		AddMacro(ss, "HALF_RTZ", rtz ? 1 : 0);
+		// The GS's own whole numbers for the Gouraud colour and the fog (tfx.glsl HALF_GS); debug.armsx2.halfgs 0 /
+		// DEBUG_ARMSX2_HALFGS=0 keeps the original's fractions at 32 bits. Off by default (2026-12-18, the measured exact mode);
+		// debug.armsx2.halfgs 1 / DEBUG_ARMSX2_HALFGS=1 turns it on.
+		static const int gs_off = [] {
+			if (const char* e = std::getenv("DEBUG_ARMSX2_HALFGS"))
+				return e[0] == '1' ? 0 : 1;
+#ifdef __ANDROID__
+			char v[PROP_VALUE_MAX] = {};
+			if (__system_property_get("debug.armsx2.halfgs", v) > 0 && v[0] == '1')
+				return 0;
+#endif
+			return 1;
+		}();
+		AddMacro(ss, "HALF_GS", (half >= 2 && !gs_off) ? 1 : 0);
+		// debug.armsx2.halfvary 0 / DEBUG_ARMSX2_HALFVARY=0: the flat colour varying at 32 bits (tfx.glsl HCOLV), to
+		// measure the vertex/tiler cost of the 16-bit varying.
+		static const bool vary_off = [] {
+			if (const char* e = std::getenv("DEBUG_ARMSX2_HALFVARY"))
+				return e[0] == '0';
+#ifdef __ANDROID__
+			char v[PROP_VALUE_MAX] = {};
+			if (__system_property_get("debug.armsx2.halfvary", v) > 0)
+				return v[0] == '0';
+#endif
+			return false;
+		}();
+		AddMacro(ss, "HALF_VARY", vary_off ? 0 : 1);
+		// The shader's output at 16 bits too (tfx.glsl HOUT); debug.armsx2.halfout 0 / DEBUG_ARMSX2_HALFOUT=0 keeps it 32-bit.
+		static const int out_off = [] {
+			if (const char* e = std::getenv("DEBUG_ARMSX2_HALFOUT"))
+				return e[0] == '0' ? 1 : 0;
+#ifdef __ANDROID__
+			char v[PROP_VALUE_MAX] = {};
+			if (__system_property_get("debug.armsx2.halfout", v) > 0 && v[0] == '0')
+				return 1;
+#endif
+			return 0;
+		}();
+		AddMacro(ss, "HALF_OUT", (half >= 2 && !out_off) ? 1 : 0);
+		// Real 16-bit types for the shaders written with them (FSR's and CAS's A_HALF paths).
+		const bool types = half >= 2 && dev->GetOptionalExtensions().vk_khr_shader_float16_int8 &&
+			dev->GetDeviceFeatures().shaderInt16;
+		AddMacro(ss, "HALF_TYPES", types ? 1 : 0);
+		static int logged = -1; // once per setting (telemetry: which way the run really went)
+		const int key = half * 4 + (rtz ? 2 : 0) + (types ? 1 : 0);
+		if (logged != key)
+		{
+			logged = key;
+			Console.WriteLn("VK: half colour %d rtz %d types %d", half, rtz ? 1 : 0, types ? 1 : 0);
+		}
 	}
 
 	// Shader-compiler workarounds from the driver-bug database (ported from EmuCoreX/sashkinbro
@@ -7782,6 +7898,7 @@ bool GSDeviceVK::CompileCASPipelines()
 	std::optional<std::string> cas_source = ReadShaderSource("shaders/vulkan/cas.glsl");
 	if (!cas_source.has_value() || !GetCASShaderSource(&cas_source.value()))
 		return false;
+	InsertHalfTypes(*cas_source);
 
 	VkShaderModule mod = g_vulkan_shader_cache->GetComputeShader(cas_source->c_str());
 	ScopedGuard mod_guard = [this, &mod]() { vkDestroyShaderModule(m_device, mod, nullptr); };
@@ -7833,6 +7950,7 @@ bool GSDeviceVK::CompileFSR1Pipelines()
 		std::optional<std::string> fsr1_source = ReadShaderSource("shaders/vulkan/fsr1.glsl");
 		if (!fsr1_source.has_value() || !GetFSR1ShaderSource(&fsr1_source.value(), easu_pass != 0))
 			return false;
+		InsertHalfTypes(*fsr1_source);
 
 		VkShaderModule mod = g_vulkan_shader_cache->GetComputeShader(fsr1_source->c_str());
 		if (mod == VK_NULL_HANDLE)
@@ -8607,6 +8725,9 @@ std::string GSDeviceVK::BuildTFXFragmentSource(const GSHWDrawConfig::PSSelector&
 	AddMacro(ss, "PS_NATIVE_TEXEL_GRID", sel.native_texel_grid);
 	AddMacro(ss, "PS_SPRITE_EDGE_CLAMP", sel.sprite_edge_clamp);
 	AddMacro(ss, "PS_SPRITE_RAMP", sel.sprite_ramp);
+	AddMacro(ss, "PS_HALF_INT", sel.half_int);
+	AddMacro(ss, "PS_HALF_LTF2", sel.half_ltf2);
+	AddMacro(ss, "PS_HALF_OUT_NB", sel.half_out_nb);
 	AddMacro(ss, "PS_BLEND_A", sel.blend_a);
 	AddMacro(ss, "PS_BLEND_B", sel.blend_b);
 	AddMacro(ss, "PS_BLEND_C", sel.blend_c);
@@ -10104,10 +10225,27 @@ void GSDeviceVK::BeginClearRenderPass(VkRenderPass rp, const GSVector4i& rect, f
 	BeginClearRenderPass(rp, rect, &cv, 1);
 }
 
+// Measurement (DEBUG_ARMSX2_PASSSTAT=1): who ends render passes, by caller address (addr2line on the binary).
+static void PassStat(void* caller)
+{
+	static const int on = [] { const char* e = std::getenv("DEBUG_ARMSX2_PASSSTAT"); return e && e[0] == '1'; }();
+	if (!on)
+		return;
+	static std::unordered_map<void*, u64> m;
+	static u64 n = 0;
+	m[caller]++;
+	if (++n % 1000 != 0)
+		return;
+	for (const auto& [a, c] : m)
+		std::fprintf(stderr, "PASSSTAT %p %llu\n", reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(a) - reinterpret_cast<uintptr_t>(&PassStat)), static_cast<unsigned long long>(c));
+	std::fprintf(stderr, "PASSSTAT total %llu\n", static_cast<unsigned long long>(n));
+}
+
 void GSDeviceVK::EndRenderPass()
 {
 	if (m_current_render_pass == VK_NULL_HANDLE)
 		return;
+	PassStat(__builtin_return_address(0));
 
 #ifdef __ANDROID__
 	// Bench: who ends render passes, and over how many pixels (debug.armsx2.rpcensus=1). Written to
@@ -10938,8 +11076,65 @@ bool GSDeviceVK::DateCopyLive(const GSHWDrawConfig& config)
 	       m_date_copy.rt == config.rt && m_date_copy.ds == config.ds;
 }
 
+// Measurement (DEBUG_ARMSX2_H16STAT=1): what keeps the tfx shader off 16 bits, weighted by the drawn area.
+// Per draw: the texture (none / point / filtered), whether the vertex colour stays fractional (Gouraud not made
+// whole by a modulate/decal with the texture's alpha), fog, and COLCLIP_HW. Cumulative table every 20000 draws.
+static void H16Stat(const GSHWDrawConfig& c)
+{
+	static const int on = [] { const char* e = std::getenv("DEBUG_ARMSX2_H16STAT"); return e && e[0] == '1'; }();
+	if (!on)
+		return;
+	static double px[2][3][2][2] = {}; // [colclip_hw][tex 0 none 1 point 2 filtered][gouraud fractional][fog]
+	static u64 draws = 0;
+	const double a = static_cast<double>(std::max(0, c.drawarea.width())) * std::max(0, c.drawarea.height());
+	const int tex = (c.ps.tfx == 4) ? 0 : ((c.sampler.biln || c.ps.ltf) ? 2 : 1);
+	const int frac = c.ps.iip && !((c.ps.tfx == 0 || c.ps.tfx == 1) && c.ps.tcc == 1);
+	px[c.ps.colclip_hw][tex][frac][c.ps.fog] += a;
+	static double px_int = 0, px_ltf = 0;
+	px_int += c.ps.half_int ? a : 0.0;
+	px_ltf += (c.ps.half_int && c.ps.ltf) ? a : 0.0;
+	// Draws whose colour stays 32-bit in tfx.glsl (blend modes handing the blender fractions).
+	static double px_32 = 0, px_32m = 0;
+	px_32 += (c.ps.blend_hw >= 2 || c.ps.blend_mix) ? a : 0.0;
+	px_32m += (c.blend_multi_pass.enable && c.blend_multi_pass.blend_hw >= 2) ? a : 0.0;
+	if (++draws % 2000 != 0)
+		return;
+	double tot = 0;
+	for (int i = 0; i < 24; i++)
+		tot += (&px[0][0][0][0])[i];
+	static const char* tn[3] = {"none", "point", "filtered"};
+	std::fprintf(stderr, "H16STAT draws %llu px %.0f  half_int %.2f%% (of it the integer filter %.2f%%)\n",
+		static_cast<unsigned long long>(draws), tot, 100.0 * px_int / tot, 100.0 * px_ltf / tot);
+	std::fprintf(stderr, "H16STAT 32-bit blend modes %.3f%% (second pass %.3f%%)\n", 100.0 * px_32 / tot, 100.0 * px_32m / tot);
+	for (int h = 0; h < 2; h++)
+		for (int t = 0; t < 3; t++)
+			for (int f = 0; f < 2; f++)
+				for (int g = 0; g < 2; g++)
+					if (px[h][t][f][g] > 0)
+						std::fprintf(stderr, "H16STAT colclip_hw %d tex %-8s gouraud_frac %d fog %d  %6.2f%%\n", h, tn[t], f, g,
+							100.0 * px[h][t][f][g] / tot);
+}
+
+// debug.armsx2.halfoutnb 0 / DEBUG_ARMSX2_HALFOUTNB=0: keep the unblended 16-bit output at 32 bits under RTZ.
+static bool HalfOutNoBlend()
+{
+	static const bool on = [] {
+		if (const char* e = std::getenv("DEBUG_ARMSX2_HALFOUTNB"))
+			return e[0] != '0';
+#ifdef __ANDROID__
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.halfoutnb", v) > 0)
+			return v[0] != '0';
+#endif
+		return true;
+	}();
+	return on;
+}
+
+
 void GSDeviceVK::DoRenderHW(GSHWDrawConfig& config)
 {
+	H16Stat(config);
 #ifdef __ANDROID__
 	// Ceiling measurement: the strip chain is the shuffles that write a 64-wide target, read one, or
 	// write a strip of at most 66 columns in place.
@@ -11763,6 +11958,7 @@ void GSDeviceVK::DoRenderHW(GSHWDrawConfig& config)
 
 		pipe.bs = config.blend_multi_pass.blend;
 		config.blend_multi_pass.ApplyTo(pipe.ps);
+		pipe.ps.half_out_nb = HalfOutNoBlend() && !pipe.bs.enable;
 		if (config.blend_multi_pass.alpha_only)
 		{
 			// The alpha the first pass left out (it carried the blend factor there): alpha only, no
@@ -12479,6 +12675,7 @@ void GSDeviceVK::UpdateHWPipelineSelector(GSHWDrawConfig& config, PipelineSelect
 	pipe.dss.key = config.ps.HasDepthROV() ? GSHWDrawConfig::DepthStencilSelector::NoDepth().key : config.depth.key;
 	pipe.bs.key = config.ps.HasColorROV() ? GSHWDrawConfig::BlendState().key : config.blend.key;
 	pipe.bs.constant = 0; // don't dupe states with different alpha values
+	pipe.ps.half_out_nb = HalfOutNoBlend() && !pipe.bs.enable;
 	pipe.cms.key = config.ps.HasColorROV() ? GSHWDrawConfig::ColorMaskSelector().key : config.colormask.key;
 	pipe.topology = static_cast<u32>(config.topology);
 	pipe.rt = config.rt != nullptr && !config.ps.HasColorROV();
@@ -12774,6 +12971,8 @@ void GSDeviceVK::CollectDriverReport(GSDriverReport::BackendReport& out) const
 	OPT(vk_ext_attachment_feedback_loop_dynamic_state);
 	OPT(vk_ext_fragment_shader_interlock);
 	OPT(vk_khr_vulkan_memory_model);
+	OPT(vk_khr_shader_float_controls);
+	OPT(rtz_float16);
 	OPT(vk_ext_robustness2_null_descriptor);
 	OPT(vk_ext_device_fault);
 	OPT(vk_ext_image_compression_control);

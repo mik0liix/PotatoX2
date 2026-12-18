@@ -4,6 +4,7 @@
 #pragma once
 
 #include "common/HashCombine.h"
+#include <cmath>
 #include "common/WindowInfo.h"
 #include "GS/GS.h"
 #include "GS/GSRegs.h" // GetAlphaTestPS speaks in ATST_* register values
@@ -885,6 +886,17 @@ struct alignas(16) GSHWDrawConfig
 				// (GSCoordinateWalk.h, GSSpriteRampBias). The vertex shader decides per sprite and leaves
 				// the mark in ST; see GSRendererHW::SetupIA.
 				u32 sprite_ramp : 1;
+
+				// Half-precision colour: every texel read is a whole 8-bit value (GSRendererHW HalfIntTexels), so
+				// the texel, and the shader's own bilinear filter in the GS's integer form, run at 16 bits.
+				u32 half_int : 1;
+				// With half_int and ltf: the hardware filter blends the two texels of a row (exact 4-bit weight), the
+				// shader blends the two rows the GS's way: 2 reads instead of 4 (tfx.glsl PS_HALF_LTF2).
+				u32 half_ltf2 : 1;
+				// Set by the Vulkan device, not the renderer: no hardware blending in this pipeline, so the 16-bit
+				// colour may be written at 16 bits under RTZ too (tfx.glsl PS_HALF_OUT_NB; malisx2 writes every 16-bit
+				// k / 255 as k, f16probe 2026-12-18).
+				u32 half_out_nb : 1;
 			};
 
 			struct
@@ -1517,7 +1529,29 @@ struct alignas(16) GSHWDrawConfig
 	/// GSRendererHW, so a second hardware draw path reaches one definition instead of
 	/// copying it -- a drift between two copies would be a silent one-level difference
 	/// exactly at the test boundary, the hardest kind of divergence to notice.
+	/// Half-precision colour (tfx.glsl HCOL): the alpha test compares at 16 bits there, where the reference's
+	/// hair-below nudge rounds away. Set by the Vulkan device from its shader header; GetAlphaTestPS then moves the
+	/// reference onto the 16-bit grid on the side that keeps every 16-bit alpha's outcome: LEQUAL to the largest half
+	/// at or below it, GEQUAL to the smallest at or above it (EQUAL and NOTEQUAL take integers, already on the grid).
+	static inline bool s_half_color_aref = false;
+	static float HalfGridAref(PS_ATST test, float x)
+	{
+		if (x == 0.0f || (test != PS_ATST::LEQUAL && test != PS_ATST::GEQUAL))
+			return x;
+		int e;
+		std::frexp(std::abs(x), &e); // |x| = m * 2^e, m in [0.5, 1): 11 significant bits below 2^e
+		const float ulp = std::ldexp(1.0f, std::max(e - 11, -24));
+		return (test == PS_ATST::LEQUAL ? std::floor(x / ulp) : std::ceil(x / ulp)) * ulp;
+	}
+
 	static void GetAlphaTestPS(u32 atst, u8 aref, bool invert_test, PS_ATST& ps_atst_out, float& aref_out)
+	{
+		GetAlphaTestPS32(atst, aref, invert_test, ps_atst_out, aref_out);
+		if (s_half_color_aref)
+			aref_out = HalfGridAref(ps_atst_out, aref_out);
+	}
+
+	static void GetAlphaTestPS32(u32 atst, u8 aref, bool invert_test, PS_ATST& ps_atst_out, float& aref_out)
 	{
 		static constexpr u32 inverted_atst[] = {
 			ATST_ALWAYS, ATST_NEVER, ATST_GEQUAL, ATST_GREATER, ATST_NOTEQUAL, ATST_LESS, ATST_LEQUAL, ATST_EQUAL};

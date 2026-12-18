@@ -975,6 +975,9 @@ struct Pcsx2Config
 					HWMipmap : 1,
 					HWAccurateAlphaTest : 1,
 					HWAA1 : 1,
+					// Half-precision colour maths in the hardware renderer's pixel shader (FP16 on
+					// mobile GPUs). May move a colour by one step of 255 here and there.
+					HalfPrecisionColor : 1,
 					HWROV : 1,
 					HWROVLogging : 1,
 					HWROVBarriersVK : 1,

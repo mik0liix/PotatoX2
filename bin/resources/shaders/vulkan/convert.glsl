@@ -18,6 +18,61 @@ void main()
 
 #ifdef FRAGMENT_SHADER
 
+// Half-precision colour (tfx.glsl HCOL, the same option). The conversions of 8-bit colour run at 16 bits, each
+// exact (an 8-bit channel k/255 survives 16 bits, and every integer step below was checked for all 256 inputs).
+// Not here: the generic copies (ps_copy, ps_downsample_copy), whose source may hold 16-bit-per-channel or float data,
+// the colour-clip pair (16-bit unorm) and everything depth: 16-bit floats keep 11 significant bits, too few for those.
+// HALF_CVT_OFF (measurement, debug.armsx2.halfcvt): shader groups kept at 32 bits. 1 filter_transparency,
+// 2 rta_(de)correction, 4 rgba_8i, 8 rgb5a1_8i, 16 clut_4/8, 32 yuv, 64 depth32_rgba8/depth16_rgb5a1, 128 primid, 256 the rest.
+#ifndef HALF_CVT_OFF
+	#define HALF_CVT_OFF 0
+#endif
+#if defined(ps_filter_transparency)
+	#define HALF_CVT_GROUP 1
+#elif defined(ps_rta_correction) || defined(ps_rta_decorrection)
+	#define HALF_CVT_GROUP 2
+#elif defined(ps_convert_rgba_8i)
+	#define HALF_CVT_GROUP 4
+#elif defined(ps_convert_rgb5a1_8i)
+	#define HALF_CVT_GROUP 8
+#elif defined(ps_convert_clut_4) || defined(ps_convert_clut_8)
+	#define HALF_CVT_GROUP 16
+#elif defined(ps_yuv)
+	#define HALF_CVT_GROUP 32
+#elif defined(ps_convert_depth32_rgba8) || defined(ps_convert_depth16_rgb5a1)
+	#define HALF_CVT_GROUP 64
+#elif defined(ps_convert_primid_rgba8)
+	#define HALF_CVT_GROUP 128
+#else
+	#define HALF_CVT_GROUP 256
+#endif
+#if defined(HALF_COLOR) && HALF_COLOR >= 2 && (HALF_CVT_OFF & HALF_CVT_GROUP) == 0
+	#define HCOL mediump
+	#define HCOL_ON 1
+#else
+	#define HCOL
+	#define HCOL_ON 0
+#endif
+// 8-bit outputs at 16 bits, under RTZ too: malisx2 writes every 16-bit value as its nearest byte (f16probe 2026-12-18),
+// and every group here gave 0 px against 32 bits on the device (cvtbisect) once filter_transparency read at 32.
+// (Wrong earlier: writing (k + 1/4) / 255 made 150k px 1-2 higher.) C8STORE is kept as the one place to change a write.
+#if HCOL_ON && (defined(ps_rta_correction) || defined(ps_rta_decorrection) || \
+	defined(ps_convert_rgba_8i) || defined(ps_convert_rgb5a1_8i) || defined(ps_convert_clut_4) || defined(ps_convert_clut_8) || \
+	defined(ps_yuv) || defined(ps_convert_depth32_rgba8) || defined(ps_convert_depth16_rgb5a1) || defined(ps_convert_primid_rgba8))
+	#define C8OUT mediump
+	#define C8STORE(v) (v)
+#else
+	#define C8OUT
+	#define C8STORE(v) (v)
+#endif
+#if defined(HALF_RTZ) && HALF_RTZ
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4468], 4463, 16); // see tfx.glsl
+HCOL float trunc_fma(HCOL float a, HCOL float b, HCOL float c) { return trunc(fma(a, b, c)); }
+#else
+// tfx.glsl's: the exact floor of a * b + c at 16 bits from the residual.
+HCOL float trunc_fma(HCOL float a, HCOL float b, HCOL float c) { HCOL float r = trunc(fma(a, b, c)); return r + floor(fma(a, b, c - r)); }
+#endif
+
 layout(location = 0) in vec2 v_tex;
 
 #if HAS_INTEGER_OUTPUT
@@ -31,7 +86,7 @@ layout(location = 0) in vec2 v_tex;
 	#define OUTPUT o_col0
 #elif HAS_STENCIL_OUTPUT
 #else
-	layout(location = 0) out vec4 o_col0;
+	layout(location = 0) out C8OUT vec4 o_col0;
 	#define OUTPUT o_col0
 #endif
 
@@ -51,15 +106,21 @@ vec4 sample_c(vec2 uv)
 	return texture(samp0, uv);
 }
 
+// An 8-bit colour source.
+HCOL vec4 sample_c8(vec2 uv)
+{
+	return texture(samp0, uv);
+}
+
 #endif
 
-uint rgba8_to_uint(vec4 c)
+uint rgba8_to_uint(HCOL vec4 c)
 {
 	uvec4 i = gpu_bitwise_and(uvec4(c * 255.5f), uvec4(0xFFu));
 	return i.r | (i.g << 8) | (i.b << 16) | (i.a << 24);
 }
 
-uint rgb5a1_to_uint(vec4 c)
+uint rgb5a1_to_uint(HCOL vec4 c)
 {
 	uvec4 i = gpu_bitwise_and(uvec4(c * 255.5f), uvec4(0xF8u, 0xF8u, 0xF8u, 0x80u));
 	return (i.r >> 3) | (i.g << 2) | (i.b << 7) | (i.a << 8);
@@ -70,14 +131,17 @@ uint depth_to_uint(float d)
 	return uint(d * exp2(32.0f));
 }
 
-vec4 uint_to_rgba8(uint i)
+HCOL vec4 uint_to_rgba8(uint i)
 {
-	return vec4((i & 0xFFu), ((i >> 8) & 0xFFu), ((i >> 16) & 0xFFu), ((i >> 24) & 0xFFu)) / 255.0f;
+	// The integers narrowed first (exact), then scaled at the result's precision.
+	HCOL vec4 v = vec4((i & 0xFFu), ((i >> 8) & 0xFFu), ((i >> 16) & 0xFFu), ((i >> 24) & 0xFFu));
+	return v * (1.0f / 255.0f);
 }
 
-vec4 uint_to_rgb5a1(uint i)
+HCOL vec4 uint_to_rgb5a1(uint i)
 {
-	return vec4(gpu_bitwise_and(uvec4(i << 3, i >> 2, i >> 7, i >> 8), uvec4(0xF8u, 0xF8u, 0xF8u, 0x80u))) / 255.0f;
+	HCOL vec4 v = vec4(gpu_bitwise_and(uvec4(i << 3, i >> 2, i >> 7, i >> 8), uvec4(0xF8u, 0xF8u, 0xF8u, 0x80u)));
+	return v * (1.0f / 255.0f);
 }
 
 float uint_to_depth32(uint i)
@@ -115,12 +179,12 @@ float rgb5a1_to_depth16(vec4 val)
 	return uint_to_depth16(rgb5a1_to_uint(val));
 }
 
-vec4 depth32_to_rgba8(float d)
+HCOL vec4 depth32_to_rgba8(float d)
 {
 	return uint_to_rgba8(depth_to_uint(d));
 }
 
-vec4 depth16_to_rgb5a1(float d)
+HCOL vec4 depth16_to_rgb5a1(float d)
 {
 	return uint_to_rgb5a1(depth_to_uint(d));
 }
@@ -130,7 +194,7 @@ float depth32_to_depth24(float d)
 	return uint_to_depth24(depth_to_uint(d));
 }
 
-vec4 primid_to_rgba8(float p)
+HCOL vec4 primid_to_rgba8(float p)
 {
 	return uint_to_rgba8(floatBitsToUint(p));
 }
@@ -177,8 +241,15 @@ void ps_downsample_copy()
 #ifdef ps_filter_transparency
 void ps_filter_transparency()
 {
-	vec4 c = sample_c(v_tex);
-	OUTPUT = vec4(c.rgb, 1.0);
+#if HCOL_ON
+	// The source may be read through a linear sampler: the filtered value has a fraction 16 bits cannot hold, and the
+	// target's conversion of it could not be reproduced in the shader (f16probe: nearest, but near an exact half
+	// neither half-up nor half-down matched -- hpquick 2026-12-18: +1 on 1.3k px / -1 on 10k px). Passed on at 32 bits.
+	OUTPUT = vec4(texture(samp0, v_tex).rgb, 1.0);
+#else
+	HCOL vec4 c = sample_c8(v_tex);
+	OUTPUT = C8STORE(vec4(c.rgb, 1.0));
+#endif
 }
 #endif
 
@@ -186,14 +257,14 @@ void ps_filter_transparency()
 void ps_convert_rgb5a1_16bits()
 {
 	// Need to be careful with precision here, it can break games like Spider-Man 3 and Dogs Life
-	OUTPUT = rgb5a1_to_uint(sample_c(v_tex));
+	OUTPUT = rgb5a1_to_uint(sample_c8(v_tex));
 }
 #endif
 
 #ifdef ps_datm1
 void ps_datm1()
 {
-	if(sample_c(v_tex).a < (127.5f / 255.0f)) // >= 0x80 pass
+	if(sample_c8(v_tex).a < (127.5f / 255.0f)) // >= 0x80 pass
 		discard;
 }
 #endif
@@ -201,7 +272,7 @@ void ps_datm1()
 #ifdef ps_datm0
 void ps_datm0()
 {
-	if((127.5f / 255.0f) < sample_c(v_tex).a) // < 0x80 pass (== 0x80 should not pass)
+	if((127.5f / 255.0f) < sample_c8(v_tex).a) // < 0x80 pass (== 0x80 should not pass)
 		discard;
 }
 #endif
@@ -209,7 +280,7 @@ void ps_datm0()
 #ifdef ps_datm1_rta_correction
 void ps_datm1_rta_correction()
 {
-	if(sample_c(v_tex).a < (254.5f / 255.0f)) // >= 0x80 pass
+	if(sample_c8(v_tex).a < (254.5f / 255.0f)) // >= 0x80 pass
 		discard;
 }
 #endif
@@ -217,7 +288,7 @@ void ps_datm1_rta_correction()
 #ifdef ps_datm0_rta_correction
 void ps_datm0_rta_correction()
 {
-	if((254.5f / 255.0f) < sample_c(v_tex).a) // < 0x80 pass (== 0x80 should not pass)
+	if((254.5f / 255.0f) < sample_c8(v_tex).a) // < 0x80 pass (== 0x80 should not pass)
 		discard;
 }
 #endif
@@ -225,16 +296,29 @@ void ps_datm0_rta_correction()
 #ifdef ps_rta_correction
 void ps_rta_correction()
 {
+#if HCOL_ON
+	// The alpha as an integer, then the target's rounded value of a / (128.25 / 255) from it (exact for all 256).
+	HCOL vec4 value = sample_c8(v_tex);
+	HCOL float k = trunc(fma(value.a, 255.0f, 0.5f));
+	OUTPUT = C8STORE(vec4(value.rgb, min(trunc_fma(k, 1.9892578125f, 0.4565f), 255.0f) / 255.0f));
+#else
 	vec4 value = sample_c(v_tex);
 	OUTPUT = vec4(value.rgb, value.a / (128.25f / 255.0f));
+#endif
 }
 #endif
 
 #ifdef ps_rta_decorrection
 void ps_rta_decorrection()
 {
+#if HCOL_ON
+	HCOL vec4 value = sample_c8(v_tex);
+	HCOL float k = trunc(fma(value.a, 255.0f, 0.5f));
+	OUTPUT = C8STORE(vec4(value.rgb, trunc_fma(k, 0.5029296875f, 0.505f) / 255.0f)); // a * (128.25 / 255), exact for all 256
+#else
 	vec4 value = sample_c(v_tex);
 	OUTPUT = vec4(value.rgb, value.a * (128.25f / 255.0f));
+#endif
 }
 #endif
 
@@ -266,7 +350,7 @@ void ps_convert_depth32_32bits()
 void ps_convert_depth32_rgba8()
 {
 	// Convert a vec32 depth texture into a RGBA color texture
-	OUTPUT = depth32_to_rgba8(sample_c(v_tex));
+	OUTPUT = C8STORE(depth32_to_rgba8(sample_c(v_tex)));
 }
 #endif
 
@@ -274,7 +358,7 @@ void ps_convert_depth32_rgba8()
 void ps_convert_depth16_rgb5a1()
 {
 	// Convert a vec32 (only 16 lsb) depth into a RGB5A1 color texture
-	OUTPUT = depth16_to_rgb5a1(sample_c(v_tex));
+	OUTPUT = C8STORE(depth16_to_rgb5a1(sample_c(v_tex)));
 }
 #endif
 
@@ -289,7 +373,7 @@ void ps_convert_depth32_depth24()
 #ifdef ps_convert_primid_rgba8
 void ps_convert_primid_rgba8()
 {
-	OUTPUT = primid_to_rgba8(sample_c(v_tex));
+	OUTPUT = C8STORE(primid_to_rgba8(sample_c(v_tex)));
 }
 #endif
 
@@ -464,7 +548,7 @@ void ps_convert_rgb5a1_8i()
 	else
 		coord *= uvec2(ScaleFactor);
 
-	vec4 pixel = texelFetch(samp0, ivec2(coord), 0);
+	HCOL vec4 pixel = texelFetch(samp0, ivec2(coord), 0);
 
 	uvec4 denorm_c = uvec4(pixel * 255.5f);
 	if ((pos.y & 2u) == 0u)
@@ -472,7 +556,7 @@ void ps_convert_rgb5a1_8i()
 		uint red = (denorm_c.r >> 3) & 0x1Fu;
 		uint green = (denorm_c.g >> 3) & 0x1Fu;
 
-		o_col0 = vec4(float(((green << 5) | red) & 0xFFu) / 255.0f);
+		o_col0 = C8STORE(vec4(float(((green << 5) | red) & 0xFFu) / 255.0f));
 	}
 	else
 	{
@@ -480,7 +564,7 @@ void ps_convert_rgb5a1_8i()
 		uint blue = (denorm_c.b >> 3) & 0x1Fu;
 		uint alpha = denorm_c.a & 0x80u;
 
-		o_col0 = vec4(float((alpha | (blue << 2) | (green >> 3)) & 0xFFu) / 255.0f);
+		o_col0 = C8STORE(vec4(float((alpha | (blue << 2) | (green >> 3)) & 0xFFu) / 255.0f));
 	}
 }
 #endif
@@ -531,10 +615,10 @@ void ps_convert_rgba_8i()
 	else
 		coord *= uvec2(ScaleFactor);
 
-	vec4 pixel = texelFetch(samp0, ivec2(coord), 0);
-	vec2  sel0 = (pos.y & 2u) == 0u ? pixel.rb : pixel.ga;
-	float sel1 = (pos.x & 8u) == 0u ? sel0.x : sel0.y;
-	o_col0 = vec4(sel1); // Divide by something here?
+	HCOL vec4 pixel = texelFetch(samp0, ivec2(coord), 0);
+	HCOL vec2  sel0 = (pos.y & 2u) == 0u ? pixel.rb : pixel.ga;
+	HCOL float sel1 = (pos.x & 8u) == 0u ? sel0.x : sel0.y;
+	o_col0 = C8STORE(vec4(sel1)); // Divide by something here?
 }
 #endif
 
@@ -555,7 +639,7 @@ void ps_convert_clut_4()
 	uvec2 pos = uvec2(index % 8u, index / 8u);
 
 	ivec2 final = ivec2(floor(vec2(offset + pos) * vec2(scale)));
-	o_col0 = texelFetch(samp0, final, 0);
+	o_col0 = C8STORE(texelFetch(samp0, final, 0));
 }
 #endif
 
@@ -581,7 +665,7 @@ void ps_convert_clut_8()
 	pos.y = ((index / 32u) * 2u) + (subgroup % 2u);
 
 	ivec2 final = ivec2(floor(vec2(offset + pos) * vec2(scale)));
-	o_col0 = texelFetch(samp0, final, 0);
+	o_col0 = C8STORE(texelFetch(samp0, final, 0));
 }
 #endif
 
@@ -594,19 +678,19 @@ layout(push_constant) uniform cb10
 
 void ps_yuv()
 {
-	vec4 i = sample_c(v_tex);
-	vec4 o = vec4(0.0f);
+	HCOL vec4 i = sample_c8(v_tex);
+	HCOL vec4 o = vec4(0.0f);
 
-	mat3 rgb2yuv;
+	HCOL mat3 rgb2yuv;
 	rgb2yuv[0] = vec3(0.587, -0.311, -0.419);
 	rgb2yuv[1] = vec3(0.114, 0.500, -0.081);
 	rgb2yuv[2] = vec3(0.299, -0.169, 0.500);
 
-	vec3 yuv = rgb2yuv * i.gbr;
+	HCOL vec3 yuv = rgb2yuv * i.gbr;
 
-	float Y = float(0xDB)/255.0f * yuv.x + float(0x10)/255.0f;
-	float Cr = float(0xE0)/255.0f * yuv.y + float(0x80)/255.0f;
-	float Cb = float(0xE0)/255.0f * yuv.z + float(0x80)/255.0f;
+	HCOL float Y = float(0xDB)/255.0f * yuv.x + float(0x10)/255.0f;
+	HCOL float Cr = float(0xE0)/255.0f * yuv.y + float(0x80)/255.0f;
+	HCOL float Cb = float(0xE0)/255.0f * yuv.z + float(0x80)/255.0f;
 
 	switch(EMODA)
 	{
@@ -640,7 +724,7 @@ void ps_yuv()
 			break;
 	}
 
-	o_col0 = o;
+	o_col0 = C8STORE(o);
 }
 #endif
 
@@ -651,19 +735,19 @@ void main()
 	o_col0 = vec4(PRIMID_MAX);
 
 	#ifdef ps_primid_image_init_0
-		if((127.5f / 255.0f) < sample_c(v_tex).a) // < 0x80 pass (== 0x80 should not pass)
+		if((127.5f / 255.0f) < sample_c8(v_tex).a) // < 0x80 pass (== 0x80 should not pass)
 			o_col0 = vec4(PRIMID_MIN);
 	#endif
 	#ifdef ps_primid_image_init_1
-		if(sample_c(v_tex).a < (127.5f / 255.0f)) // >= 0x80 pass
+		if(sample_c8(v_tex).a < (127.5f / 255.0f)) // >= 0x80 pass
 			o_col0 = vec4(PRIMID_MIN);
 	#endif
 	#ifdef ps_primid_image_init_2
-		if((254.5f / 255.0f) < sample_c(v_tex).a) // < 0x80 pass (== 0x80 should not pass)
+		if((254.5f / 255.0f) < sample_c8(v_tex).a) // < 0x80 pass (== 0x80 should not pass)
 			o_col0 = vec4(PRIMID_MIN);
 	#endif
 	#ifdef ps_primid_image_init_3
-		if(sample_c(v_tex).a < (254.5f / 255.0f)) // >= 0x80 pass
+		if(sample_c8(v_tex).a < (254.5f / 255.0f)) // >= 0x80 pass
 			o_col0 = vec4(PRIMID_MIN);
 	#endif
 }

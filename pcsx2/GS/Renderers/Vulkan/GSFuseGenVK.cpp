@@ -293,7 +293,7 @@ std::string GSDeviceVK::GenerateFusedSource(const FuseProgram& prog, const FuseG
 	}
 	if (rt_read.empty())
 		return fail("base has no RT read");
-	if (!probe && decls.find("out vec4 o_col0") == std::string::npos)
+	if (!probe && decls.find("out vec4 o_col0") == std::string::npos && decls.find("out mediump vec4 o_col0") == std::string::npos)
 		return fail("base has no o_col0");
 
 	std::string out = directives;
@@ -930,9 +930,36 @@ u8 GSDeviceVK::BuildFusedShader(const FuseProgram& prog)
 				binding_of[spv[i + 1]] = spv[i + 3];
 			i += n;
 		}
+		if (spv.empty())
+		{
+			Console.Error("Fused shader: compile failed (source in fused_fail.glsl)");
+			if (FILE* f = std::fopen("/sdcard/Android/data/com.armsx2/files/fused_fail.glsl", "w"))
+			{
+				std::fwrite(src.data(), 1, src.size(), f);
+				std::fclose(f);
+			}
+		}
+		// The palette counts only when an instruction uses it: a declaration alone stays in the SPIR-V under some
+		// headers (the RTZ execution mode's spirv_intrinsics), unread.
+		std::set<u32> pal_ids;
+		for (const auto& [vid, set] : set_of)
+			if (set == 1 && binding_of.count(vid) && binding_of[vid] == 1)
+				pal_ids.insert(vid);
 		bool palette = spv.empty();
-		for (const auto& [id, set] : set_of)
-			palette |= set == 1 && binding_of.count(id) && binding_of[id] == 1;
+		if (!pal_ids.empty())
+		{
+			for (size_t i = 5; i < spv.size() && !palette;)
+			{
+				const u32 n = spv[i] >> 16, op = spv[i] & 0xffff;
+				if (n == 0 || i + n > spv.size())
+					break;
+				// OpName 5, OpMemberName 6, OpEntryPoint 15, OpVariable 59, OpDecorate 71: not a use.
+				if (op != 5 && op != 6 && op != 15 && op != 59 && op != 71)
+					for (u32 w = 1; w < n; w++)
+						palette |= pal_ids.count(spv[i + w]) != 0;
+				i += n;
+			}
+		}
 		if (palette)
 		{
 			Console.Error("Fused shader: a step reads its palette");

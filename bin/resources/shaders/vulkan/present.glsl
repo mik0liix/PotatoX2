@@ -18,6 +18,13 @@ void main()
 
 #ifdef FRAGMENT_SHADER
 
+// Half-precision colour (tfx.glsl HCOL, the same option): colour at 16 bits; positions stay 32-bit.
+#if defined(HALF_COLOR) && HALF_COLOR >= 2
+	#define HCOL mediump
+#else
+	#define HCOL
+#endif
+
 layout(push_constant) uniform cb10
 {
 	vec4 u_source_rect;
@@ -33,11 +40,11 @@ layout(push_constant) uniform cb10
 
 layout(location = 0) in vec2 v_tex;
 
-layout(location = 0) out vec4 o_col0;
+layout(location = 0) out HCOL vec4 o_col0;
 
 layout(set = 0, binding = 0) uniform sampler2D samp0;
 
-vec4 sample_c(vec2 uv)
+HCOL vec4 sample_c(vec2 uv)
 {
 	return texture(samp0, uv);
 }
@@ -51,24 +58,25 @@ vec2 window_frag_coord()
 	return u_target_rect.xy + (v_tex - u_source_rect.xy) / (u_source_rect.zw - u_source_rect.xy) * u_target_size;
 }
 
-vec4 ps_crt(uint i)
+HCOL vec4 ps_crt(uint i)
 {
-	vec4 mask[4] = vec4[4](
+	HCOL vec4 mask[4] = vec4[4](
 		vec4(1, 0, 0, 0),
 		vec4(0, 1, 0, 0),
 		vec4(0, 0, 1, 0),
 		vec4(1, 1, 1, 0));
-	return sample_c(v_tex) * clamp((mask[i] + 0.5f), 0.0f, 1.0f);
+	HCOL vec4 m = clamp((mask[i] + 0.5f), 0.0f, 1.0f);
+	return sample_c(v_tex) * m;
 }
 
-vec4 ps_scanlines(uint i)
+HCOL vec4 ps_scanlines(uint i)
 {
-	vec4 mask[2] =
+	HCOL vec4 mask[2] =
 		{
 			vec4(1, 1, 1, 0),
 			vec4(0, 0, 0, 0)};
-
-	return sample_c(v_tex) * clamp((mask[i] + 0.5f), 0.0f, 1.0f);
+	HCOL vec4 m = clamp((mask[i] + 0.5f), 0.0f, 1.0f);
+	return sample_c(v_tex) * m;
 }
 
 #ifdef ps_copy
@@ -117,6 +125,8 @@ void ps_filter_complex() // triangular
 #endif
 
 #ifdef ps_filter_lottes
+// Stays 32-bit under half-precision colour: nearly all exp2/pow, which Bifrost has at 32 bits only, so 16-bit
+// colour here only adds conversions (measured +9.6% cycles on the polygon).
 
 #define MaskingType 4                      //[1|2|3|4] The type of CRT shadow masking used. 1: compressed TV style, 2: Aperture-grille, 3: Stretched VGA style, 4: VGA style.
 #define ScanBrightness -8.00               //[-16.0 to 1.0] The overall brightness of the scanline effect. Lower for darker, higher for brighter.
@@ -421,7 +431,7 @@ void ps_4x_rgss()
 	// One output pixel's step in v_tex along each source axis. When the present is rotated 90 or
 	// 270 degrees, the source's x runs along the swap chain image's y, so take both derivatives.
 	vec2 dxy = vec2(abs(dFdx(v_tex.x)) + abs(dFdy(v_tex.x)), abs(dFdx(v_tex.y)) + abs(dFdy(v_tex.y)));
-	vec3 color = vec3(0);
+	HCOL vec3 color = vec3(0); // four samples: the sum stays exact enough at 16 bits
 
 	float s = 1.0/8.0;
 	float l = 3.0/8.0;
@@ -440,7 +450,7 @@ void ps_automagical_supersampling()
 {
 	vec2 ratio = (u_source_size / u_target_size) * 0.5;
 	vec2 steps = floor(ratio);
-	vec3 col = sample_c(v_tex).rgb;
+	vec3 col = sample_c(v_tex).rgb; // 32-bit sum: many samples (16-bit would round at the 8-bit step past ~8)
 	float div = 1.0;
 
 	for (float y = 0.0; y < steps.y; y++)

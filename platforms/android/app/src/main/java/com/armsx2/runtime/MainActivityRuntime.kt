@@ -1105,7 +1105,9 @@ open class MainActivityRuntime : ComponentActivity() {
             )
             val (launchDriverSet, launchDriver) =
                 if (ctx != null) com.armsx2.LaunchExtras.resolveDriver(ctx, installedDrivers) else (false to null)
-            val picked = if (launchDriverSet) launchDriver else com.armsx2.CustomDriver.withBuiltIn(
+            // A launch extra asking for the system driver gets the built-in malisx2 where the APK
+            // carries one for this GPU, like a settings pick does: the system driver is not used there.
+            val picked = if (launchDriverSet) com.armsx2.CustomDriver.withBuiltIn(launchDriver, builtInDriver) else com.armsx2.CustomDriver.withBuiltIn(
                 installedDrivers.firstOrNull { it.id == pickedId }, builtInDriver)
             customDriverId.value = picked?.id
             // The core's malisx2 notice needs to know whether the pack is installed, not only which

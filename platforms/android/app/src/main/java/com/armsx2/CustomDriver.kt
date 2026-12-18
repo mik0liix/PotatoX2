@@ -450,6 +450,15 @@ object CustomDriver {
         else -> picked
     }
 
+    /** Whether the system Vulkan driver is offered at all: not on a GPU the APK's malisx2 drives
+     *  (it is installed there), since that driver gives the same picture and costs more. */
+    fun offersSystemDriver(installed: List<InstalledDriver>): Boolean = installed.none { it.id == BUILTIN_MALISX2_ID }
+
+    /** The id a driver list marks as running: [effectiveId], or the built-in malisx2 for "system"
+     *  where the system driver is not offered (a boot with no pick runs the built-in one). */
+    fun shownId(effectiveId: String?, installed: List<InstalledDriver>): String? =
+        effectiveId ?: BUILTIN_MALISX2_ID.takeIf { !offersSystemDriver(installed) }
+
     /** Recursively remove an installed driver. */
     fun delete(installed: InstalledDriver) {
         installed.driverDir.deleteRecursively()
