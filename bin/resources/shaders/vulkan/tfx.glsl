@@ -764,6 +764,34 @@ float trunc_fma(float a, float b, float c) { return trunc(a * b + c); }
 #else
 	#define GS_D1024 0
 #endif
+// Blend mix's 0..255 clamp as the output's saturate (exact): clamp(x / 255, 0, 1) is min(max(x, 0), 255) / 255 for
+// every x (the blend value and its / 255 are the same operations as before). Saves a min per channel. (Folding the
+// / 255 into the blend fma changed its rounding: device 0.1% px of a frame by 1-2, 2026-12-21.)
+#if HCOL_ON && SW_BLEND && defined(PS_BLEND_MIX) && PS_BLEND_MIX > 0 && !(defined(PS_BLEND_HW) && PS_BLEND_HW) && \
+	PS_BLEND_A != PS_BLEND_B && PS_DITHER == 0 && PS_FBMASK == 0 && PS_DST_FMT != FMT_16 && PS_DATE == 0 && PS_SHUFFLE == 0 && \
+	!(defined(PS_COLCLIP) && PS_COLCLIP) && !(defined(PS_COLCLIP_HW) && PS_COLCLIP_HW) && !(defined(PS_QUANTIZE_COLOR) && PS_QUANTIZE_COLOR) && !(defined(PS_SUBSTITUTE_ALPHA) && PS_SUBSTITUTE_ALPHA) && !(defined(PS_ROV_COLOR) && PS_ROV_COLOR) && !(defined(PS_NO_COLOR) && PS_NO_COLOR) && !(defined(PS_STENCIL_COUNTER) && PS_STENCIL_COUNTER) && !(defined(PS_PABE) && PS_PABE) && !(defined(HALF_MIXNORM) && HALF_MIXNORM == 0)
+	#define GS_MIXNORM 1
+#else
+	#define GS_MIXNORM 0
+#endif
+#if defined(HALF_MIX127) && HALF_MIX127
+	#define GS_MIX_BIAS (127.0f / 256.0f)
+#else
+	#define GS_MIX_BIAS (124.0f / 256.0f)
+#endif
+// A plain 16-bit shuffle (exact, 2026-12-21): the 16-bit pixel (lo, hi bytes) unpacked to 5-5-5-1, passed through
+// unchanged (decal, no blend / fog / test / mask) and packed back gives back lo and the low 7 bits of hi; only bit 15
+// is new (the alpha the unpack made from TA / AEM). So the pack is written from the bytes directly: the same values
+// to the bit, without the shift-and-mask round trip. The channels the pack does not write keep the unpacked values.
+#if PS_SHUFFLE && !PS_READ16_SRC && !PS_SHUFFLE_SAME && !(PS_PROCESS_BA == SHUFFLE_READWRITE && PS_PROCESS_RG == SHUFFLE_READWRITE) && \
+	PS_TFX == 1 && PS_TCC == 1 && PS_FOG == 0 && !SW_BLEND && PS_DITHER == 0 && PS_FBMASK == 0 && PS_DST_FMT != FMT_16 && \
+	PS_FBA == 0 && PS_DATE == 0 && PS_ATST == PS_ATST_NONE && PS_AA1 == 0 && PS_CHANNEL_FETCH == 0 && PS_DEPTH_FMT == 0 && \
+	!(defined(PS_FIXED_ONE_A) && PS_FIXED_ONE_A) && !(defined(PS_BLEND_HW) && PS_BLEND_HW) && !(defined(PS_BLEND_MIX) && PS_BLEND_MIX) && !(defined(PS_COLCLIP) && PS_COLCLIP) && !(defined(PS_COLCLIP_HW) && PS_COLCLIP_HW) && !(defined(PS_QUANTIZE_COLOR) && PS_QUANTIZE_COLOR) && !(defined(PS_SUBSTITUTE_ALPHA) && PS_SUBSTITUTE_ALPHA) && !(defined(PS_ROV_COLOR) && PS_ROV_COLOR) && !(defined(PS_STENCIL_COUNTER) && PS_STENCIL_COUNTER) && !(defined(PS_AF_IN_SRC1) && PS_AF_IN_SRC1) && !(defined(PS_BLEND_FACTOR_IN_ALPHA) && PS_BLEND_FACTOR_IN_ALPHA) && \
+	(!(PS_PROCESS_BA & SHUFFLE_READ) || PS_NO_COLOR1) && !(defined(HALF_SHUF16) && HALF_SHUF16 == 0)
+	#define GS_SHUF16 1
+#else
+	#define GS_SHUF16 0
+#endif
 // The alpha test as one 16-bit discard: the alpha is whole (+1024), so a >= AREF is a >= ceil(AREF) and a <= AREF is
 // a <= floor(AREF); the CPU packs 1024 + those as two 16-bit floats in GsCoord1.w, and "discard if a < t" becomes the
 // GPU's own compare-and-discard on 16-bit halves (no widen, no compare, no not).
@@ -1950,6 +1978,45 @@ bool atst(HCOL vec4 C)
 #endif
 }
 
+// The alpha test's fail, written as the direct compare (the colour is never NaN): "discard if a < aref" lets the
+// compiler fuse the compare into the GPU's compare-and-discard; !atst() kept a not between them.
+bool atst_fail(HCOL vec4 C)
+{
+#if GS_D1024
+	float a = C.a;
+	float aref = GsCoord1.z; // AREF + 1024 at 32 bits (fractional AREF kept): the offset costs nothing
+#elif HCOL_ON
+	// At 16 bits; the CPU put AREF on the 16-bit grid (GSHWDrawConfig::HalfGridAref), so every outcome is the 32-bit one.
+	HCOL float a = C.a;
+	HCOL float aref = AREF;
+#else
+	float a = C.a;
+	float aref = AREF;
+#endif
+
+#if PS_ATST == PS_ATST_LEQUAL
+
+	return (a > aref);
+
+#elif PS_ATST == PS_ATST_GEQUAL
+
+	return (a < aref);
+
+#elif PS_ATST == PS_ATST_EQUAL
+
+	return (abs(a - aref) > 0.5f);
+
+#elif PS_ATST == PS_ATST_NOTEQUAL
+
+	return (abs(a - aref) < 0.5f);
+
+#else
+
+	return false;
+
+#endif
+}
+
 HCOL vec4 fog(HCOL vec4 c, float f)
 {
 	#if PS_FOG && HCOL_ON && HALF_GS
@@ -2039,7 +2106,32 @@ HCOL vec4 ps_color()
 	HCOL vec4 T = sample_color(st);
 #endif
 
-	#if PS_SHUFFLE && !PS_READ16_SRC && !PS_SHUFFLE_SAME && !(PS_PROCESS_BA == SHUFFLE_READWRITE && PS_PROCESS_RG == SHUFFLE_READWRITE)
+	#if GS_SHUF16
+	{
+		uvec4 d = uvec4(T);
+		#if (PS_PROCESS_BA & SHUFFLE_READ)
+			const uint lo = d.b, hi = d.a;
+		#else
+			const uint lo = d.r, hi = d.g;
+		#endif
+		// The unpack's alpha, as the original computes it (AEM: any of the 15 colour bits).
+		HCOL float a = ((hi >= 128u) ? TA.y : ((PS_AEM == 0 || ((lo | (hi << 8)) & 0x7FFFu) != 0u) ? TA.x : 0.0f)) * 255.0f;
+		uint a7 = uint(a) & 0x80u;
+		#if (PS_PROCESS_BA & SHUFFLE_READ)
+			// Packed into b, a; r, g keep the unpacked values.
+			T.r = float((lo << 3) & 0xF8u);
+			T.g = float(((lo >> 2) & 0x38u) | ((hi << 6) & 0xC0u));
+			T.b = float(lo);
+			T.a = float((hi & 0x7Fu) | a7);
+		#else
+			// Packed into r, g; b, a keep the unpacked values.
+			T.r = float(lo);
+			T.g = float((hi & 0x7Fu) | a7);
+			T.b = float((hi << 1) & 0xF8u);
+			T.a = a;
+		#endif
+	}
+	#elif PS_SHUFFLE && !PS_READ16_SRC && !PS_SHUFFLE_SAME && !(PS_PROCESS_BA == SHUFFLE_READWRITE && PS_PROCESS_RG == SHUFFLE_READWRITE)
 		uvec4 denorm_c_before = uvec4(T);
 		#if (PS_PROCESS_BA & SHUFFLE_READ)
 			T.r = float((denorm_c_before.b << 3) & 0xF8u);
@@ -2171,7 +2263,9 @@ void ps_color_clamp_wrap(inout HCOLB vec3 C)
 #endif
 
 	// Correct the Color value based on the output format
-#if GS_D1024
+#if GS_MIXNORM
+	// No clamp here: the output's saturate does it (GS_MIXNORM).
+#elif GS_D1024
 	// No clamp here: the output's saturate does it for free (a negative blend sits below 1024 -> 0, above 1279 -> 255).
 #elif PS_COLCLIP == 0 && PS_COLCLIP_HW == 0
 	// Standard Clamp
@@ -2554,6 +2648,10 @@ void main()
 	#endif
 	}
 	bool atst_pass = true;
+#elif PS_ATST != PS_ATST_NONE && PS_AFAIL == AFAIL_KEEP
+	if (atst_fail(C))
+		DISCARD;
+	bool atst_pass = true;
 #else
 	bool atst_pass = atst(C);
 #endif
@@ -2615,7 +2713,9 @@ void main()
 	ps_blend(C, alpha_blend);
 
 	#if PS_SHUFFLE
-		#if !PS_READ16_SRC && !PS_SHUFFLE_SAME && !(PS_PROCESS_BA == SHUFFLE_READWRITE && PS_PROCESS_RG == SHUFFLE_READWRITE)
+		#if GS_SHUF16
+			// packed in ps_color already
+		#elif !PS_READ16_SRC && !PS_SHUFFLE_SAME && !(PS_PROCESS_BA == SHUFFLE_READWRITE && PS_PROCESS_RG == SHUFFLE_READWRITE)
 			uvec4 denorm_c_after = uvec4(C);
 			#if (PS_PROCESS_BA & SHUFFLE_READ)
 				C.b = float(((denorm_c_after.r >> 3) & 0x1Fu) | ((denorm_c_after.g << 2) & 0xE0u));
@@ -2689,6 +2789,8 @@ void main()
 		#endif
 		#if PS_COLCLIP_HW == 1
 			o_col0.rgb = vec3(C.rgb / 65535.0f);
+		#elif GS_MIXNORM
+			o_col0.rgb = clamp(Cout.rgb / 255.0f, 0.0f, 1.0f); // the saturate is the 0..255 clamp
 		#elif GS_D1024
 			o_col0.rgb = clamp(fma(Cout.rgb, vec3(1.0f / 255.0f), vec3(-1024.0f * (1.0f / 255.0f))), 0.0f, 1.0f); // saturate
 		#else

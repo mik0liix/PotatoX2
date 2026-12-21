@@ -7140,6 +7140,30 @@ static void AddShaderHeader(std::stringstream& ss, bool nonuniform)
 			return false;
 		}();
 		AddMacro(ss, "HALF_MIX127", mix127_off ? 0 : 1);
+		// debug.armsx2.shuf16 0 / DEBUG_ARMSX2_SHUF16=0: the plain 16-bit shuffle's unpack/pack round trip back.
+		static const bool shuf16_off = [] {
+			if (const char* e = std::getenv("DEBUG_ARMSX2_SHUF16"))
+				return e[0] == '0';
+#ifdef __ANDROID__
+			char v[PROP_VALUE_MAX] = {};
+			if (__system_property_get("debug.armsx2.shuf16", v) > 0)
+				return v[0] == '0';
+#endif
+			return false;
+		}();
+		AddMacro(ss, "HALF_SHUF16", shuf16_off ? 0 : 1);
+		// debug.armsx2.mixnorm 0 / DEBUG_ARMSX2_MIXNORM=0: blend mix's clamp and / 255 as separate steps again.
+		static const bool mixnorm_off = [] {
+			if (const char* e = std::getenv("DEBUG_ARMSX2_MIXNORM"))
+				return e[0] == '0';
+#ifdef __ANDROID__
+			char v[PROP_VALUE_MAX] = {};
+			if (__system_property_get("debug.armsx2.mixnorm", v) > 0)
+				return v[0] == '0';
+#endif
+			return false;
+		}();
+		AddMacro(ss, "HALF_MIXNORM", mixnorm_off ? 0 : 1);
 		// Measuring only (wrong picture): debug.armsx2.measnortread 1 / DEBUG_ARMSX2_MEASNORTREAD=1 replaces the in-tile
 		// colour read with a constant, to time what the read itself costs.
 		static const bool meas_nortread = [] {
