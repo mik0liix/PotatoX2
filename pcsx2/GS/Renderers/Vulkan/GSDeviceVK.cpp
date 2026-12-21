@@ -7063,18 +7063,9 @@ static void AddShaderHeader(std::stringstream& ss, bool nonuniform)
 			return false;
 		}();
 		AddMacro(ss, "HALF_GOUR16", gour16_off ? 0 : 1);
-		// debug.armsx2.halfrowskip 0 / DEBUG_ARMSX2_HALFROWSKIP=0: the 2-read filter always reads its second row (tfx.glsl).
-		static const bool rowskip_off = [] {
-			if (const char* e = std::getenv("DEBUG_ARMSX2_HALFROWSKIP"))
-				return e[0] == '0';
-#ifdef __ANDROID__
-			char v[PROP_VALUE_MAX] = {};
-			if (__system_property_get("debug.armsx2.halfrowskip", v) > 0)
-				return v[0] == '0';
-#endif
-			return false;
-		}();
-		AddMacro(ss, "HALF_ROWSKIP", rowskip_off ? 0 : 1);
+		// Sprites keep the 2-read filter with the row skip (tfx.glsl), no switch: the one-read form there measured only
+		// ~2% faster on the device and cost accuracy (mean 0.56 -> 0.86 vs exact, 2026-12-21).
+		AddMacro(ss, "HALF_ROWSKIP", 1);
 		// debug.armsx2.halffixpt 1 / DEBUG_ARMSX2_HALFFIXPT=1: the 2-read filter's coordinate in the GS's 12.4 fixed point
 		// (tfx.glsl GS_FIXPT). Off by default (2026-12-21): bit-identical but +6 instructions on Bifrost, whose
 		// float <-> int conversions cost more than floor / fract.
