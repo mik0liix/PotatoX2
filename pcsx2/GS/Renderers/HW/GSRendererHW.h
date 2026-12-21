@@ -507,6 +507,9 @@ private:
 	bool m_fast_stencil_shadow = false;
 
 	TextureShuffleInfo m_texture_shuffle;
+	// The draw's filter was replaced by a nearest read because every weight is 0 (EmulateTextureSampler, halfgrid):
+	// it stays a filtered draw for the sprite ramp (SetupIA), which leaves filtered draws alone.
+	bool m_half_grid_point = false;
 
 	u32 m_split_texture_shuffle_pages = 0;
 	u32 m_split_texture_shuffle_pages_high = 0;

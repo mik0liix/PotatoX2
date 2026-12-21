@@ -62,6 +62,9 @@ namespace
 #include "Config.h"
 #include "Host.h"
 #include "ShaderCacheVersion.h"
+#include <map>
+static bool PsMapOn();
+static void PsMapBind(const GSHWDrawConfig::PSSelector& ps);
 #include "ImGui/ImGuiManager.h"
 
 #include "common/WaitMap.h"
@@ -5425,17 +5428,20 @@ bool GSDeviceVK::CheckFormatSupport()
 
 void GSDeviceVK::DrawPrimitive()
 {
+	{ extern std::atomic<u64> g_swb_count[6]; g_swb_count[4].fetch_add(1, std::memory_order_relaxed); }
 	g_perfmon.Put(GSPerfMon::DrawCalls, 1);
 	vkCmdDraw(GetCurrentCommandBuffer(), m_vertex.count, 1, m_vertex.start, 0);
 }
 
 void GSDeviceVK::DrawIndexedPrimitive()
 {
+	{ extern std::atomic<u64> g_swb_count[6]; g_swb_count[4].fetch_add(1, std::memory_order_relaxed); }
 	DrawIndexedPrimitive(0, m_index.count);
 }
 
 void GSDeviceVK::DrawIndexedPrimitive(int offset, int count)
 {
+	{ extern std::atomic<u64> g_swb_count[6]; g_swb_count[4].fetch_add(1, std::memory_order_relaxed); }
 	pxAssert(offset + count <= (int)m_index.count);
 	g_perfmon.Put(GSPerfMon::DrawCalls, 1);
 	if (m_run_group_open)
@@ -5458,6 +5464,7 @@ void GSDeviceVK::DrawIndexedPrimitive(int offset, int count)
 
 void GSDeviceVK::DrawIndexedPrimitiveVSExpand(int offset, int count, bool vs_indexing, int vs_indexing_expansion)
 {
+	{ extern std::atomic<u64> g_swb_count[6]; g_swb_count[4].fetch_add(1, std::memory_order_relaxed); }
 	pxAssert(offset + count <= (int)m_index.count);
 
 	g_perfmon.Put(GSPerfMon::DrawCalls, 1);
@@ -6984,13 +6991,13 @@ static void AddShaderHeader(std::stringstream& ss, bool nonuniform)
 		// debug.armsx2.halfgs 1 / DEBUG_ARMSX2_HALFGS=1 turns it on.
 		static const int gs_off = [] {
 			if (const char* e = std::getenv("DEBUG_ARMSX2_HALFGS"))
-				return e[0] == '1' ? 0 : 1;
+				return e[0] == '0' ? 1 : 0;
 #ifdef __ANDROID__
 			char v[PROP_VALUE_MAX] = {};
-			if (__system_property_get("debug.armsx2.halfgs", v) > 0 && v[0] == '1')
-				return 0;
+			if (__system_property_get("debug.armsx2.halfgs", v) > 0 && v[0] == '0')
+				return 1;
 #endif
-			return 1;
+			return 0; // on (2026-12-20, the GS scheme)
 		}();
 		AddMacro(ss, "HALF_GS", (half >= 2 && !gs_off) ? 1 : 0);
 		// debug.armsx2.halfvary 0 / DEBUG_ARMSX2_HALFVARY=0: the flat colour varying at 32 bits (tfx.glsl HCOLV), to
@@ -7006,6 +7013,147 @@ static void AddShaderHeader(std::stringstream& ss, bool nonuniform)
 			return false;
 		}();
 		AddMacro(ss, "HALF_VARY", vary_off ? 0 : 1);
+		// debug.armsx2.halfrtread 0 / DEBUG_ARMSX2_HALFRTREAD=0: the in-tile colour read at 32 bits (tfx.glsl RTP).
+		static const bool rtread_off = [] {
+			if (const char* e = std::getenv("DEBUG_ARMSX2_HALFRTREAD"))
+				return e[0] == '0';
+#ifdef __ANDROID__
+			char v[PROP_VALUE_MAX] = {};
+			if (__system_property_get("debug.armsx2.halfrtread", v) > 0)
+				return v[0] == '0';
+#endif
+			return false;
+		}();
+		AddMacro(ss, "HALF_RTREAD", rtread_off ? 0 : 1);
+		// debug.armsx2.halffix44 0 / DEBUG_ARMSX2_HALFFIX44=0: GS filter polish part off (tfx.glsl GS_FIX44).
+		static const bool fix44_off = [] {
+			if (const char* e = std::getenv("DEBUG_ARMSX2_HALFFIX44"))
+				return e[0] == '0';
+#ifdef __ANDROID__
+			char v[PROP_VALUE_MAX] = {};
+			if (__system_property_get("debug.armsx2.halffix44", v) > 0)
+				return v[0] == '0';
+#endif
+			return false;
+		}();
+		AddMacro(ss, "HALF_FIX44", fix44_off ? 0 : 1);
+		// debug.armsx2.halfb1024 0 / DEBUG_ARMSX2_HALFB1024=0: GS filter polish part off (tfx.glsl GS_B1024).
+		// Its earlier G52 mismatch was the compiler folding the - 1024 into the fma (fixed with precise, ltfprobe 0 of
+		// 1048576 wrong); device frame equal to gs4 2026-12-21.
+		static const bool b1024_off = [] {
+			if (const char* e = std::getenv("DEBUG_ARMSX2_HALFB1024"))
+				return e[0] == '0';
+#ifdef __ANDROID__
+			char v[PROP_VALUE_MAX] = {};
+			if (__system_property_get("debug.armsx2.halfb1024", v) > 0)
+				return v[0] == '0';
+#endif
+			return false;
+		}();
+		AddMacro(ss, "HALF_B1024", b1024_off ? 0 : 1);
+		// debug.armsx2.halfgour16 0 / DEBUG_ARMSX2_HALFGOUR16=0: the Gouraud byte cut at 32 bits (tfx.glsl).
+		static const bool gour16_off = [] {
+			if (const char* e = std::getenv("DEBUG_ARMSX2_HALFGOUR16"))
+				return e[0] == '0';
+#ifdef __ANDROID__
+			char v[PROP_VALUE_MAX] = {};
+			if (__system_property_get("debug.armsx2.halfgour16", v) > 0)
+				return v[0] == '0';
+#endif
+			return false;
+		}();
+		AddMacro(ss, "HALF_GOUR16", gour16_off ? 0 : 1);
+		// debug.armsx2.halfrowskip 0 / DEBUG_ARMSX2_HALFROWSKIP=0: the 2-read filter always reads its second row (tfx.glsl).
+		static const bool rowskip_off = [] {
+			if (const char* e = std::getenv("DEBUG_ARMSX2_HALFROWSKIP"))
+				return e[0] == '0';
+#ifdef __ANDROID__
+			char v[PROP_VALUE_MAX] = {};
+			if (__system_property_get("debug.armsx2.halfrowskip", v) > 0)
+				return v[0] == '0';
+#endif
+			return false;
+		}();
+		AddMacro(ss, "HALF_ROWSKIP", rowskip_off ? 0 : 1);
+		// debug.armsx2.halffixpt 1 / DEBUG_ARMSX2_HALFFIXPT=1: the 2-read filter's coordinate in the GS's 12.4 fixed point
+		// (tfx.glsl GS_FIXPT). Off by default (2026-12-21): bit-identical but +6 instructions on Bifrost, whose
+		// float <-> int conversions cost more than floor / fract.
+		static const bool fixpt_off = [] {
+			if (const char* e = std::getenv("DEBUG_ARMSX2_HALFFIXPT"))
+				return e[0] != '1';
+#ifdef __ANDROID__
+			char v[PROP_VALUE_MAX] = {};
+			if (__system_property_get("debug.armsx2.halffixpt", v) > 0)
+				return v[0] != '1';
+#endif
+			return true;
+		}();
+		AddMacro(ss, "HALF_FIXPT", fixpt_off ? 0 : 1);
+		// debug.armsx2.halfrow1024 0 / DEBUG_ARMSX2_HALFROW1024=0: the 2-read filter's rows floored by the +1024 cut
+		// (tfx.glsl GS_ROW1024) off. Device frames 300/700/1200 equal to gs4 (2026-12-21, with the precise lerp).
+		static const bool row1024_on = [] {
+			if (const char* e = std::getenv("DEBUG_ARMSX2_HALFROW1024"))
+				return e[0] != '0';
+#ifdef __ANDROID__
+			char v[PROP_VALUE_MAX] = {};
+			if (__system_property_get("debug.armsx2.halfrow1024", v) > 0)
+				return v[0] != '0';
+#endif
+			return true;
+		}();
+		AddMacro(ss, "HALF_ROW1024", row1024_on ? 1 : 0);
+		// debug.armsx2.halfcoord16 0 / DEBUG_ARMSX2_HALFCOORD16=0: the 2-read filter's GS 12.4 coordinate off (tfx.glsl
+		// GS_COORD16).
+		static const bool coord16_off = [] {
+			if (const char* e = std::getenv("DEBUG_ARMSX2_HALFCOORD16"))
+				return e[0] == '0';
+#ifdef __ANDROID__
+			char v[PROP_VALUE_MAX] = {};
+			if (__system_property_get("debug.armsx2.halfcoord16", v) > 0)
+				return v[0] == '0';
+#endif
+			return false;
+		}();
+		AddMacro(ss, "HALF_COORD16", coord16_off ? 0 : 1);
+		// debug.armsx2.halfd1024 0 / DEBUG_ARMSX2_HALFD1024=0: the +1024 colour domain off (tfx.glsl GS_D1024).
+		// 2: blended draws only.
+		static const int d1024 = [] {
+			if (const char* e = std::getenv("DEBUG_ARMSX2_HALFD1024"); e && e[0] >= '0' && e[0] <= '2')
+				return e[0] - '0';
+#ifdef __ANDROID__
+			char v[PROP_VALUE_MAX] = {};
+			if (__system_property_get("debug.armsx2.halfd1024", v) > 0 && v[0] >= '0' && v[0] <= '2')
+				return v[0] - '0';
+#endif
+			return 1;
+		}();
+		AddMacro(ss, "HALF_D1024", d1024);
+		// debug.armsx2.mix127 0 / DEBUG_ARMSX2_MIX127=0: blend mix's bias back to PCSX2's 124/256.
+		static const bool mix127_off = [] {
+			if (const char* e = std::getenv("DEBUG_ARMSX2_MIX127"))
+				return e[0] == '0';
+#ifdef __ANDROID__
+			char v[PROP_VALUE_MAX] = {};
+			if (__system_property_get("debug.armsx2.mix127", v) > 0)
+				return v[0] == '0';
+#endif
+			return false;
+		}();
+		AddMacro(ss, "HALF_MIX127", mix127_off ? 0 : 1);
+		// Measuring only (wrong picture): debug.armsx2.measnortread 1 / DEBUG_ARMSX2_MEASNORTREAD=1 replaces the in-tile
+		// colour read with a constant, to time what the read itself costs.
+		static const bool meas_nortread = [] {
+			if (const char* e = std::getenv("DEBUG_ARMSX2_MEASNORTREAD"))
+				return e[0] == '1';
+#ifdef __ANDROID__
+			char v[PROP_VALUE_MAX] = {};
+			if (__system_property_get("debug.armsx2.measnortread", v) > 0)
+				return v[0] == '1';
+#endif
+			return false;
+		}();
+		if (meas_nortread)
+			AddMacro(ss, "MEAS_NORTREAD", 1);
 		// The shader's output at 16 bits too (tfx.glsl HOUT); debug.armsx2.halfout 0 / DEBUG_ARMSX2_HALFOUT=0 keeps it 32-bit.
 		static const int out_off = [] {
 			if (const char* e = std::getenv("DEBUG_ARMSX2_HALFOUT"))
@@ -9021,7 +9169,19 @@ VkPipeline GSDeviceVK::CreateTFXPipeline(const PipelineSelector& p)
 	// Marked dirty after the create, not before: a precompile worker's create can straddle a flush
 	// on the GS thread, and a flag set before it would be cleared by that flush and the new entry
 	// never written.
+	if (PsMapOn())
+	{
+		std::fprintf(stderr, "PSMAP sel tfx=%u tcc=%u fog=%u dither=%u fbmask=%u dst=%u fba=%u date=%u shuffle=%u fixa=%u rta=%u afs1=%u bfa=%u afail=%u q=%u sub=%u rov=%u colclip=%u cchw=%u mix=%u bhw=%u pabe=%u noc=%u am=%u ab=%u%u%u%u aa1=%u rinv=%u\n",
+			p.ps.tfx, p.ps.tcc, p.ps.fog, p.ps.dither, p.ps.fbmask, p.ps.dst_fmt, p.ps.fba, p.ps.date, p.ps.shuffle, p.ps.fixed_one_a,
+			p.ps.rta_correction, p.ps.af_in_src1, p.ps.blend_factor_in_alpha, static_cast<u32>(p.ps.afail), p.ps.quantize_color,
+			p.ps.substitute_alpha, p.ps.rov_color, p.ps.colclip, p.ps.colclip_hw, p.ps.blend_mix, p.ps.blend_hw, p.ps.pabe,
+			p.ps.no_color, p.ps.a_masked, p.ps.blend_a, p.ps.blend_b, p.ps.blend_c, p.ps.blend_d, static_cast<u32>(p.ps.aa1), p.ps.round_inv);
+		std::fprintf(stderr, "PSMAP pipe %016llx %016llx %p\n", static_cast<unsigned long long>(p.ps.key_lo),
+			static_cast<unsigned long long>(p.ps.key_hi), reinterpret_cast<void*>(fs));
+	}
 	VkPipeline pipeline = gpb.Create(m_device, g_vulkan_shader_cache->GetPipelineCache(false));
+	if (PsMapOn())
+		std::fprintf(stderr, "PSMAP pipeend\n");
 	g_vulkan_shader_cache->GetPipelineCache(true);
 	if (pipeline)
 	{
@@ -9308,6 +9468,7 @@ void GSDeviceVK::RecordTFXPipelineKey(const PipelineSelector& p)
 
 bool GSDeviceVK::BindDrawPipeline(const PipelineSelector& p)
 {
+	PsMapBind(p.ps);
 	VkPipeline pipeline = GetTFXPipeline(p);
 	if (pipeline == VK_NULL_HANDLE)
 		return false;
@@ -10018,6 +10179,7 @@ bool GSDeviceVK::InRenderPass()
 
 void GSDeviceVK::BeginRenderPass(VkRenderPass rp, const GSVector4i& rect)
 {
+	{ extern std::atomic<u64> g_swb_count[6]; g_swb_count[5].fetch_add(1, std::memory_order_relaxed); }
 	if (m_current_render_pass != VK_NULL_HANDLE)
 		EndRenderPass();
 
@@ -10685,8 +10847,28 @@ void GSDeviceVK::SetVSConstantBuffer(const GSHWDrawConfig::VSConstantBuffer& cb)
 		m_dirty_flags |= DIRTY_FLAG_VS_CONSTANT_BUFFER;
 }
 
-void GSDeviceVK::SetPSConstantBuffer(const GSHWDrawConfig::PSConstantBuffer& cb)
+void GSDeviceVK::SetPSConstantBuffer(const GSHWDrawConfig::PSConstantBuffer& cb_in)
 {
+	// The GS coordinate's per-draw constants (tfx.glsl GS_COORD16), from values already in the buffer, so they
+	// never make it dirty on their own.
+	GSHWDrawConfig::PSConstantBuffer cb = cb_in;
+	cb.GsCoord0 = GSVector4(16.0f * cb.WH.z, 16.0f * cb.WH.w, cb.HalfTexel.z * 0.125f * cb.STScale.x,
+		cb.HalfTexel.z * cb.STScale.x);
+	cb.GsCoord1 = GSVector4(2.0f * cb.HalfTexel.w * cb.STScale.y, cb.HalfTexel.w * cb.STScale.y,
+		cb.FogColor_AREF.w + 1024.0f, 0.0f); // z: AREF in the +1024 colour domain (GS_D1024)
+	{
+		// w: two 16-bit floats, 1024 + ceil(AREF) and 1024 + floor(AREF), for the whole alpha (tfx.glsl GS_ATST16).
+		// Clamped to 1023..1280, outside the alpha's 1024..1279: the test's outcome is the same.
+		const auto half_of_int = [](int n) -> u32 { // n in 512..2047: exact
+			const int e = (n >= 1024) ? 10 : 9;
+			return (static_cast<u32>(e + 15) << 10) | static_cast<u32>((n - (1 << e)) << (10 - e));
+		};
+		const float aref = cb.FogColor_AREF.w;
+		const int hi = 1024 + std::clamp(static_cast<int>(std::ceil(aref)), -1, 256);
+		const int lo = 1024 + std::clamp(static_cast<int>(std::floor(aref)), -1, 256);
+		const u32 packed = half_of_int(hi) | (half_of_int(lo) << 16);
+		std::memcpy(&cb.GsCoord1.w, &packed, sizeof(packed));
+	}
 	if (m_ps_cb_cache.Update(cb))
 		m_dirty_flags |= DIRTY_FLAG_PS_CONSTANT_BUFFER;
 }
@@ -11079,6 +11261,67 @@ bool GSDeviceVK::DateCopyLive(const GSHWDrawConfig& config)
 // Measurement (DEBUG_ARMSX2_H16STAT=1): what keeps the tfx shader off 16 bits, weighted by the drawn area.
 // Per draw: the texture (none / point / filtered), whether the vertex colour stays fractional (Gouraud not made
 // whole by a modulate/decal with the texture's alpha), fog, and COLCLIP_HW. Cumulative table every 20000 draws.
+// Measurement map (DEBUG_ARMSX2_PSMAP=1): drawn area per pixel-shader selector, dumped cumulatively every 100 vsyncs (GSRenderer::VSync),
+// and a marker around each TFX pipeline create so the driver's per-shader stats (BIFROST_MESA_DEBUG=shaderdb) that it
+// prints inside the create can be joined to the selector (tools/kfake/psmap.py).
+static bool PsMapOn()
+{
+	static const bool on = [] { const char* e = std::getenv("DEBUG_ARMSX2_PSMAP"); return e && e[0] == '1'; }();
+	return on;
+}
+struct PsMapEntry
+{
+	GSHWDrawConfig::PSSelector ps;
+	double area = 0;
+	u64 draws = 0;
+};
+static std::map<std::pair<u64, u64>, PsMapEntry>& PsMapTable()
+{
+	static std::map<std::pair<u64, u64>, PsMapEntry> t;
+	return t;
+}
+static double& PsMapPendingArea()
+{
+	static double a = 0;
+	return a;
+}
+static void PsMapDraw(const GSHWDrawConfig& c)
+{
+	if (!PsMapOn())
+		return;
+	// Counted when the pipeline is bound (PsMapBind), under the selector the pipeline was built from.
+	PsMapPendingArea() = static_cast<double>(std::max(0, c.drawarea.width())) * std::max(0, c.drawarea.height());
+}
+static void PsMapBind(const GSHWDrawConfig::PSSelector& ps)
+{
+	if (!PsMapOn())
+		return;
+	PsMapEntry& e = PsMapTable()[{ps.key_lo, ps.key_hi}];
+	e.ps = ps;
+	e.area += PsMapPendingArea();
+	e.draws++;
+}
+void GSPsMapVSync()
+{
+	if (!PsMapOn())
+		return;
+	static u64 presents = 0;
+	if (++presents % 100 != 0)
+		return;
+	std::fprintf(stderr, "PSMAP dump %llu\n", static_cast<unsigned long long>(presents));
+	for (const auto& [k, e] : PsMapTable())
+	{
+		const auto& p = e.ps;
+		std::fprintf(stderr,
+			"PSMAP k %016llx %016llx %.0f %llu ltf=%u int=%u ltf2=%u tfx=%u iip=%u fog=%u swb=%u loop=%u bhw=%u mix=%u atst=%u "
+			"date=%u aem=%u pal=%u fbmask=%u texfb=%u tcc=%u fst=%u wms=%u ab=%u%u%u%u outnb=%u\n",
+			static_cast<unsigned long long>(k.first), static_cast<unsigned long long>(k.second), e.area,
+			static_cast<unsigned long long>(e.draws), p.ltf, p.half_int, p.half_ltf2, p.tfx, p.iip, p.fog, p.IsSWBlending() ? 1u : 0u,
+			p.IsFeedbackLoopRT() ? 1u : 0u, p.blend_hw, p.blend_mix, static_cast<u32>(p.atst), p.date, p.aem_fmt, p.pal_fmt, p.fbmask,
+			p.tex_is_fb, p.tcc, p.fst, p.wms, p.blend_a, p.blend_b, p.blend_c, p.blend_d, p.half_out_nb);
+	}
+}
+
 static void H16Stat(const GSHWDrawConfig& c)
 {
 	static const int on = [] { const char* e = std::getenv("DEBUG_ARMSX2_H16STAT"); return e && e[0] == '1'; }();
@@ -11093,6 +11336,16 @@ static void H16Stat(const GSHWDrawConfig& c)
 	static double px_int = 0, px_ltf = 0;
 	px_int += c.ps.half_int ? a : 0.0;
 	px_ltf += (c.ps.half_int && c.ps.ltf) ? a : 0.0;
+	// Of the integer filter: the 2-read form and why the rest stays on 4 reads (first reason that holds).
+	static double px_ltf2 = 0, px_why[7] = {}, px_aem[3][2] = {};
+	if (c.ps.half_int && c.ps.ltf)
+	{
+		if (c.ps.half_ltf2)
+			px_ltf2 += a;
+		else
+			px_why[c.ps.pal_fmt ? 0 : c.ps.aem_fmt ? (px_aem[c.ps.aem_fmt == 1 ? 0 : 2][c.ps.aem] += a, 1) : (c.ps.wms >= 2 || c.ps.wmt >= 2) ? 2 : c.ps.region_rect ? 3 :
+				c.ps.tex_is_fb ? 4 : (c.ps.shuffle || c.ps.channel) ? 5 : 6] += a;
+	}
 	// Draws whose colour stays 32-bit in tfx.glsl (blend modes handing the blender fractions).
 	static double px_32 = 0, px_32m = 0;
 	px_32 += (c.ps.blend_hw >= 2 || c.ps.blend_mix) ? a : 0.0;
@@ -11105,6 +11358,11 @@ static void H16Stat(const GSHWDrawConfig& c)
 	static const char* tn[3] = {"none", "point", "filtered"};
 	std::fprintf(stderr, "H16STAT draws %llu px %.0f  half_int %.2f%% (of it the integer filter %.2f%%)\n",
 		static_cast<unsigned long long>(draws), tot, 100.0 * px_int / tot, 100.0 * px_ltf / tot);
+	std::fprintf(stderr, "H16STAT filter: 2-read %.2f%%  4-read pal %.2f aem %.2f clamp %.2f region %.2f fb %.2f shuffle %.2f other %.2f\n",
+		100.0 * px_ltf2 / tot, 100.0 * px_why[0] / tot, 100.0 * px_why[1] / tot, 100.0 * px_why[2] / tot,
+		100.0 * px_why[3] / tot, 100.0 * px_why[4] / tot, 100.0 * px_why[5] / tot, 100.0 * px_why[6] / tot);
+	std::fprintf(stderr, "H16STAT aem: fmt24 aem0 %.2f aem1 %.2f  fmt16 aem0 %.2f aem1 %.2f\n", 100.0 * px_aem[0][0] / tot,
+		100.0 * px_aem[0][1] / tot, 100.0 * px_aem[2][0] / tot, 100.0 * px_aem[2][1] / tot);
 	std::fprintf(stderr, "H16STAT 32-bit blend modes %.3f%% (second pass %.3f%%)\n", 100.0 * px_32 / tot, 100.0 * px_32m / tot);
 	for (int h = 0; h < 2; h++)
 		for (int t = 0; t < 3; t++)
@@ -11135,6 +11393,7 @@ static bool HalfOutNoBlend()
 void GSDeviceVK::DoRenderHW(GSHWDrawConfig& config)
 {
 	H16Stat(config);
+	PsMapDraw(config);
 #ifdef __ANDROID__
 	// Ceiling measurement: the strip chain is the shuffles that write a 64-wide target, read one, or
 	// write a strip of at most 66 columns in place.
@@ -11988,6 +12247,9 @@ void GSDeviceVK::DoRenderHW(GSHWDrawConfig& config)
 		pipe.cms = config.alpha_second_pass.colormask;
 		pipe.dss = config.alpha_second_pass.depth;
 		pipe.bs = config.blend;
+		// The second pass's selector is a copy of the first's from before the backend set this bit: without it a
+		// no-blend second pass under 16-bit colour wrote its output at 32 bits (converted and divided at 32).
+		pipe.ps.half_out_nb = HalfOutNoBlend() && !pipe.bs.enable;
 		if (BindDrawPipeline(pipe))
 		{
 			DeclareDrawFeedbackLoop(config, pipe);
@@ -12808,6 +13070,25 @@ void GSDeviceVK::SendHWDraw(const GSHWDrawConfig& config, GSTextureVK* draw_rt, 
 	if ((one_barrier || full_barrier) && !(config.IsFeedbackLoopRT(m_pipeline_selector.ps) || config.IsFeedbackLoopDepth(m_pipeline_selector.ps))) [[unlikely]]
 		Console.Warning("VK: Possible unnecessary barrier detected.");
 #endif
+	extern std::atomic<u64> g_swb_count[6];
+	g_swb_count[3].fetch_add(1, std::memory_order_relaxed);
+	// Measurement (DEBUG_ARMSX2_PASSSTAT=1): draws with one barrier / per-primitive barriers, and primitives split.
+	{
+		static const int on = [] { const char* e = std::getenv("DEBUG_ARMSX2_PASSSTAT"); return e && e[0] == '1'; }();
+		if (on)
+		{
+			static u64 draws = 0, one = 0, full = 0, fullprims = 0, fetch = 0;
+			draws++;
+			one += one_barrier;
+			full += full_barrier;
+			fullprims += full_barrier ? config.indices_per_prim ? config.nindices / config.indices_per_prim : 0 : 0;
+			fetch += (config.ps.IsFeedbackLoopRT() ? 1 : 0);
+			if (draws % 2000 == 0)
+				std::fprintf(stderr, "BARSTAT draws %llu one %llu full %llu fullprims %llu rtread %llu\n",
+					(unsigned long long)draws, (unsigned long long)one, (unsigned long long)full,
+					(unsigned long long)fullprims, (unsigned long long)fetch);
+		}
+	}
 	VkDependencyFlags barrier_flags = GetFeedbackBarrierDependencyFlags();
 
 	std::array<VkImageMemoryBarrier, 2> barriers;

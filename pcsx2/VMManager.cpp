@@ -913,6 +913,9 @@ void VMManager::LoadCoreSettings(SettingsInterface& si)
 				EmuConfig.GS.Renderer = GSRendererType::Null;
 			else if (std::strcmp(value, "ogl") == 0)
 				EmuConfig.GS.Renderer = GSRendererType::OGL;
+			// sw: the software renderer, the GS's own integer arithmetic -- the reference the GS scheme is checked against.
+			else if (std::strcmp(value, "sw") == 0)
+				EmuConfig.GS.Renderer = GSRendererType::SW;
 		}
 	}
 #endif

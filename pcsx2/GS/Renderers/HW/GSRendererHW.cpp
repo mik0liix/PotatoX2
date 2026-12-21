@@ -45,10 +45,46 @@ static bool HalfFilt2()
 			return e[0] == '0';
 #ifdef __ANDROID__
 		char v[PROP_VALUE_MAX] = {};
-		if (__system_property_get("debug.armsx2.halffilt", v) > 0 && v[0] == '0')
-			return true;
+		if (__system_property_get("debug.armsx2.halffilt", v) > 0)
+			return v[0] == '0';
+#endif
+		return false; // on again 2026-12-21: with the +1024 cut (tfx.glsl GS_B1024) the 2-read form's row value
+		              // turns into the GS's byte in one 32-bit fma and one paired conversion; half the texture
+		              // reads of the 4-texel form, bit-exact against it on the polygon
+	}();
+	return !off;
+}
+
+// debug.armsx2.halfltf24 0 / DEBUG_ARMSX2_HALFLTF24=0: a 24-bit texture (AEM off) keeps the 4-read filter. On, its rows
+// are blended by the hardware like a 32-bit one: the alpha is TA0 for every texel, so a lerp of it is TA0 again.
+static bool HalfLtf24()
+{
+	static const bool off = [] {
+		if (const char* e = std::getenv("DEBUG_ARMSX2_HALFLTF24"))
+			return e[0] == '0';
+#ifdef __ANDROID__
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.halfltf24", v) > 0)
+			return v[0] == '0';
 #endif
 		return false;
+	}();
+	return !off;
+}
+
+// debug.armsx2.halfgrid 1 / DEBUG_ARMSX2_HALFGRID=1 turns it on. Off by default (2026-12-21): exact on the polygon but
+// the device's GoW2 bloom differs (mean 8.6 on frame 300); the cause is not found yet (the sprite ramp is not it).
+static bool HalfGrid1()
+{
+	static const bool off = [] {
+		if (const char* e = std::getenv("DEBUG_ARMSX2_HALFGRID"))
+			return e[0] != '1';
+#ifdef __ANDROID__
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.halfgrid", v) > 0)
+			return v[0] != '1';
+#endif
+		return true;
 	}();
 	return !off;
 }
@@ -65,41 +101,34 @@ static bool HalfSwBlend()
 		if (__system_property_get("debug.armsx2.halfswb", v) > 0)
 			return v[0] - '0';
 #endif
-		return 0; // off: tfx.glsl HCOLB keeps those modes on the hardware blender with a 32-bit blend stage (cheaper)
+		return 1; // on (2026-12-20, the GS scheme): blended in the shader in whole numbers as the GS does; 0 keeps the HW blender
 	}();
 	return mode == 2 || (mode != 0 && GSHWDrawConfig::s_half_color_aref);
 }
 
-// Measurement: debug.armsx2.halfswmask, which of HalfSwBlend's mode groups go to the shader (default all 31):
-// 1 blend mix, 2 colour-dest blend, 4 zero-to-one range, 8 multipass group, 16 BLEND_HW2/3.
+// Which of HalfSwBlend's mode groups go to the shader: 1 blend mix, 2 colour-dest blend, 4 zero-to-one range,
+// 8 multipass group, 16 BLEND_HW2/3. Blend mix and the zero-to-one range stay on the hardware blender (2026-12-21, the user's compromise; no
+// switch back, the exact form is not playable): with the 127/256 bias (tfx.glsl HALF_MIX127) the Mali blender floors
+// as the GS does except where the shader's term would go below 0, and the target read is gone.
 static int HalfSwMask()
 {
-	static const int mask = [] {
-		if (const char* e = std::getenv("DEBUG_ARMSX2_HALFSWMASK"))
-			return static_cast<int>(std::strtol(e, nullptr, 10));
-#ifdef __ANDROID__
-		char v[PROP_VALUE_MAX] = {};
-		if (__system_property_get("debug.armsx2.halfswmask", v) > 0)
-			return static_cast<int>(std::strtol(v, nullptr, 10));
-#endif
-		return 31;
-	}();
-	return mask;
+	return 26; // blend mix (1) and the zero-to-one range (4, God of War II's haze) on the hardware blender
 }
 
-// Off by default (2026-12-18): the GS's integer filter is exact to the GS but not to the 32-bit picture and cost +16%
+// On by default since 2026-12-20 (the user's GS scheme: repeat the GS, speed later); debug.armsx2.halfint 0 turns it off.
+// Was off (2026-12-18): the GS's integer filter is exact to the GS but not to the 32-bit picture and cost +16%
 // frag on the G52; without it 16-bit colour matched 32 bits to 0 px at equal speed. debug.armsx2.halfint 1 turns it on.
 static bool HalfIntTexels()
 {
 	static const int off = [] {
 		if (const char* e = std::getenv("DEBUG_ARMSX2_HALFINT"))
-			return e[0] == '1' ? 0 : 1;
+			return e[0] == '0' ? 1 : 0;
 #ifdef __ANDROID__
 		char v[PROP_VALUE_MAX] = {};
-		if (__system_property_get("debug.armsx2.halfint", v) > 0 && v[0] == '1')
-			return 0;
+		if (__system_property_get("debug.armsx2.halfint", v) > 0 && v[0] == '0')
+			return 1;
 #endif
-		return 1;
+		return 0; // on (2026-12-20, the GS scheme)
 	}();
 	return !off && GSHWDrawConfig::s_half_color_aref;
 }
@@ -7594,7 +7623,7 @@ bool GSRendererHW::SetupIA(float target_scale, float sx, float sy, bool req_vert
 					m_conf.ps.sprite_ramp = features.sprite_ramp && m_conf.vs.tme && m_conf.vs.fst && m_conf.ps.fst &&
 					                        !m_conf.vs.sprite_edge_clamp && !m_texture_shuffle && !m_conf.ps.shuffle &&
 					                        !m_channel_shuffle_width && !m_channel_shuffle_rebuilt_quad && !m_conf.ps.channel &&
-					                        !m_conf.sampler.biln && !m_conf.ps.ltf;
+					                        !m_conf.sampler.biln && !m_conf.ps.ltf && !m_half_grid_point;
 					m_conf.vs.sprite_ramp = m_conf.ps.sprite_ramp;
 
 					if (req_vert_backup)
@@ -10960,6 +10989,7 @@ __ri static constexpr u8 EffectiveClamp(u8 clamp, bool has_region)
 __ri void GSRendererHW::EmulateTextureSampler(const GSTextureCache::Target* rt, const GSTextureCache::Target* ds, GSTextureCache::Source* tex,
 	const TextureMinMaxResult& tmm, GSDevice::RecycledTexture& src_copy)
 {
+	m_half_grid_point = false;
 	// don't overwrite the texture when using channel shuffle, but keep the palette
 	if (!m_channel_shuffle)
 	{
@@ -11195,6 +11225,34 @@ __ri void GSRendererHW::EmulateTextureSampler(const GSTextureCache::Target* rt, 
 
 	// Half-precision colour, whole numbers only: a bilinear draw on an 8-bit texture is filtered in the shader the
 	// GS's way (4-bit weights, integer lerp; tfx.glsl PS_HALF_INT), so no texel is ever fractional.
+	// A 1:1 sprite on the texel grid (texel extent = pixel extent, the same fraction at the start, fixed-point UVs, native
+	// resolution): every pixel's 4-bit weight is 0 on both axes, so the GS's filter returns the texel itself. Read it
+	// with one nearest read instead of the filter (GoW2: ~95% of the filtered pixels are such effect passes).
+	// debug.armsx2.halfgrid 0 / DEBUG_ARMSX2_HALFGRID=0 keeps the filter.
+	{
+		static const bool st_on = [] { const char* e = std::getenv("DEBUG_ARMSX2_H16STAT"); return e && e[0] == '1'; }();
+		if (st_on && bilinear && m_vt.m_primclass == GS_SPRITE_CLASS)
+		{
+			static double why[6] = {};
+			static u64 n = 0;
+			const double a = static_cast<double>(m_r.width()) * m_r.height();
+			why[!HalfIntTexels() ? 0 : trilinear ? 1 : !PRIM->FST ? 2 : GetUpscaleMultiplier() != 1.0f ? 3 : tex->GetScale() != 1.0f ? 4 : 5] += a;
+			if (++n % 2000 == 0)
+				std::fprintf(stderr, "H16STAT grid gate: noint %.0f tril %.0f stq %.0f up %.0f texscale %.0f pass %.0f (Mpx)\n", why[0] / 1e6,
+					why[1] / 1e6, why[2] / 1e6, why[3] / 1e6, why[4] / 1e6, why[5] / 1e6);
+		}
+	}
+	if (bilinear && HalfIntTexels() && HalfGrid1() && !trilinear && m_vt.m_primclass == GS_SPRITE_CLASS && PRIM->FST &&
+		GetUpscaleMultiplier() == 1.0f && tex->GetScale() == 1.0f)
+	{
+		const GSVector4 dp = m_vt.m_max.p - m_vt.m_min.p, dt = m_vt.m_max.t - m_vt.m_min.t;
+		const GSVector4 fp = m_vt.m_min.p - m_vt.m_min.p.floor(), ft = m_vt.m_min.t - m_vt.m_min.t.floor();
+		if (dt.x == dp.x && dt.y == dp.y && ft.x == fp.x && ft.y == fp.y)
+		{
+			bilinear = false;
+			m_half_grid_point = true;
+		}
+	}
 	const bool half_ltf = HalfIntTexels() && bilinear && tex->m_texture->GetFormat() == GSTexture::Format::Color && !psm.depth;
 	const bool emu_sampler = shader_emulated_sampler || half_ltf;
 	m_conf.ps.ltf = bilinear && emu_sampler;
@@ -11323,11 +11381,48 @@ __ri void GSRendererHW::EmulateTextureSampler(const GSTextureCache::Target* rt, 
 		m_conf.sampler.triln != 3 && m_conf.sampler.triln != 5 && !m_conf.ps.depth_fmt && !psm.depth;
 	// The 2-read filter (PS_HALF_LTF2): a plain 32-bit texture the hardware can blend along a row itself -- no palette,
 	// no AEM, no region clamp/repeat, no feedback read. Its sampler filters linearly; debug.armsx2.halffilt 0 keeps 4 reads.
-	m_conf.ps.half_ltf2 = m_conf.ps.half_int && m_conf.ps.ltf && HalfFilt2() && m_conf.ps.aem_fmt == 0 && m_conf.ps.pal_fmt == 0 &&
+	m_conf.ps.half_ltf2 = m_conf.ps.half_int && m_conf.ps.ltf && HalfFilt2() &&
+		(m_conf.ps.aem_fmt == 0 || (m_conf.ps.aem_fmt == 1 && m_conf.ps.aem == 0 && HalfLtf24())) && m_conf.ps.pal_fmt == 0 &&
 		m_conf.ps.wms < 2 && m_conf.ps.wmt < 2 && !m_conf.ps.region_rect && !m_conf.ps.tex_is_fb && !m_conf.ps.shuffle &&
 		!m_conf.ps.channel;
 	if (m_conf.ps.half_ltf2)
 		m_conf.sampler.biln = 1;
+	// Measurement (DEBUG_ARMSX2_H16STAT=1): what the integer filter's pixels are (by the draw rectangle): triangles,
+	// 1:1 sprites on the grid / half a texel off / other offsets, scaled sprites (2:1 down, other).
+	if (m_conf.ps.ltf && m_conf.ps.half_int)
+	{
+		static const bool st_on = [] { const char* e = std::getenv("DEBUG_ARMSX2_H16STAT"); return e && e[0] == '1'; }();
+		if (st_on)
+		{
+			static double px[8] = {};
+			static u64 n = 0;
+			const double a = static_cast<double>(m_r.width()) * m_r.height();
+			const GSVector4 dp = m_vt.m_max.p - m_vt.m_min.p, dt = m_vt.m_max.t - m_vt.m_min.t;
+			int k;
+			if (m_vt.m_primclass != GS_SPRITE_CLASS)
+				k = 0;
+			else if (dt.x == dp.x && dt.y == dp.y)
+			{
+				const GSVector4 o = (m_vt.m_min.t - m_vt.m_min.p);
+				const float ox = o.x - std::floor(o.x), oy = o.y - std::floor(o.y);
+				k = (ox == 0.0f && oy == 0.0f) ? 1 : (ox == 0.5f && oy == 0.5f) ? 2 : 3;
+			}
+			else if (std::abs(dt.x - 2.0f * dp.x) < 0.01f && std::abs(dt.y - 2.0f * dp.y) < 0.01f)
+				k = 4;
+			else
+				k = 5;
+			px[k] += a;
+			px[6 + !PRIM->FST] += (k >= 1 && k <= 3) ? a : 0.0;
+			if (++n % 2000 == 0)
+			{
+				double t = 0;
+				for (int i = 0; i < 6; i++)
+					t += px[i];
+				std::fprintf(stderr, "H16STAT filter px: tri %.1f%%  1:1 grid %.1f%% half %.1f%% other %.1f%%  2:1 %.1f%%  scaled %.1f%%  (1:1 fst %.1f%% stq %.1f%%)\n",
+					100 * px[0] / t, 100 * px[1] / t, 100 * px[2] / t, 100 * px[3] / t, 100 * px[4] / t, 100 * px[5] / t, 100 * px[6] / t, 100 * px[7] / t);
+			}
+		}
+	}
 
 	// A sprite that minifies a GS-memory texture under a nearest sampler reads the texel its NATIVE
 	// pixel would have read, not the one its own device sample point lands on. The whole rule, the

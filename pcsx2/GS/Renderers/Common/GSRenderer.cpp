@@ -1141,8 +1141,21 @@ static GSVector4 RemotePlayArea(const GSVector4& draw_rect)
 }
 #endif
 
+void GSPsMapVSync(); // GSDeviceVK.cpp, measurement map (DEBUG_ARMSX2_PSMAP)
+
 void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 {
+	GSPsMapVSync();
+	{
+		static const int on = [] { const char* e = std::getenv("DEBUG_ARMSX2_SWBMAP"); return e && e[0] == '1'; }();
+		static u64 vs = 0;
+		extern std::atomic<u64> g_swb_count[6];
+		if (on && ++vs % 10 == 0)
+			std::fprintf(stderr, "SWBCOUNT vsync %llu renderhw %llu deferred %llu nodefer %llu send %llu vkdraw %llu passes %llu\n",
+				(unsigned long long)vs, (unsigned long long)g_swb_count[0].load(), (unsigned long long)g_swb_count[1].load(),
+				(unsigned long long)g_swb_count[2].load(), (unsigned long long)g_swb_count[3].load(),
+				(unsigned long long)g_swb_count[4].load(), (unsigned long long)g_swb_count[5].load());
+	}
 	s_vsync_count++;
 
 	if (GSConfig.ShouldDump(s_n, g_perfmon.GetFrame()))

@@ -1343,8 +1343,126 @@ void GSDevice::StretchRectAutoMask(GSTexture* sTex, GSTexture* dTex, bool red, b
 	StretchRectAutoMask(sTex, dTex, GSVector4(dTex->GetRect()), red, green, blue, alpha, src_bpp, dst_bpp);
 }
 
+// Measurement (DEBUG_ARMSX2_SWBMAP=1): every draw the renderer submits, by its final blend class (the 16-bit
+// shader's HCOLB test: blend mix, BLEND_HW 2..6; then other HW-blended, unblended), and whether it reads the RT.
+// The primitives are rasterised on the CPU at GS pixel centres to count fragments, pixels covered at least once,
+// and the fragments in draws whose primitives overlap (a fragment over one of the same draw must wait for it
+// when the shader reads the RT).
+// Measurement (DEBUG_ARMSX2_SWBMAP=1): draw-path counters, printed at VSync (GSRenderer.cpp): RenderHW calls,
+// deferred to the pass scheduler, not deferrable, backend SendHWDraw calls, vk draw calls, render passes begun.
+std::atomic<u64> g_swb_count[6] = {};
+static void SwbMap(const GSHWDrawConfig& c)
+{
+	static const int on = [] { const char* e = std::getenv("DEBUG_ARMSX2_SWBMAP"); return e && e[0] == '1'; }();
+	if (!on)
+		return;
+	struct Cell { u64 draws, prims, frags, uniq, ovdraws, ovfrags, prevhit; };
+	static std::vector<u8> prev;
+	static int pox = 0, poy = 0, pW = 0, pH = 0;
+	static const void* prt = nullptr;
+	u64 prevhit = 0;
+	static Cell cells[4][2] = {};
+	static u64 calls = 0;
+	static std::vector<u8> bm;
+	const int cls = c.ps.blend_mix ? 0 : c.ps.blend_hw >= 2 ? 1 : c.blend.enable ? 2 : 3;
+	const int rd = c.ps.IsFeedbackLoopRT() ? 1 : 0;
+	const bool sprite = c.vs.expand == GSHWDrawConfig::VSExpand::Sprite;
+	const bool tri = !sprite && c.topology == GSHWDrawConfig::Topology::Triangle && c.indices_per_prim == 3;
+	struct P { float x[3], y[3]; int n; };
+	std::vector<P> prims;
+	if (sprite)
+		for (u32 i = 0; i + 1 < c.nverts; i += 2)
+			prims.push_back({{c.verts[i].XYZ.X / 16.0f, c.verts[i + 1].XYZ.X / 16.0f, 0}, {c.verts[i].XYZ.Y / 16.0f, c.verts[i + 1].XYZ.Y / 16.0f, 0}, 2});
+	else if (tri && c.indices)
+		for (u32 i = 0; i + 2 < c.nindices; i += 3)
+		{
+			P p{{}, {}, 3};
+			for (int k = 0; k < 3; k++) { p.x[k] = c.verts[c.indices[i + k]].XYZ.X / 16.0f; p.y[k] = c.verts[c.indices[i + k]].XYZ.Y / 16.0f; }
+			prims.push_back(p);
+		}
+	float X0 = 1e9f, Y0 = 1e9f, X1 = -1e9f, Y1 = -1e9f;
+	for (const P& p : prims)
+		for (int k = 0; k < p.n; k++) { X0 = std::min(X0, p.x[k]); X1 = std::max(X1, p.x[k]); Y0 = std::min(Y0, p.y[k]); Y1 = std::max(Y1, p.y[k]); }
+	u64 frags = 0, uniq = 0;
+	if (!prims.empty() && X1 > X0 && Y1 > Y0)
+	{
+		const int ox = static_cast<int>(std::floor(X0)), oy = static_cast<int>(std::floor(Y0));
+		const int W = std::min(4096, static_cast<int>(std::ceil(X1)) - ox + 1), H = std::min(4096, static_cast<int>(std::ceil(Y1)) - oy + 1);
+		bm.assign(static_cast<size_t>(W) * H, 0);
+		for (const P& p : prims)
+		{
+			float px0 = p.x[0], px1 = p.x[0], py0 = p.y[0], py1 = p.y[0];
+			for (int k = 1; k < p.n; k++) { px0 = std::min(px0, p.x[k]); px1 = std::max(px1, p.x[k]); py0 = std::min(py0, p.y[k]); py1 = std::max(py1, p.y[k]); }
+			const int xa = std::max(0, static_cast<int>(std::ceil(px0 - 0.5f)) - ox), xb = std::min(W, static_cast<int>(std::ceil(px1 - 0.5f)) - ox);
+			const int ya = std::max(0, static_cast<int>(std::ceil(py0 - 0.5f)) - oy), yb = std::min(H, static_cast<int>(std::ceil(py1 - 0.5f)) - oy);
+			const float area = p.n == 3 ? (p.x[1] - p.x[0]) * (p.y[2] - p.y[0]) - (p.x[2] - p.x[0]) * (p.y[1] - p.y[0]) : 1.0f;
+			if (area == 0.0f)
+				continue;
+			for (int y = ya; y < yb; y++)
+				for (int x = xa; x < xb; x++)
+				{
+					if (p.n == 3)
+					{
+						const float cx = x + ox + 0.5f, cy = y + oy + 0.5f;
+						bool in = true;
+						for (int k = 0; k < 3 && in; k++)
+						{
+							const int k1 = (k + 1) % 3;
+							const float e = ((p.x[k1] - p.x[k]) * (cy - p.y[k]) - (p.y[k1] - p.y[k]) * (cx - p.x[k])) * (area > 0 ? 1.0f : -1.0f);
+							in = e > 0.0f || (e == 0.0f && (p.y[k1] - p.y[k] < 0.0f || (p.y[k1] == p.y[k] && p.x[k1] - p.x[k] > 0.0f)));
+						}
+						if (!in)
+							continue;
+					}
+					u8& b = bm[static_cast<size_t>(y) * W + x];
+					if (prt == c.rt && c.rt)
+					{
+						const int qx = x + ox - pox, qy = y + oy - poy;
+						prevhit += qx >= 0 && qy >= 0 && qx < pW && qy < pH && prev[static_cast<size_t>(qy) * pW + qx];
+					}
+					frags++;
+					uniq += b == 0;
+					b = 1;
+				}
+		}
+	}
+	if (!prims.empty() && X1 > X0 && Y1 > Y0)
+	{
+		prev.swap(bm);
+		pox = static_cast<int>(std::floor(X0)); poy = static_cast<int>(std::floor(Y0));
+		pW = std::min(4096, static_cast<int>(std::ceil(X1)) - pox + 1); pH = std::min(4096, static_cast<int>(std::ceil(Y1)) - poy + 1);
+		prt = c.rt;
+	}
+	else
+		prt = nullptr;
+	Cell& e = cells[cls][rd];
+	e.prevhit += prevhit;
+	e.draws++;
+	e.prims += prims.size();
+	e.frags += frags;
+	e.uniq += uniq;
+	e.ovdraws += frags > uniq;
+	e.ovfrags += frags > uniq ? frags : 0;
+	if (++calls % 2000 == 0)
+	{
+		static const char* const names[4] = {"mix", "hw2-6", "hwblend", "none"};
+		for (int a = 0; a < 4; a++)
+			for (int r = 0; r < 2; r++)
+				if (cells[a][r].draws)
+					std::fprintf(stderr, "SWBMAP %s rd%d draws %llu prims %llu frags %llu uniq %llu ovdraws %llu ovfrags %llu prevhit %llu\n", names[a], r,
+						(unsigned long long)cells[a][r].draws, (unsigned long long)cells[a][r].prims, (unsigned long long)cells[a][r].frags,
+						(unsigned long long)cells[a][r].uniq, (unsigned long long)cells[a][r].ovdraws, (unsigned long long)cells[a][r].ovfrags,
+						(unsigned long long)cells[a][r].prevhit);
+		std::fprintf(stderr, "SWBMAP calls %llu\n", (unsigned long long)calls);
+	}
+}
+
 void GSDevice::RenderHW(GSHWDrawConfig& config)
 {
+	SwbMap(config);
+	g_swb_count[0].fetch_add(1, std::memory_order_relaxed);
+	if (GSConfig.CoalesceRenderPasses)
+		g_swb_count[GSPassScheduler::IsDeferrable(config) ? 1 : 2].fetch_add(1, std::memory_order_relaxed);
 	if (StripFuseTake(config))
 		return;
 	if (m_rows_defer)

@@ -743,6 +743,35 @@ float trunc_fma(float a, float b, float c) { return trunc(a * b + c); }
 #define SW_BLEND (PS_BLEND_A || PS_BLEND_B || PS_BLEND_D)
 #define SW_BLEND_NEEDS_RT (SW_BLEND && (PS_BLEND_A == 1 || PS_BLEND_B == 1 || PS_BLEND_C == 1 || PS_BLEND_D == 1))
 #define SW_AD_TO_HW (PS_BLEND_C == 1 && PS_A_MASKED)
+
+// The +1024 colour domain (HALF_D1024, 0 = off): from the texture function to the output every colour is held as
+// value + 1024. From 1024 to 2047 a 16-bit float steps by exactly 1, so a fused multiply-add rounded toward zero there
+// IS the GS's integer floor: the modulate (C * T) >> 7 and the blend Cd + ((Cs - Cd) * A >> 7) lose their trunc, the
+// in-tile read becomes one fma (* 255.375 + 1024: within [k, k + 0.62] for the read k / 255), the difference of two
+// colours drops the offset by itself, a negative blend lands below 1024 and the clamp takes it to 0 as before, and
+// the output's / 255 takes the offset off inside the same fma. Only the plain shape of the heaviest draws: modulate,
+// no fog / dither / mask / wrap, blend none or Cd + (Cs - Cd) * As|Af.
+#if HCOL_ON && defined(HALF_GS) && HALF_GS && defined(HALF_RTZ) && HALF_RTZ && !(defined(HALF_D1024) && HALF_D1024 == 0) && \
+	PS_TFX == 0 && PS_TCC == 1 && PS_FOG == 0 && PS_DITHER == 0 && PS_FBMASK == 0 && PS_DST_FMT == FMT_32 && \
+	PS_FBA == 0 && PS_DATE == 0 && PS_SHUFFLE == 0 && PS_AA1 == 0 && !(defined(PS_FIXED_ONE_A) && PS_FIXED_ONE_A) && \
+	!(defined(PS_AF_IN_SRC1) && PS_AF_IN_SRC1) && !(defined(PS_BLEND_FACTOR_IN_ALPHA) && PS_BLEND_FACTOR_IN_ALPHA) && \
+	PS_AFAIL == AFAIL_KEEP && !(defined(PS_QUANTIZE_COLOR) && PS_QUANTIZE_COLOR) && !(defined(PS_SUBSTITUTE_ALPHA) && PS_SUBSTITUTE_ALPHA) && !(defined(PS_ROV_COLOR) && PS_ROV_COLOR) && \
+	!(defined(PS_STENCIL_COUNTER) && PS_STENCIL_COUNTER) && !(defined(PS_COLCLIP) && PS_COLCLIP) && !(defined(PS_COLCLIP_HW) && PS_COLCLIP_HW) && !(defined(PS_BLEND_MIX) && PS_BLEND_MIX) && \
+	!(defined(PS_BLEND_HW) && PS_BLEND_HW) && !(defined(PS_PABE) && PS_PABE) && !(defined(PS_NO_COLOR) && PS_NO_COLOR) && !SW_AD_TO_HW && \
+	(!SW_BLEND || (PS_BLEND_A == 0 && PS_BLEND_B == 1 && PS_BLEND_C != 1 && PS_BLEND_D == 1)) && \
+	!(defined(HALF_D1024) && HALF_D1024 == 2 && !SW_BLEND) // 2: blended draws only
+	#define GS_D1024 1
+#else
+	#define GS_D1024 0
+#endif
+// The alpha test as one 16-bit discard: the alpha is whole (+1024), so a >= AREF is a >= ceil(AREF) and a <= AREF is
+// a <= floor(AREF); the CPU packs 1024 + those as two 16-bit floats in GsCoord1.w, and "discard if a < t" becomes the
+// GPU's own compare-and-discard on 16-bit halves (no widen, no compare, no not).
+#if GS_D1024 && PS_AFAIL == AFAIL_KEEP && (PS_ATST == PS_ATST_GEQUAL || PS_ATST == PS_ATST_LEQUAL)
+	#define GS_ATST16 1
+#else
+	#define GS_ATST16 0
+#endif
 #define AFAIL_NEEDS_RT (PS_AFAIL == AFAIL_ZB_ONLY || PS_AFAIL == AFAIL_RGB_ONLY || PS_AFAIL == AFAIL_RGB_ONLY_SW_Z)
 #define AFAIL_NEEDS_DEPTH (PS_AFAIL == AFAIL_FB_ONLY || PS_AFAIL == AFAIL_RGB_ONLY_SW_Z)
 #define ZTST_NEEDS_DEPTH (PS_ZTST == ZTST_GEQUAL || PS_ZTST == ZTST_GREATER)
@@ -763,7 +792,8 @@ float trunc_fma(float a, float b, float c) { return trunc(a * b + c); }
 layout(std140, set = 0, binding = 1) uniform cb1
 {
 	vec3 FogColor;
-	float AREF;
+	// A byte on the 16-bit grid (HalfGridAref): loaded at 16 bits under 16-bit colour, so the alpha test compares 16 to 16.
+	HCOL float AREF;
 	vec4 WH;
 	vec2 TA;
 	float MaxDepthPS;
@@ -787,6 +817,8 @@ layout(std140, set = 0, binding = 1) uniform cb1
 	uint SubstituteAlphaValue;
 	uint DitherPhase;
 	vec4 NativeTexelGrid;
+	vec4 GsCoord0; // GS_COORD16 per-draw constants (GSDevice.h PSConstantBuffer)
+	vec4 GsCoord1;
 };
 
 layout(location = 0) in VSOutput
@@ -844,8 +876,17 @@ layout(location = 0) in VSOutput
 	float sample_from_depth() { return rov_depth_value; }
 #endif
 
+// The GS scheme (PS_HALF_INT without the 2-read hardware filter): every texel is a byte, so it is read at 16 bits and
+// made the integer there (U8_OF4: a 16-bit k / 255 is within 1/8 of k after * 255, which + 0.5 and trunc land on k).
+// Shuffles and channel reads keep 32: they take bits out of the value with their own conversions.
+#if HCOL_ON && defined(PS_HALF_INT) && PS_HALF_INT && !(PS_LTF && PS_HALF_LTF2) && !PS_SHUFFLE && !PS_CHANNEL && \
+	!PS_DEPTH_FMT && !PS_TEX_IS_FB && !(defined(HALF_TEXREAD) && HALF_TEXREAD == 0)
+	#define TEXP mediump
+#else
+	#define TEXP
+#endif
 #if NEEDS_TEX
-layout(set = 1, binding = 0) uniform sampler2D Texture;
+layout(set = 1, binding = 0) uniform TEXP sampler2D Texture;
 layout(set = 1, binding = 1) uniform texture2D Palette;
 #endif
 
@@ -860,15 +901,31 @@ layout(set = 1, binding = 1) uniform texture2D Palette;
 			float sample_from_depth() { return texelFetch(DepthSampler, ivec2(gl_FragCoord.xy), 0).r; }
 		#endif
 	#else
+		// The in-tile colour read at 16 bits under 16-bit colour (an 8-bit target: the colclip target is 16-bit and keeps
+		// 32). Every user turns it back into the whole byte (U8_OF4 or a compare against a byte boundary), which a
+		// 16-bit k / 255 still gives exactly; read at 32 it costs a load twice as wide and a conversion per channel.
+		#if HCOL_ON && !(defined(PS_COLCLIP_HW) && PS_COLCLIP_HW) && !(defined(HALF_RTREAD) && HALF_RTREAD == 0)
+			#define RTP mediump
+		#else
+			#define RTP
+		#endif
 		// Must consider each case separately since the input attachment indices must be consecutive.
 		#if (PS_FEEDBACK_LOOP_IS_NEEDED_RT && !PS_ROV_COLOR) && (PS_FEEDBACK_LOOP_IS_NEEDED_DEPTH && !PS_ROV_DEPTH)
-			layout(input_attachment_index = 0, set = 1, binding = 2) uniform subpassInput RtSampler;
+			layout(input_attachment_index = 0, set = 1, binding = 2) uniform RTP subpassInput RtSampler;
 			layout(input_attachment_index = 1, set = 1, binding = 4) uniform subpassInput DepthSampler;
-			vec4 sample_from_rt() { return subpassLoad(RtSampler); }
+			#if defined(MEAS_NORTREAD) && MEAS_NORTREAD
+			RTP vec4 sample_from_rt() { return vec4(0.5f); } // measuring only (wrong picture): the cost of the in-tile read
+			#else
+			RTP vec4 sample_from_rt() { return subpassLoad(RtSampler); }
+			#endif
 			float sample_from_depth() { return subpassLoad(DepthSampler).r; }
 		#elif (PS_FEEDBACK_LOOP_IS_NEEDED_RT && !PS_ROV_COLOR)
-			layout(input_attachment_index = 0, set = 1, binding = 2) uniform subpassInput RtSampler;
-			vec4 sample_from_rt() { return subpassLoad(RtSampler); }
+			layout(input_attachment_index = 0, set = 1, binding = 2) uniform RTP subpassInput RtSampler;
+			#if defined(MEAS_NORTREAD) && MEAS_NORTREAD
+			RTP vec4 sample_from_rt() { return vec4(0.5f); } // measuring only (wrong picture): the cost of the in-tile read
+			#else
+			RTP vec4 sample_from_rt() { return subpassLoad(RtSampler); }
+			#endif
 		#elif (PS_FEEDBACK_LOOP_IS_NEEDED_DEPTH && !PS_ROV_DEPTH)
 			layout(input_attachment_index = 0, set = 1, binding = 4) uniform subpassInput DepthSampler;
 			float sample_from_depth() { return subpassLoad(DepthSampler).r; }
@@ -1056,7 +1113,7 @@ vec4 sample_c_af(vec2 uv, float uv_w)
 }
 #endif
 
-vec4 sample_c(vec2 uv)
+TEXP vec4 sample_c(vec2 uv)
 {
 #if PS_TEX_IS_FB
 	return sample_from_rt();
@@ -1088,6 +1145,22 @@ vec4 sample_c(vec2 uv)
 #else
 	return textureLod(Texture, uv, 0); // No lod
 #endif
+#endif
+}
+
+// sample_c for a coordinate already times STScale (GS_COORD16 folds it into its per-draw constants).
+TEXP vec4 sample_c_scaled(vec2 uv)
+{
+#if PS_TEX_IS_FB || PS_REGION_RECT || PS_ADJS || PS_ADJT
+	return sample_c(uv / STScale); // not reached: GS_COORD16 is off for these
+#elif PS_ANISOTROPIC_FILTERING > 1
+	return sample_c_af(uv, vsIn.t.w);
+#elif PS_AUTOMATIC_LOD == 1
+	return texture(Texture, uv);
+#elif PS_MANUAL_LOD == 1
+	return textureLod(Texture, uv, manual_lod(vsIn.t.w));
+#else
+	return textureLod(Texture, uv, 0);
 #endif
 }
 
@@ -1183,9 +1256,9 @@ vec4 clamp_wrap_uv(vec4 uv)
 	return uv;
 }
 
-mat4 sample_4c(vec4 uv)
+TEXP mat4 sample_4c(vec4 uv)
 {
-	mat4 c;
+	TEXP mat4 c;
 
 	c[0] = sample_c(uv.xy);
 	c[1] = sample_c(uv.zy);
@@ -1486,6 +1559,52 @@ HCOL vec4 lerp_gs(HCOL vec4 a, HCOL vec4 b, HCOL float w)
 }
 #endif
 
+// GS filter polish (2026-12-21), each with its own off switch (HALF_FIX44 / HALF_B1024 = 0).
+#if HCOL_ON && PS_HALF_INT && PS_LTF && !(defined(HALF_FIX44) && HALF_FIX44 == 0)
+	#define GS_FIX44 1
+#else
+	#define GS_FIX44 0
+#endif
+// The GS's fixed-point texel coordinate (12.4): one conversion to an integer x16, then the texel is its high bits and
+// the 4-bit weight its low bits, as the GS has them -- no floor / fract / weight cut. 2-read filter only; HALF_FIXPT 0 = off.
+#if HCOL_ON && PS_HALF_INT && PS_LTF && PS_HALF_LTF2 && !(defined(HALF_FIXPT) && HALF_FIXPT == 0)
+	#define GS_FIXPT 1
+#else
+	#define GS_FIXPT 0
+#endif
+// The 2-read filter's rows + 1024 (GS_B1024's row half alone, own switch HALF_ROW1024 1 = on): the row value
+// times 255 + 1024 at 32 bits (highp temporaries, so the compiler cannot run the fma at 16 bits), then the
+// toward-zero conversion to 16 bits is the floor (step 1 from 1024 to 2047). Saves the 8 floors of the rows.
+// The GS's own coordinate (HALF_COORD16, 0 = off): the 2-read filter takes texel and weight from one 12.4 value
+// R = floor(16 * (st * size - 0.5)) as the GS does (texel = R >> 4, weight = R & 15), kept as a float. The scaling by
+// 16 is exact, so floor(R) is the same number the separate fract/floor of the default path gives, to the bit; it saves
+// the per-pixel weight of the other axis and the 16-bit round trip of the old weight.
+#if HCOL_ON && PS_HALF_INT && PS_LTF && PS_HALF_LTF2 && !GS_FIXPT && !(defined(HALF_COORD16) && HALF_COORD16 == 0) && \
+	!PS_TEX_IS_FB && !PS_REGION_RECT && !PS_ADJS && !PS_ADJT
+	#define GS_COORD16 1
+#else
+	#define GS_COORD16 0
+#endif
+// One read (the user's chosen compromise, 2026-12-21; no switch back: the exact 2-read form is not playable): the hardware filter takes both weights of the GS
+// coordinate (k / 16, exact in its 8-bit weights) in one bilinear read, and one floor follows. The GS floors the rows
+// first, then the column: this can come out 1 higher on some pixels. Saves a texture read and the second row's maths.
+#if GS_COORD16 && !(defined(HALF_ROWSKIP) && HALF_ROWSKIP && PS_FST)
+	#define GS_LTF1 1
+#else
+	#define GS_LTF1 0
+#endif
+#if HCOL_ON && PS_HALF_INT && PS_LTF && PS_HALF_LTF2 && defined(HALF_RTZ) && HALF_RTZ && PS_AEM_FMT == FMT_32 && \
+	defined(HALF_ROW1024) && HALF_ROW1024
+	#define GS_ROW1024 1
+#else
+	#define GS_ROW1024 0
+#endif
+#if HCOL_ON && PS_HALF_INT && PS_LTF && defined(HALF_RTZ) && HALF_RTZ && PS_AEM_FMT == FMT_32 && \
+	!(defined(HALF_B1024) && HALF_B1024 == 0)
+	#define GS_B1024 1
+#else
+	#define GS_B1024 0
+#endif
 HCOL vec4 sample_color(vec2 st)
 {
 	#if PS_TCOFFSETHACK
@@ -1509,11 +1628,20 @@ HCOL vec4 sample_color(vec2 st)
 		#if PS_LTF
 		{
 			uv = st.xyxy + HalfTexel;
+			#if GS_FIXPT || GS_COORD16
+				// w is set by the 2-read block below from the fixed-point coordinate.
+			#elif GS_FIX44
+				// The GS's 4-bit weight at 16 bits for both axes at once: the exact 32-bit fraction, cut toward zero to
+				// 16 bits (every 1/16 step is on the 16-bit grid, so the cut never crosses one), then floor(f * 16) / 16.
+				HCOL vec2 f = fract(fma(st, WH.zw, vec2(-0.5f)));
+				w = floor(min(f, vec2(0.99951171875f)) * 16.0f) * (1.0f / 16.0f);
+			#else
 			vec2 dd = fract(st * WH.zw - 0.5f); // the same texel-space value the 2-read filter floors (one rounding path)
 			#if PS_FST == 0
 				dd = clamp(dd, vec2(0.0f), vec2(0.9999999f));
 			#endif
 			w = floor(dd * 16.0f) * (1.0f / 16.0f); // the GS's 4-bit fraction
+			#endif
 		}
 		#else
 			uv = st.xyxy;
@@ -1526,14 +1654,73 @@ HCOL vec4 sample_color(vec2 st)
 		{
 			// Texel space once; 1 / size from HalfTexel (0.5 / size) instead of a divide.
 			vec2 inv = HalfTexel.zw * 2.0f;
+		#if GS_FIXPT
+			// q = floor(16 * (st * size - 0.5)): the GS's 12.4 coordinate (the fma is the same one scaled by 16, exactly).
+			// Texel = q >> 4, weight = q & 15. The row's sample point (texel + 0.5 + w.x) / size is (q.x + 8) / 16 / size,
+			// the same value as before to the bit; the rows sit at their texel centres.
+			ivec2 q = ivec2(floor(fma(st, WH.zw * 16.0f, vec2(-8.0f))));
+			float x = float(q.x + 8) * (inv.x * (1.0f / 16.0f));
+			float y0 = float((q.y & ~15) + 8) * (inv.y * (1.0f / 16.0f));
+			w = vec2(0.0f, float(q.y & 15) * (1.0f / 16.0f));
+		#elif GS_COORD16
+			// Constants from GsCoord0/1, worked out once per draw; the sample points come out already times STScale.
+			vec2 R = floor(fma(st, GsCoord0.xy, vec2(-8.0f)));
+			float x = fma(R.x, GsCoord0.z, GsCoord0.w);   // (texel + 0.5 + weight) / size = (R.x + 8) / 16 / size
+			float ry = R.y * (1.0f / 16.0f);
+			float iy = floor(ry);                         // texel row = R.y >> 4
+			float y0 = fma(iy, GsCoord1.x, GsCoord1.y);   // its centre
+			w = vec2(0.0f, ry - iy);                      // (R.y & 15) / 16, exact
+		#else
 			vec2 p = st * WH.zw - 0.5f;
 			vec2 i = floor(p);
 			float x = (i.x + 0.5f + float(w.x)) * inv.x;
 			float y0 = (i.y + 0.5f) * inv.y;
-			vec4 r0 = sample_c(vec2(x, y0));
-			vec4 r1 = sample_c(vec2(x, y0 + inv.y));
+		#endif
+		#if GS_COORD16
+			#define LTF2_SAMPLE(p) sample_c_scaled(p)
+			#define LTF2_STEP GsCoord1.x
+		#else
+			#define LTF2_SAMPLE(p) sample_c(p)
+			#define LTF2_STEP inv.y
+		#endif
+		#if GS_LTF1
+			// Both axes at the GS weight: (R + 8) / 16 / size, the bilinear read does the rest.
+			float y1 = fma(R.y, GsCoord1.x * (1.0f / 16.0f), GsCoord1.y);
+			vec4 r0 = LTF2_SAMPLE(vec2(x, y1));
+			vec4 r1 = r0;
+		#else
+			vec4 r0 = LTF2_SAMPLE(vec2(x, y0));
+		#endif
+		#if GS_LTF1
+		#elif defined(HALF_ROWSKIP) && HALF_ROWSKIP && PS_AUTOMATIC_LOD == 0 && PS_ANISOTROPIC_FILTERING <= 1 && PS_FST
+			// A pixel on a texel row (vertical weight 0, every 1:1 sprite) takes nothing from the second row: the lerp
+			// gives the first row exactly, so that read is skipped (explicit LOD, so the branch is safe). Sprites only
+			// (texel coordinates): on a 3D surface the weight is almost never 0 and the branch costs ~8 operations.
+			vec4 r1 = r0;
+			if (w.y != 0.0f)
+				r1 = LTF2_SAMPLE(vec2(x, y0 + LTF2_STEP));
+		#else
+			vec4 r1 = LTF2_SAMPLE(vec2(x, y0 + LTF2_STEP));
+		#endif
+		#if GS_ROW1024
+			highp vec4 h0 = fma(r0, vec4(255.0f), vec4(1024.0f + 1.0f / 32.0f));
+			highp vec4 h1 = fma(r1, vec4(255.0f), vec4(1024.0f + 1.0f / 32.0f));
+			c[0] = h0;
+			c[2] = h1;
+		#elif GS_B1024
+			// Row value + 1024 at 32 bits, then cut toward zero to 16 bits: from 1024 to 2047 the 16-bit step is 1, so
+			// the cut is the floor (the +1/32 as before covers the filter's own rounding).
+			c[0] = fma(r0, vec4(255.0f), vec4(1024.0f + 1.0f / 32.0f));
+			c[2] = fma(r1, vec4(255.0f), vec4(1024.0f + 1.0f / 32.0f));
+		#else
 			c[0] = floor(fma(r0, vec4(255.0f), vec4(1.0f / 32.0f)));
 			c[2] = floor(fma(r1, vec4(255.0f), vec4(1.0f / 32.0f)));
+		#endif
+		#if PS_AEM_FMT == FMT_24
+			// 24-bit texture, AEM off (the only one sent here): every texel's alpha is TA0, so is the lerp's.
+			c[0].a = U8_OF(TA.x);
+			c[2].a = c[0].a;
+		#endif
 		}
 #else
 		uv = clamp_wrap_uv(uv);
@@ -1555,7 +1742,13 @@ HCOL vec4 sample_color(vec2 st)
 	#endif
 	for (uint i = 0; i < taps; i++)
 	{
+	#if GS_B1024
+		// byte + 1024 in one toward-zero fma: c * 255.375 lies in [k, k + 0.62] for the read k / 255 (even 1 ulp off),
+		// and from 1024 to 2047 a 16-bit float steps by 1, so the rounding itself floors to k + 1024.
+		c[i] = fma(c[i], vec4(255.375f), vec4(1024.0f));
+	#else
 		c[i] = U8_OF4(c[i]);
+	#endif
 		#if (PS_AEM_FMT == FMT_24)
 			c[i].a = (PS_AEM == 0 || any(notEqual(c[i].rgb, vec3(0.0f)))) ? U8_OF(TA.x) : 0.0f;
 		#elif (PS_AEM_FMT == FMT_16)
@@ -1563,12 +1756,25 @@ HCOL vec4 sample_color(vec2 st)
 		#endif
 	}
 
-	#if PS_LTF && PS_HALF_LTF2 && defined(HALF_RTZ) && HALF_RTZ
+	#if PS_LTF && PS_HALF_LTF2 && (GS_B1024 || GS_ROW1024)
+		// precise: otherwise the compiler folds the - 1024 into the fma's addend (fma(d, w, c - 1024)), the sum leaves
+		// the 1024..2047 range where a 16-bit step is 1, and the toward-zero rounding no longer floors (ltfprobe).
+	#if GS_LTF1
+		precise HCOL vec4 t = c[0] - 1024.0f; // the one read's floor
+	#else
+		precise HCOL vec4 t = fma(c[2] - c[0], vec4(w.y), c[0]) - 1024.0f; // on the integer grid: the GS's floor
+	#endif
+	#elif PS_LTF && PS_HALF_LTF2 && defined(HALF_RTZ) && HALF_RTZ
 		// a + floor((b - a) * f / 16) in one rounding: the exact value is >= 0 and toward-zero rounding never passes
 		// below an integer, so its floor is the GS's (exact for every a, b, f).
 		HCOL vec4 t = floor(fma(c[2] - c[0], vec4(w.y), c[0]));
 	#elif PS_LTF && PS_HALF_LTF2
 		HCOL vec4 t = lerp_gs(c[0], c[2], w.y);
+	#elif PS_LTF && GS_B1024
+		// a + (b - a) * f / 16 in [1024, 1279]: the toward-zero fma lands on the integer grid, i.e. it is the GS's floor.
+		precise HCOL vec4 t0 = fma(c[1] - c[0], vec4(w.x), c[0]);
+		precise HCOL vec4 t1 = fma(c[3] - c[2], vec4(w.x), c[2]);
+		precise HCOL vec4 t = fma(t1 - t0, vec4(w.y), t0) - 1024.0f; // precise: see the 2-read form
 	#elif PS_LTF
 		HCOL vec4 t = lerp_gs(lerp_gs(c[0], c[1], w.x), lerp_gs(c[2], c[3], w.x), w.y);
 	#else
@@ -1667,6 +1873,11 @@ HCOL vec4 sample_color(vec2 st)
 #endif
 HCOL vec4 tfx(HCOL vec4 T, CVTX vec4 C)
 {
+#if GS_D1024
+	// (C * T) >> 7, + 1024: the fma's toward-zero rounding at 1024..2047 is the floor (C / 128 is exact).
+	precise HCOL vec4 FxT1024 = fma(C * (1.0f / 128.0f), T, vec4(1024.0f));
+	return min(FxT1024, vec4(1024.0f + 255.0f));
+#endif
 	HCOL vec4 C_out;
 #if HCOL_ON && PS_IIP != 0 && !HALF_GS
 	HCOL vec4 FxT = trunc((C * T) / 128.0f); // fractional C: at 32 bits, as the original; the result is whole
@@ -1704,7 +1915,10 @@ HCOL vec4 tfx(HCOL vec4 T, CVTX vec4 C)
 
 bool atst(HCOL vec4 C)
 {
-#if HCOL_ON
+#if GS_D1024
+	float a = C.a;
+	float aref = GsCoord1.z; // AREF + 1024 at 32 bits (fractional AREF kept): the offset costs nothing
+#elif HCOL_ON
 	// At 16 bits; the CPU put AREF on the 16-bit grid (GSHWDrawConfig::HalfGridAref), so every outcome is the 32-bit one.
 	HCOL float a = C.a;
 	HCOL float aref = AREF;
@@ -1843,7 +2057,14 @@ HCOL vec4 ps_color()
 	#endif
 
 #if HCOL_ON && HALF_GS && PS_IIP != 0
+	#if !(defined(HALF_GOUR16) && HALF_GOUR16 == 0) && defined(HALF_RTZ) && HALF_RTZ
+	// Cut to 16 bits toward zero first (paired): 0..2047 are on the 16-bit grid, so the cut never passes an
+	// integer and trunc(max(c, 0)) is the same; max and trunc then run on pairs. HALF_GOUR16 0: the 32-bit form.
+	HCOL vec4 cg = vsIn.c;
+	HCOL vec4 C = tfx(T, trunc(max(cg, vec4(0.0f)))); // the GS stores the Gouraud colour per pixel as a byte
+	#else
 	HCOL vec4 C = tfx(T, trunc(max(vsIn.c, vec4(0.0f)))); // the GS stores the Gouraud colour per pixel as a byte
+	#endif
 #else
 	HCOL vec4 C = tfx(T, vsIn.c);
 #endif
@@ -1950,7 +2171,9 @@ void ps_color_clamp_wrap(inout HCOLB vec3 C)
 #endif
 
 	// Correct the Color value based on the output format
-#if PS_COLCLIP == 0 && PS_COLCLIP_HW == 0
+#if GS_D1024
+	// No clamp here: the output's saturate does it for free (a negative blend sits below 1024 -> 0, above 1279 -> 255).
+#elif PS_COLCLIP == 0 && PS_COLCLIP_HW == 0
 	// Standard Clamp
 	C = clamp(C, vec3(0.0f), vec3(255.0f));
 #endif
@@ -1980,6 +2203,21 @@ void ps_color_clamp_wrap(inout HCOLB vec3 C)
 void ps_blend(inout HCOLB vec4 Color, inout HCOLB vec4 As_rgba)
 {
 	float As = As_rgba.a;
+
+	#if GS_D1024 && SW_BLEND
+	{
+		// Cd + ((Cs - Cd) * A >> 7) in the +1024 domain: Cs - Cd1024 + 1024 is Cs - Cd, and the toward-zero fma floors.
+		precise HCOLB vec3 Cd1024 = fma(sample_from_rt().rgb, vec3(255.375f), vec3(1024.0f));
+		#if PS_BLEND_C == 2
+			HCOLB float A = Af;
+		#else
+			HCOLB float A = As_rgba.a;
+		#endif
+		precise HCOLB vec3 r = fma(Color.rgb - Cd1024, vec3(A), Cd1024);
+		Color.rgb = r;
+		return;
+	}
+	#endif
 
 	#if SW_BLEND
 
@@ -2090,6 +2328,12 @@ void ps_blend(inout HCOLB vec4 Color, inout HCOLB vec4 As_rgba)
 		// But they don't.  Details here: https://github.com/PCSX2/pcsx2/pull/6809#issuecomment-1211473399
 		// Based on the scripts at the above link, the ideal choice for Intel GPUs is 126/256, AMD 120/256.  Nvidia is a lost cause.
 		// 124/256 seems like a reasonable compromise, providing the correct answer 99.3% of the time on Intel (vs 99.6% for 126/256), and 97% of the time on AMD (vs 97.4% for 120/256).
+		// Mali-G52 (gsblend probe 2026-12-21): its blender is exact, so 127/256 (1/2 - 1/256) turns its round into the
+		// GS's floor on every input of one sign (0 of 8.4M wrong). HALF_MIX127 0: PCSX2's 124/256.
+		#elif PS_BLEND_MIX == 2 && defined(HALF_MIX127) && HALF_MIX127
+			Color.rgb = ((A - B) * C_clamped + D) + (127.0f/256.0f);
+		#elif PS_BLEND_MIX == 1 && defined(HALF_MIX127) && HALF_MIX127
+			Color.rgb = ((A - B) * C_clamped + D) - (127.0f/256.0f);
 		#elif PS_BLEND_MIX == 2
 			Color.rgb = ((A - B) * C_clamped + D) + (124.0f/256.0f);
 		#elif PS_BLEND_MIX == 1
@@ -2298,7 +2542,21 @@ void main()
 	C.a = 128.0f;
 #endif
 
+#if GS_ATST16
+	{
+		mediump vec2 thr = unpackHalf2x16(floatBitsToUint(GsCoord1.w));
+	#if PS_ATST == PS_ATST_GEQUAL
+		if (C.a < thr.x)
+			DISCARD;
+	#else
+		if (C.a > thr.y)
+			DISCARD;
+	#endif
+	}
+	bool atst_pass = true;
+#else
 	bool atst_pass = atst(C);
+#endif
 
 #if PS_ATST != PS_ATST_NONE && PS_AFAIL == AFAIL_KEEP
 	if (!atst_pass) {
@@ -2326,6 +2584,8 @@ void main()
 	#endif
 
 	HCOLB vec4 alpha_blend = vec4(RT.a / 128.0f);
+#elif GS_D1024
+	HCOLB vec4 alpha_blend = vec4(fma(C.a, 1.0f / 128.0f, -8.0f)); // (a - 1024) / 128, exact
 #else
 	HCOLB vec4 alpha_blend = vec4(C.a / 128.0f);
 #endif
@@ -2418,13 +2678,19 @@ void main()
 			// No dual-source blend unit here. Nothing is keeping this pass's alpha, so hand the
 			// blend factor to fixed-function SRC_ALPHA through it instead of a second output.
 			o_col0.a = alpha_blend.a;
+		#elif PS_RTA_CORRECTION && GS_D1024
+			o_col0.a = fma(Cout.a, (1.0f / 128.0f), -8.0f); // (a - 1024) / 128, exact
 		#elif PS_RTA_CORRECTION
 			o_col0.a = Cout.a / 128.0f;
+		#elif GS_D1024
+			o_col0.a = fma(Cout.a, (1.0f / 255.0f), -1024.0f * (1.0f / 255.0f)); // (a - 1024) / 255: one rounding, as a / 255
 		#else
 			o_col0.a = Cout.a / 255.0f;
 		#endif
 		#if PS_COLCLIP_HW == 1
 			o_col0.rgb = vec3(C.rgb / 65535.0f);
+		#elif GS_D1024
+			o_col0.rgb = clamp(fma(Cout.rgb, vec3(1.0f / 255.0f), vec3(-1024.0f * (1.0f / 255.0f))), 0.0f, 1.0f); // saturate
 		#else
 			o_col0.rgb = Cout.rgb / 255.0f;
 		#endif

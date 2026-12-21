@@ -1261,6 +1261,13 @@ struct alignas(16) GSHWDrawConfig
 		/// GSNativeTexelGridPolicy.h.
 		GSVector4 NativeTexelGrid;
 
+		/// The 2-read filter's GS 12.4 coordinate (tfx.glsl GS_COORD16), worked out once per draw instead of per
+		/// pixel (GSDeviceVK::SetPSConstantBuffer fills it from WH, HalfTexel and STScale):
+		/// GsCoord0 = (16 * WH.z, 16 * WH.w, HalfTexel.z / 8 * STScale.x, HalfTexel.z * STScale.x),
+		/// GsCoord1 = (2 * HalfTexel.w * STScale.y, HalfTexel.w * STScale.y, 0, 0).
+		GSVector4 GsCoord0;
+		GSVector4 GsCoord1;
+
 		__fi PSConstantBuffer()
 		{
 			memset(static_cast<void*>(this), 0, sizeof(*this));
