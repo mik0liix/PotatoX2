@@ -46,6 +46,8 @@
 // 1048576 vu-aot takes each node's cycles off the counter in the node, not a whole stretch's at its checkpoint.
 // 2097152 vu-aot wraps every memory address on its own, instead of one pointer per VI value and node (VU1 memory mirrored).
 // 4194304 an XGKICK under MTVU measures its packet, copies it and walks its tags again, not one walk and the copy.
+// 8388608 vu-aot runs its loops one trip at a time only, not four trips at once in NEON lanes (VuAotVec.inl) where a
+//      loop of whole trips allows it.
 inline u32 vuOffBits()
 {
 	static const u32 s_bits = [] {

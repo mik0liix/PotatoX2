@@ -169,6 +169,16 @@ namespace vuaot
 		}
 	};
 
+	// Loop vectorization across iterations (VuAotVec.inl, prototype).
+	struct VecKernel;
+	VecKernel* VecPlanLoop(const std::vector<const ir::Function*>& trip, const LowerEnv& env, std::string& why);
+	void VecSetBudget(VecKernel* k, s32 tripTake, s32 maxNeed, s32 offCycles, u32 headPc);
+	bool VecEmitKernel(VecKernel* k, const LowerEnv& env, std::string& why);
+	// Inline, from the homes: branches to `reject` unless the budget and the loop's tests allow a
+	// group of four trips (the helper then decides exactly). Uses w8, w16, w17.
+	void VecEmitPrecheck(VecKernel* k, const HomeMap& homes, int cyclesReg, vixl::aarch64::Label* reject);
+	void VecStats(VecKernel* k, u64& calls, u64& groups);
+
 	struct LowerResult
 	{
 		bool ok = false;

@@ -1,0 +1,2106 @@
+// SPDX-FileCopyrightText: 2026 ARMSX2 Dev Team
+// SPDX-License-Identifier: GPL-3.0+
+
+// vu-aot loop vectorization across iterations (prototype). Included at the end of
+// VuAotLower.cpp: it shares that file's emit helpers.
+//
+// A region cycle (nodes linked by their taken edges back to the head) is one "trip".
+// The kernel runs groups of four trips at once: every VF / ACC / Q lane variable
+// becomes a NEON register whose lane j holds trip k+j's value (structure of arrays).
+// Each operation is the same per-lane arithmetic microVU emits (same clamps, same
+// operand order), so lanes are bit-identical to the scalar code.
+//
+// A variable a trip reads before writing it is carried: lane j's input is trip
+// k+j-1's final value, lane 0's the previous group's lane 3 (kept in a slot). Values
+// are emitted in stages (how many carries they lie behind), so every carry is ready
+// before it is read. A real recurrence (a variable that depends on its own previous
+// value) other than VI induction variables is not vectorized.
+//
+// VI variables must be affine: start + trip * step (step from invariant VI and
+// constants). Flags (MAC / status / clip / divide flags) are not computed: the
+// kernel always leaves at least two whole trips to the region's scalar code, which
+// rebuilds every flag instance from scratch. Kernel entry and exit are microVU's
+// boundary locations (the region stores its homes before and loads them after).
+//
+// A helper (C++) decides per entry how many groups may run: trips left before the
+// loop exits, memory order (loads of a group run before its stores), and the cycle
+// budget, which it takes off.
+
+namespace vuaot
+{
+	namespace vec
+	{
+		using namespace ir;
+
+		// An affine integer: sum of coef[r] * VI[r] at the trip's start, plus c.
+		struct Aff
+		{
+			s8 coef[16] = {};
+			s32 c = 0;
+			bool Identity(int r) const
+			{
+				if (c)
+					return false;
+				for (int q = 0; q < 16; q++)
+					if (coef[q] != (q == r ? 1 : 0))
+						return false;
+				return true;
+			}
+		};
+
+		static Aff Combine(const Aff& a, const Aff& b, int sb)
+		{
+			Aff r = a;
+			r.c += sb * b.c;
+			for (int q = 0; q < 16; q++)
+				r.coef[q] = static_cast<s8>(r.coef[q] + sb * b.coef[q]);
+			return r;
+		}
+
+		struct MemRef
+		{
+			bool store;
+			Aff addr; // includes the offset immediate
+		};
+		struct CondRef
+		{
+			LOp op;
+			Aff a, b;
+		};
+
+		// What the helper needs (kept for the life of the code), and what it hands the kernel.
+		// A sparse linear form in the VI: sum k[i] * VI[q[i]] + c.
+		struct Lin
+		{
+			u8 n = 0;
+			u8 q[15];
+			s16 k[15];
+			s32 c = 0;
+		};
+
+		struct Desc
+		{
+			s8 indVar[16];
+			Aff indFinal[16]; // an induction variable's value at the trip's end
+			int nInd = 0;
+			std::vector<CondRef> conds; // one per node, in trip order: the loop goes on while each holds
+			std::vector<MemRef> mems;   // in program order within the trip
+			s32 tripTake = 0, maxNeed = 0, offCycles = 0;
+			u64 calls = 0, groups = 0;
+			u32 headPc = 0;
+			// helper -> kernel: each memory access's address at the first trip, and per trip
+			s32 memA[16] = {}, memS[16] = {};
+			// the same as sparse forms (filled on the helper's first call): value at trip 0, change per trip
+			bool ready = false;
+			Lin condA0[8], condAd[8], condB0[8], condBd[8];
+			Lin mem0[16], memd[16];
+			Lin indStep[16];
+		};
+
+		static s32 Eval(const Aff& a, const s32* vi)
+		{
+			s32 v = a.c;
+			for (int q = 1; q < 16; q++)
+				v += a.coef[q] * vi[q];
+			return v;
+		}
+
+		static bool CondHolds(LOp op, s32 a, s32 b)
+		{
+			const s16 x = static_cast<s16>(a), y = static_cast<s16>(b);
+			switch (op)
+			{
+				case LOp::IBNE: return x != y;
+				case LOp::IBEQ: return x == y;
+				case LOp::IBLTZ: return x < 0;
+				case LOp::IBGTZ: return x > 0;
+				case LOp::IBLEZ: return x <= 0;
+				case LOp::IBGEZ: return x >= 0;
+				default: return false;
+			}
+		}
+
+		static Lin ToLin(const s32* k, s32 c)
+		{
+			Lin l;
+			l.c = c;
+			for (int q = 1; q < 16; q++)
+				if (k[q])
+				{
+					l.q[l.n] = static_cast<u8>(q);
+					l.k[l.n] = static_cast<s16>(k[q]);
+					l.n++;
+				}
+			return l;
+		}
+
+		// An Aff's value at trip 0 and its change per trip, as forms in the VI at the trip's start.
+		static void Forms(const Desc* d, const Aff& a, Lin& l0, Lin& ld)
+		{
+			s32 k0[16], kd[16] = {}, cd = 0;
+			for (int q = 0; q < 16; q++)
+				k0[q] = a.coef[q];
+			for (int i = 0; i < d->nInd; i++)
+			{
+				const int r = d->indVar[i];
+				if (!a.coef[r])
+					continue;
+				const Aff& f = d->indFinal[i];
+				for (int q = 0; q < 16; q++)
+					kd[q] += a.coef[r] * (f.coef[q] - (q == r ? 1 : 0));
+				cd += a.coef[r] * f.c;
+			}
+			l0 = ToLin(k0, a.c);
+			ld = ToLin(kd, cd);
+		}
+
+		static void Prepare(Desc* d)
+		{
+			for (size_t i = 0; i < d->conds.size(); i++)
+			{
+				Forms(d, d->conds[i].a, d->condA0[i], d->condAd[i]);
+				Forms(d, d->conds[i].b, d->condB0[i], d->condBd[i]);
+			}
+			for (size_t i = 0; i < d->mems.size(); i++)
+				Forms(d, d->mems[i].addr, d->mem0[i], d->memd[i]);
+			for (int i = 0; i < d->nInd; i++)
+			{
+				Aff self;
+				self.coef[d->indVar[i]] = 1;
+				Lin dummy;
+				Forms(d, self, dummy, d->indStep[i]);
+			}
+			d->ready = true;
+		}
+
+		// The fewest groups worth the kernel's entry and exit.
+		static int MinGroups()
+		{
+			static const int g = std::getenv("PCSX2_VU_VECMING") ? std::atoi(std::getenv("PCSX2_VU_VECMING")) : 8; // measured on the GoW2 captures: 4 -> -2.0%, 6 -> -4.2%, 8 -> -4.3%, 12/16 less
+			return g;
+		}
+
+		// Trips (from 0, at most cap) for which a branch test holds, its operands linear in the trip.
+		static int HoldTrips(LOp op, s32 a0, s32 da, s32 b0, s32 db, int cap)
+		{
+			if (op == LOp::IBNE)
+			{
+				const s32 d0 = a0 - b0, dd = da - db;
+				const u32 w = static_cast<u32>(d0) & 0xffff;
+				if (!w)
+					return 0;
+				if (!dd)
+					return cap;
+				// the difference walks toward one multiple of 0x10000 within cap trips: hits it or never
+				const u32 ad = static_cast<u32>(dd > 0 ? dd : -dd), dist = dd > 0 ? 0x10000 - w : w;
+				if (static_cast<u64>(ad) * static_cast<u64>(cap) < 0x10000)
+					return (dist % ad) == 0 ? std::min<s64>(cap, dist / ad) : cap;
+			}
+			int t = 0;
+			for (; t < cap; t++)
+				if (!CondHolds(op, a0 + t * da, b0 + t * db))
+					break;
+			return t;
+		}
+
+		// Groups of four trips the kernel may run now; takes their cycles off the budget and
+		// moves the induction variables on past them.
+		extern "C" u32 VuAotVecHelper(Desc* d, VURegs* regs, u8* flagBase)
+		{
+			static const bool dump = std::getenv("PCSX2_VU_VECDUMP") != nullptr;
+			static const int maxG = std::getenv("PCSX2_VU_VECMAXG") ? std::atoi(std::getenv("PCSX2_VU_VECMAXG")) : 256; // 1024 trips: VU memory's size
+			d->calls++;
+			// the budget first: it bounds everything else
+			s32& cycles = *reinterpret_cast<s32*>(flagBase + d->offCycles);
+			const s32 room = cycles - d->maxNeed;
+			if (room < 4 * d->tripTake * MinGroups())
+			{
+				if (dump)
+					std::fprintf(stderr, "[vec] reject pc=%04x budget\n", d->headPc);
+				return 0;
+			}
+			int G = std::min(maxG, static_cast<int>(room / (4 * d->tripTake)));
+			if (!d->ready)
+				Prepare(d);
+			const auto ev = [&](const Lin& l) {
+				s32 v = l.c;
+				for (int i = 0; i < l.n; i++)
+					v += l.k[i] * static_cast<s32>(static_cast<u16>(regs->VI[l.q[i]].UL));
+				return v;
+			};
+			// whole trips before the loop leaves (only as many as G could use)
+			int R = 4 * G + 2;
+			for (size_t i = 0; i < d->conds.size(); i++)
+			{
+				R = HoldTrips(d->conds[i].op, ev(d->condA0[i]), ev(d->condAd[i]), ev(d->condB0[i]), ev(d->condBd[i]), R);
+			}
+			G = std::min(G, (R - 2) / 4);
+			if (G < MinGroups())
+			{
+				if (dump)
+					std::fprintf(stderr, "[vec] reject pc=%04x trips R=%d\n", d->headPc, R);
+				return 0;
+			}
+			const size_t nm = d->mems.size();
+			s32 m0[16], md[16];
+			for (size_t i = 0; i < nm; i++)
+			{
+				m0[i] = ev(d->mem0[i]);
+				md[i] = ev(d->memd[i]);
+			}
+			// memory order: within a group every load runs before every store
+			for (size_t i = 0; i < nm; i++)
+			{
+				if (!d->mems[i].store)
+					continue;
+				for (size_t k = 0; k < nm; k++)
+					for (int dt = (k > i ? 0 : 1); dt < 4; dt++)
+					{
+						if (md[i] == md[k])
+						{
+							if (((m0[i] - m0[k] - dt * md[k]) & 0x3ff) == 0)
+							{
+								if (dump)
+									std::fprintf(stderr, "[vec] reject pc=%04x hazard\n", d->headPc);
+								return 0;
+							}
+							continue;
+						}
+						for (int t = 0; t + dt < 4; t++)
+							if (((m0[i] + t * md[i] - m0[k] - (t + dt) * md[k]) & 0x3ff) == 0)
+								return 0;
+					}
+			}
+			// the kernel walks each address with a pointer: no access may wrap VU memory in the run
+			for (size_t i = 0; i < nm; i++)
+			{
+				const s32 w = m0[i] & 0x3ff;
+				if (md[i] > 0)
+					G = std::min(G, ((1023 - w) / md[i] + 1) / 4);
+				else if (md[i] < 0)
+					G = std::min(G, (w / -md[i] + 1) / 4);
+			}
+			if (G < MinGroups())
+				return 0;
+			cycles -= G * 4 * d->tripTake;
+			for (size_t i = 0; i < nm; i++)
+			{
+				d->memA[i] = m0[i] & 0x3ff;
+				d->memS[i] = md[i];
+			}
+			{
+				s32 nv[16];
+				for (int i = 0; i < d->nInd; i++)
+					nv[i] = static_cast<s32>(static_cast<u16>(regs->VI[d->indVar[i]].UL)) + G * 4 * ev(d->indStep[i]);
+				for (int i = 0; i < d->nInd; i++)
+					regs->VI[d->indVar[i]].UL = static_cast<u16>(nv[i]);
+			}
+			d->groups += static_cast<u32>(G);
+			if (dump)
+				std::fprintf(stderr, "[vec] run pc=%04x R=%d G=%d\n", d->headPc, R, G);
+			return static_cast<u32>(G);
+		}
+
+		// ---- planning
+
+		enum class RK : u8
+		{
+			None,
+			Inv,   // the trip-start value of an invariant lane variable
+			In,    // the trip-start value of a carried lane variable
+			Op,    // component `comp` of an operation's result
+			Const, // a float constant (bits)
+			Vf0,   // VF0 component comp
+		};
+		struct Ref
+		{
+			RK k = RK::None;
+			u16 var = 0;
+			u8 node = 0, comp = 0;
+			ValueId id = 0;
+			u32 bits = 0;
+			bool operator==(const Ref& o) const
+			{
+				return k == o.k && var == o.var && node == o.node && comp == o.comp && id == o.id && bits == o.bits;
+			}
+		};
+
+		// One emitted step of the group body.
+		enum class SK : u8
+		{
+			Carry, // In(var): EXT of the slot and the final value
+			Fmac,
+			Fmac2,
+			Div,
+			Load,
+			Store,
+		};
+		struct Step
+		{
+			SK k;
+			u8 node = 0;
+			ValueId id = 0;
+			u16 var = 0;
+			int stage = 0;
+			u32 order = 0;
+		};
+
+		struct Plan
+		{
+			std::vector<const Function*> fns;
+			Desc* desc = nullptr;
+			std::vector<Step> steps;
+			// lane variables: invariant (read, never changed) and carried (written)
+			std::vector<u16> invVars, carVars;
+			std::map<u16, Ref> finalOf; // carried variable -> its value at the trip's end
+			std::map<u16, int> slotOf;  // carried variable -> slot index
+			std::map<std::pair<int, ValueId>, Aff> aff; // integer values
+			std::map<std::pair<int, ValueId>, int> memIdx; // memory step -> Desc::mems index
+			std::vector<std::map<u16, Ref>> envIn;      // per node: lane variable -> value at node entry
+			std::vector<std::map<u16, Aff>> viIn;       // per node: VI -> affine value at node entry
+			u8* slots = nullptr;                        // carry slots, 16 bytes each
+			int nSlots = 0;
+		};
+
+		static bool IsLaneVar(u32 v) { return v < 132 || (v >= var::QL0 && v <= var::PL1) || v == var::I || v == var::R; }
+		static bool IsFlagVar(u32 v) { return (v >= var::S(0) && v <= var::C(3)) || v == var::DIVFLAG; }
+
+		static bool IsFlagOp(Op op)
+		{
+			return op == Op::MacFlags || op == Op::StatusUpd || op == Op::StatusDiv || op == Op::DivFlags || op == Op::StatusSet ||
+				   op == Op::ClipUpd;
+		}
+
+		// The value a use reads: component k of `v` in node n.
+		static Ref RefOf(const Plan& p, int n, ValueId v, int k)
+		{
+			const Function& f = *p.fns[n];
+			const Inst& in = f.insts[v];
+			Ref r;
+			if (in.op == Op::LiveIn)
+			{
+				auto it = p.envIn[n].find(static_cast<u16>(in.var));
+				if (it != p.envIn[n].end())
+					return it->second;
+				r.k = RK::None;
+				return r;
+			}
+			if (in.op == Op::Move)
+			{
+				if (k >= static_cast<int>(in.args.size()) || !in.args[k])
+				{
+					r.k = RK::None;
+					return r;
+				}
+				return RefOf(p, n, in.args[k], k);
+			}
+			if (in.op == Op::Const && in.type == Type::Vec)
+			{
+				r.k = RK::Vf0;
+				r.comp = static_cast<u8>(k);
+				return r;
+			}
+			if (in.op == Op::Const && in.type == Type::Float)
+			{
+				r.k = RK::Const;
+				r.bits = static_cast<u32>(in.imm);
+				return r;
+			}
+			r.k = RK::Op;
+			r.node = static_cast<u8>(n);
+			r.id = v;
+			r.comp = static_cast<u8>(in.type == Type::Vec ? k : 0);
+			return r;
+		}
+
+		static bool AffOf(const Plan& p, int n, ValueId v, Aff& out)
+		{
+			const Function& f = *p.fns[n];
+			const Inst& in = f.insts[v];
+			if (in.op == Op::LiveIn)
+			{
+				if (in.var < var::VI(1) || in.var > var::VI(15))
+					return false;
+				out = p.viIn[n].at(static_cast<u16>(in.var));
+				return true;
+			}
+			if (in.op == Op::Const || in.op == Op::IConst)
+			{
+				out = Aff();
+				out.c = in.imm;
+				return true;
+			}
+			auto it = p.aff.find({n, v});
+			if (it == p.aff.end())
+				return false;
+			out = it->second;
+			return true;
+		}
+
+		static Plan* Build(const std::vector<const Function*>& fns, const LowerEnv& env, std::string& why)
+		{
+			if (env.clampExtra || env.clampSign || env.softwareFlush || env.stickyAcc)
+			{
+				why = "clamp mode / flush / sticky acc";
+				return nullptr;
+			}
+			auto p = std::make_unique<Plan>();
+			p->fns = fns;
+			const int N = static_cast<int>(fns.size());
+			p->envIn.resize(N);
+			p->viIn.resize(N);
+			// trip-start values
+			std::map<u16, Ref> env0;
+			std::map<u16, Aff> vi0;
+			for (u32 v = 0; v < var::Count; v++)
+			{
+				if (IsLaneVar(v))
+				{
+					Ref r;
+					r.k = RK::In;
+					r.var = static_cast<u16>(v);
+					env0[static_cast<u16>(v)] = r;
+				}
+				else if (v >= var::VI(1) && v <= var::VI(15))
+				{
+					Aff a;
+					a.coef[v - var::VI(0)] = 1;
+					vi0[static_cast<u16>(v)] = a;
+				}
+			}
+			std::map<u16, Ref> envCur = env0;
+			std::map<u16, Aff> viCur = vi0;
+			std::set<u16> written;
+			for (int n = 0; n < N; n++)
+			{
+				p->envIn[n] = envCur;
+				p->viIn[n] = viCur;
+				const Function& f = *fns[n];
+				const Block* body = nullptr;
+				for (const Block& b : f.blocks)
+					if (b.node >= 0)
+						body = &b;
+				if (!body)
+				{
+					why = "no body";
+					return nullptr;
+				}
+				for (ValueId v : body->insts)
+				{
+					const Inst& in = f.insts[v];
+					if (in.dead)
+						continue;
+					switch (in.op)
+					{
+						case Op::Const:
+						case Op::IConst:
+							break;
+						case Op::Fmac:
+						{
+							const UpperInst u = DecodeUpper(in.word);
+							if (u.kind != FmacKind::Add && u.kind != FmacKind::Sub && u.kind != FmacKind::Mul && u.kind != FmacKind::Madd &&
+								u.kind != FmacKind::Msub && u.kind != FmacKind::Max && u.kind != FmacKind::Mini)
+							{
+								why = "fmac kind " + std::to_string(static_cast<int>(u.kind)) + " op " + std::to_string(in.sub);
+								return nullptr;
+							}
+							if (u.form != FtForm::Reg && u.form != FtForm::Bc && u.form != FtForm::I && u.form != FtForm::Q)
+							{
+								why = "fmac form";
+								return nullptr;
+							}
+							p->steps.push_back({SK::Fmac, static_cast<u8>(n), v});
+							break;
+						}
+						case Op::Fmac2:
+							p->steps.push_back({SK::Fmac2, static_cast<u8>(n), v});
+							break;
+						case Op::Div:
+							if (static_cast<LOp>(in.sub) != LOp::DIV)
+							{
+								why = "sqrt/rsqrt";
+								return nullptr;
+							}
+							p->steps.push_back({SK::Div, static_cast<u8>(n), v});
+							break;
+						case Op::LoadQ:
+						case Op::StoreQ:
+						{
+							Aff a;
+							if (!AffOf(*p, n, in.args[1], a))
+							{
+								why = "address not affine";
+								return nullptr;
+							}
+							a.c += in.imm;
+							if (!p->desc)
+								p->desc = new Desc();
+							if (p->desc->mems.size() >= 16)
+							{
+								why = "too many memory accesses";
+								return nullptr;
+							}
+							p->memIdx[{n, v}] = static_cast<int>(p->desc->mems.size());
+							p->desc->mems.push_back({in.op == Op::StoreQ, a});
+							p->aff[{n, v}] = a; // the address (for the emitter)
+							p->steps.push_back({in.op == Op::StoreQ ? SK::Store : SK::Load, static_cast<u8>(n), v});
+							break;
+						}
+						case Op::IAlu:
+						{
+							const LOp op = static_cast<LOp>(in.sub);
+							Aff a, b, r;
+							if (!AffOf(*p, n, in.args[0], a))
+							{
+								why = "ialu operand";
+								return nullptr;
+							}
+							bool ok = false;
+							if (op == LOp::IADD || op == LOp::ISUB)
+							{
+								if (AffOf(*p, n, in.args[1], b))
+								{
+									r = Combine(a, b, op == LOp::IADD ? 1 : -1);
+									ok = true;
+								}
+							}
+							else if (op == LOp::IADDIU || op == LOp::IADDI || op == LOp::ISUBIU)
+							{
+								r = a;
+								r.c += (op == LOp::ISUBIU) ? -in.imm : in.imm;
+								ok = true;
+							}
+							if (!ok)
+							{
+								why = "ialu kind";
+								return nullptr;
+							}
+							p->aff[{n, v}] = r;
+							break;
+						}
+						case Op::Cond:
+						{
+							const LOp op = static_cast<LOp>(in.sub);
+							CondRef c;
+							c.op = op;
+							if (!AffOf(*p, n, in.args[0], c.a) || (in.args.size() > 1 && in.args[1] && !AffOf(*p, n, in.args[1], c.b)))
+							{
+								why = "cond operand";
+								return nullptr;
+							}
+							if (!p->desc)
+								p->desc = new Desc();
+							if (p->desc->conds.size() >= 8)
+							{
+								why = "too many tests";
+								return nullptr;
+							}
+							p->desc->conds.push_back(c);
+							break;
+						}
+						case Op::Leave:
+						{
+							for (u32 x = 0; x < var::Count && x < in.args.size(); x++)
+							{
+								const ValueId a = in.args[x];
+								if (!a)
+									continue;
+								if (IsLaneVar(x))
+								{
+									Ref r = RefOf(*p, n, a, static_cast<int>(x < 132 ? (x & 3) : 0));
+									if (r.k == RK::None)
+									{
+										why = "leave lane value";
+										return nullptr;
+									}
+									if (!(r.k == RK::In && r.var == x))
+									{
+										envCur[static_cast<u16>(x)] = r;
+										written.insert(static_cast<u16>(x));
+									}
+									else
+										envCur[static_cast<u16>(x)] = r;
+								}
+								else if (x >= var::VI(1) && x <= var::VI(15))
+								{
+									Aff a2;
+									if (!AffOf(*p, n, a, a2))
+									{
+										why = "leave vi not affine";
+										return nullptr;
+									}
+									viCur[static_cast<u16>(x)] = a2;
+								}
+								else if (IsFlagVar(x) || x == var::MEM || x == var::VIBACKUP)
+								{
+									if (x == var::VIBACKUP && f.insts[a].op != Op::LiveIn)
+									{
+										why = "vi backup written";
+										return nullptr;
+									}
+								}
+								else if (x == var::XGKADDR)
+								{
+									if (f.insts[a].op != Op::LiveIn)
+									{
+										why = "xgkick";
+										return nullptr;
+									}
+								}
+							}
+							break;
+						}
+						case Op::Move: // its lanes are its source's (RefOf)
+							break;
+						default:
+							if (IsFlagOp(in.op))
+								break;
+							why = std::string("op ") + OpName(in.op);
+							return nullptr;
+					}
+				}
+			}
+			if (!p->desc || p->desc->conds.size() != static_cast<size_t>(N))
+			{
+				why = "conds";
+				return nullptr;
+			}
+			// VI: invariant, or stepping each trip by an amount made of invariant VI
+			Desc& d = *p->desc;
+			bool invVI[16] = {};
+			for (int r = 1; r < 16; r++)
+				invVI[r] = viCur[static_cast<u16>(var::VI(r))].Identity(r);
+			for (int r = 1; r < 16; r++)
+			{
+				if (invVI[r])
+					continue;
+				const Aff& a = viCur[static_cast<u16>(var::VI(r))];
+				if (a.coef[r] != 1)
+				{
+					why = "vi not an induction";
+					return nullptr;
+				}
+				for (int q = 1; q < 16; q++)
+					if (q != r && a.coef[q] && !invVI[q])
+					{
+						why = "vi step not invariant";
+						return nullptr;
+					}
+				d.indVar[d.nInd] = static_cast<s8>(r);
+				d.indFinal[d.nInd] = a;
+				d.nInd++;
+			}
+			// lane variables: Q / P lanes and I / R are carried like the rest; I / R written: no
+			for (u16 x : written)
+			{
+				if (x == var::R || (x == var::I && std::getenv("PCSX2_VU_VECNOI")))
+				{
+					why = "I/R written";
+					return nullptr;
+				}
+				p->carVars.push_back(x);
+				p->finalOf[x] = envCur[x];
+				p->slotOf[x] = p->nSlots++;
+			}
+			// flag values must feed nothing but flags
+			for (int n = 0; n < N; n++)
+			{
+				const Function& f = *fns[n];
+				for (const Block& b : f.blocks)
+					for (ValueId v : b.insts)
+					{
+						const Inst& in = f.insts[v];
+						if (in.dead || IsFlagOp(in.op) || in.op == Op::Leave)
+							continue;
+						for (ValueId a : in.args)
+							if (a && IsFlagOp(f.insts[a].op))
+							{
+								why = "flag value read";
+								return nullptr;
+							}
+						for (ValueId a : in.args)
+							if (a && f.insts[a].op == Op::LiveIn && IsFlagVar(f.insts[a].var) && in.op != Op::LiveIn)
+							{
+								why = "flag var read";
+								return nullptr;
+							}
+					}
+			}
+			// stages
+			std::map<std::pair<int, ValueId>, int> stOf;
+			std::map<u16, int> inStage; // carried input
+			const auto refStage = [&](const Ref& r) -> int {
+				if (r.k == RK::In)
+				{
+					auto it = inStage.find(r.var);
+					return it == inStage.end() ? 0 : it->second;
+				}
+				if (r.k == RK::Op)
+				{
+					auto it = stOf.find({r.node, r.id});
+					return it == stOf.end() ? 0 : it->second;
+				}
+				return 0;
+			};
+			for (int iter = 0; iter < 64; iter++)
+			{
+				bool changed = false;
+				for (Step& s : p->steps)
+				{
+					const Function& f = *fns[s.node];
+					const Inst& in = f.insts[s.id];
+					int st = 0;
+					for (size_t k = 0; k < in.args.size(); k++)
+					{
+						const ValueId a = in.args[k];
+						if (!a)
+							continue;
+						const Inst& ai = f.insts[a];
+						if (ai.type == Type::Mem || ai.type == Type::Int || ai.op == Op::Const || ai.op == Op::IConst)
+							continue;
+						st = std::max(st, refStage(RefOf(*p, s.node, a, static_cast<int>(k & 3))));
+					}
+					if (stOf[{s.node, s.id}] != st)
+					{
+						stOf[{s.node, s.id}] = st;
+						changed = true;
+					}
+				}
+				for (u16 x : p->carVars)
+				{
+					const int st = refStage(p->finalOf[x]) + 1;
+					if (inStage[x] != st)
+					{
+						inStage[x] = st;
+						changed = true;
+					}
+				}
+				if (!changed)
+					break;
+				if (iter == 63)
+				{
+					why = "recurrence";
+					return nullptr;
+				}
+			}
+			for (auto& [x, st] : inStage)
+				if (st > 32)
+				{
+					why = "recurrence";
+					return nullptr;
+				}
+			// carries: only those read at trip start (an In ref used by an op or a final)
+			std::set<u16> readIn;
+			for (Step& s : p->steps)
+			{
+				const Function& f = *fns[s.node];
+				const Inst& in = f.insts[s.id];
+				for (size_t k = 0; k < in.args.size(); k++)
+					if (in.args[k] && f.insts[in.args[k]].type != Type::Mem && f.insts[in.args[k]].type != Type::Int)
+					{
+						const Ref r = RefOf(*p, s.node, in.args[k], static_cast<int>(k & 3));
+						if (r.k == RK::In)
+							readIn.insert(r.var);
+					}
+			}
+			for (u16 x : p->carVars)
+				if (p->finalOf[x].k == RK::In)
+					readIn.insert(p->finalOf[x].var);
+			for (u16 x : readIn)
+			{
+				if (std::find(p->carVars.begin(), p->carVars.end(), x) == p->carVars.end())
+					p->invVars.push_back(x);
+			}
+			u32 order = 0;
+			for (Step& s : p->steps)
+			{
+				s.stage = stOf[{s.node, s.id}];
+				s.order = order++;
+			}
+			for (u16 x : p->carVars)
+				if (readIn.count(x))
+				{
+					Step c;
+					c.k = SK::Carry;
+					c.var = x;
+					c.stage = inStage[x];
+					c.order = 0; // before the stage's operations
+					p->steps.push_back(c);
+				}
+			std::stable_sort(p->steps.begin(), p->steps.end(), [](const Step& a, const Step& b) {
+				if (a.stage != b.stage)
+					return a.stage < b.stage;
+				if ((a.k == SK::Carry) != (b.k == SK::Carry))
+					return a.k == SK::Carry;
+				return a.order < b.order;
+			});
+			// loads and stores keep their relative order inside a stage only; across stages a store
+			// may move before a load of a later stage: the helper's check covers the group as a whole
+			// (every load before every store) only if no store comes before a load here.
+			bool seenStore = false;
+			for (const Step& s : p->steps)
+			{
+				if (s.k == SK::Store)
+					seenStore = true;
+				if (s.k == SK::Load && seenStore)
+				{
+					why = "store before load";
+					return nullptr;
+				}
+			}
+			p->slots = static_cast<u8*>(std::aligned_alloc(16, std::max(16, p->nSlots * 16)));
+			return p.release();
+		}
+
+		// ---- emission
+
+		int ClampTypeOf(const UpperInst& u)
+		{
+			constexpr int cFt = 1, cFs = 2;
+			const bool ps = u.mask == 0xf;
+			switch (u.op)
+			{
+				case UOp::SUB: case UOp::SUBi: case UOp::SUBq: case UOp::SUBbc:
+					return ps ? (cFs | cFt) : 0;
+				case UOp::MUL: case UOp::MULi: case UOp::MULq: case UOp::MULbc:
+					return ps ? (cFs | cFt) : cFs;
+				case UOp::MULAbc:
+					return (u.bc == 3) ? (ps ? (cFs | cFt) : cFs) : cFs;
+				case UOp::MADDbc:
+				case UOp::MADDAbc:
+					return cFs;
+				default:
+					return 0;
+			}
+		}
+
+		// The values a step reads, exactly as the emitter fetches them.
+		template <typename F>
+		static void ForEachUse(const Plan& p, const Step& s, F&& fn)
+		{
+			if (s.k == SK::Carry)
+				return;
+			const Function& f = *p.fns[s.node];
+			const Inst& in = f.insts[s.id];
+			switch (s.k)
+			{
+				case SK::Fmac:
+				{
+					const UpperInst u = DecodeUpper(in.word);
+					for (int k = 0; k < 4; k++)
+					{
+						if (!MaskLane(in.mask, k) || (in.imm & 1))
+							continue;
+						fn(RefOf(p, s.node, in.args[k], k));
+						if (u.form == FtForm::Reg)
+							fn(RefOf(p, s.node, in.args[4 + k], k));
+						else if (u.form == FtForm::Bc)
+							fn(RefOf(p, s.node, in.args[4], in.lane));
+						else
+							fn(RefOf(p, s.node, in.args[4], 0));
+						if (u.kind == FmacKind::Madd || u.kind == FmacKind::Msub)
+							fn(RefOf(p, s.node, in.args[8 + k], k));
+					}
+					break;
+				}
+				case SK::Fmac2:
+					for (int k = 0; k < 4; k++)
+						if (MaskLane(in.mask, k))
+							fn(RefOf(p, s.node, in.args[k], k));
+					break;
+				case SK::Div:
+				{
+					const LowerInst l = DecodeLower(in.word);
+					fn(RefOf(p, s.node, in.args[0], l.fsf));
+					fn(RefOf(p, s.node, in.args[1], l.ftf));
+					break;
+				}
+				case SK::Store:
+					for (int k = 0; k < 4; k++)
+						if (MaskLane(in.mask, k))
+							fn(RefOf(p, s.node, in.args[2 + k], k));
+					break;
+				default:
+					break;
+			}
+		}
+
+		constexpr u32 kPool = 0xFFFFFFFFu & ~((1u << kCMax) | (1u << kCMin) | (1u << kPQ));
+
+		class Emitter
+		{
+		public:
+			Emitter(Plan& p, const LowerEnv& env, int invBudget)
+				: p_(p)
+				, env_(env)
+				, invBudget_(invBudget)
+			{
+			}
+			bool Emit(std::string& why);
+
+		private:
+			Plan& p_;
+			const LowerEnv& env_;
+			int invBudget_;
+			u32 free_ = kPool;
+			std::map<std::pair<int, std::pair<ValueId, int>>, int> regOf_; // (node,(id,comp)) -> reg
+			std::map<u16, int> inReg_;                                     // carried input -> reg
+			std::set<u16> inv_;          // invariant lane variables
+			int absReg_ = -1;            // FTOI's saturation constant, once loaded
+			std::map<std::pair<int, ValueId>, int> pack_; // a hoisted step's components, one per element
+			std::map<int, int> aos_;     // invariant register group (VF / ACC 1..32, 40 PQ, 41 I, 42 R, 0 VF0) -> reg
+			std::map<int, int> aosCl_;   // its clamped copy
+			std::set<int> clampOnUse_;   // groups kept raw only: clamped into a temporary where used
+			std::set<int> streamed_;     // groups not kept: loaded (and clamped) where used
+			std::vector<int> stepTemps_; // temporaries freed at the end of the step
+			std::map<std::pair<int, bool>, int> stepCache_; // (group, clamped) -> its temporary this step
+			static int GroupOf(u16 x, int& elem)
+			{
+				if (x < 132)
+				{
+					elem = x & 3;
+					return static_cast<int>(VecHomeOf(x));
+				}
+				if (x >= var::QL0 && x <= var::PL1)
+				{
+					elem = x - var::QL0;
+					return 40;
+				}
+				elem = 0;
+				return x == var::I ? 41 : 42;
+			}
+			// An invariant operand as (register, element), clamped if asked.
+			bool InvElem(const Ref& r, bool clamp, int& reg, int& elem)
+			{
+				int g;
+				if (r.k == RK::Op)
+				{
+					auto pk = pack_.find({r.node, r.id});
+					if (pk == pack_.end() || clamp)
+						return false;
+					reg = pk->second;
+					elem = r.comp;
+					return true;
+				}
+				if (r.k == RK::Vf0)
+				{
+					g = 0;
+					elem = r.comp;
+				}
+				else if (r.k == RK::In && inv_.count(r.var))
+					g = GroupOf(r.var, elem);
+				else
+					return false;
+				if (streamed_.count(g) || (clamp && clampOnUse_.count(g)))
+				{
+					auto c = stepCache_.find({g, clamp});
+					if (c != stepCache_.end())
+					{
+						reg = c->second;
+						return true;
+					}
+				}
+				if (streamed_.count(g))
+				{
+					const int t = Alloc();
+					stepCache_[{g, clamp}] = t;
+					if (g == 0)
+						armAsm->Ldr(Q(t), a64::MemOperand(xState, kOffVF));
+					else if (g <= 32)
+						armAsm->Ldr(Q(t), a64::MemOperand(xState, BoundaryLoc(VecVar(g), env_).off));
+					else
+						armAsm->Ldr(S(t), a64::MemOperand(xState, BoundaryLoc(g == 41 ? var::I : var::R, env_).off));
+					if (clamp)
+					{
+						armAsm->Fminnm(V(t).V4S(), V(t).V4S(), V(kCMax).V4S());
+						armAsm->Fmaxnm(V(t).V4S(), V(t).V4S(), V(kCMin).V4S());
+					}
+					stepTemps_.push_back(t);
+					reg = t;
+					return true;
+				}
+				if (clamp && clampOnUse_.count(g))
+				{
+					const int t = Alloc();
+					stepCache_[{g, clamp}] = t;
+					armAsm->Fminnm(V(t).V4S(), V(aos_[g]).V4S(), V(kCMax).V4S());
+					armAsm->Fmaxnm(V(t).V4S(), V(t).V4S(), V(kCMin).V4S());
+					stepTemps_.push_back(t);
+					reg = t;
+					return true;
+				}
+				auto& m = clamp ? aosCl_ : aos_;
+				auto it = m.find(g);
+				if (it == m.end())
+				{
+					fail_ = true;
+					why_ = "invariant group missing: g" + std::to_string(g) + (clamp ? " clamped" : "") + " at step " + std::to_string(cur_);
+					return false;
+				}
+				reg = it->second;
+				return true;
+			}
+			std::map<std::pair<int, std::pair<ValueId, int>>, int> lastUse_;
+			std::map<u16, int> inLast_;
+			int cur_ = 0;
+			bool fail_ = false;
+			std::string why_;
+
+			int Alloc()
+			{
+				if (!free_)
+				{
+					fail_ = true;
+					why_ = "out of NEON registers at step " + std::to_string(cur_) + " aos " + std::to_string(aos_.size()) + " cl " +
+						   std::to_string(aosCl_.size()) + " clu " + std::to_string(clampOnUse_.size()) + " pack " + std::to_string(pack_.size()) +
+						   " vals " + std::to_string(regOf_.size()) + " ins " + std::to_string(inReg_.size()) + " tmps " + std::to_string(stepTemps_.size());
+					return 0;
+				}
+				const int r = Ctz(free_);
+				free_ &= ~(1u << r);
+				return r;
+			}
+			int AllocRun(int n)
+			{
+				// (a register list may wrap from v31 to v0)
+				for (int r = 0; r < 32; r++)
+				{
+					bool ok = true;
+					for (int i = 0; i < n; i++)
+						ok &= ((free_ >> ((r + i) & 31)) & 1) != 0;
+					if (ok)
+					{
+						for (int i = 0; i < n; i++)
+							free_ &= ~(1u << ((r + i) & 31));
+						return r;
+					}
+				}
+				// defragment: move values out of a window of n pool registers
+				for (int r = 0; r < 32; r++)
+				{
+					std::vector<int> occ;
+					bool ok = true;
+					for (int i = 0; i < n && ok; i++)
+					{
+						const int q = (r + i) & 31;
+						if ((free_ >> q) & 1)
+							continue;
+						if (!((kPool >> q) & 1))
+						{
+							ok = false;
+							break;
+						}
+						bool movable = false;
+						for (auto& e : regOf_)
+							movable |= e.second == q;
+						for (auto& e : inReg_)
+							movable |= e.second == q;
+						ok = movable;
+						occ.push_back(q);
+					}
+					if (!ok)
+						continue;
+					u32 win = 0;
+					for (int i = 0; i < n; i++)
+						win |= 1u << ((r + i) & 31);
+					if (__builtin_popcount(free_ & ~win) < static_cast<int>(occ.size()))
+						continue;
+					for (int q : occ)
+					{
+						const int t = __builtin_ctz(free_ & ~win);
+						free_ &= ~(1u << t);
+						armAsm->Mov(V(t).V16B(), V(q).V16B());
+						for (auto& e : regOf_)
+							if (e.second == q)
+								e.second = t;
+						for (auto& e : inReg_)
+							if (e.second == q)
+								e.second = t;
+						free_ |= 1u << q;
+					}
+					for (int i = 0; i < n; i++)
+						free_ &= ~(1u << ((r + i) & 31));
+					return r;
+				}
+				fail_ = true;
+				why_ = "no register run of " + std::to_string(n) + " at step " + std::to_string(cur_) + " free " + std::to_string(__builtin_popcount(free_)) +
+				   " aos " + std::to_string(aos_.size()) + " cl " + std::to_string(aosCl_.size()) + " pack " + std::to_string(pack_.size()) +
+				   " vals " + std::to_string(regOf_.size()) + " ins " + std::to_string(inReg_.size());
+				return 0;
+			}
+			void Free(int r) { free_ |= 1u << r; }
+
+			// A NEON register holding Ref r for all four trips (temp: must be freed by the caller
+			// when *tmp is set).
+			int Get(const Ref& r, bool& tmp, bool clamp = false);
+			void Release(const Ref& r);
+			void Def(int node, ValueId id, int comp, int reg) { regOf_[{node, {id, comp}}] = reg; }
+			void CountUses();
+		};
+
+		int Emitter::Get(const Ref& r, bool& tmp, bool clamp)
+		{
+			tmp = false;
+			int src = -1;
+			switch (r.k)
+			{
+				case RK::In:
+				{
+					int ir, ie;
+					if (inv_.count(r.var))
+					{
+						if (!InvElem(r, clamp, ir, ie))
+							return 0;
+						const int t = Alloc();
+						tmp = true;
+						armAsm->Dup(V(t).V4S(), V(ir).V4S(), ie);
+						return t;
+					}
+					auto it = inReg_.find(r.var);
+					if (it == inReg_.end())
+					{
+						fail_ = true;
+						why_ = "input not available: " + var::Name(r.var) + " at step " + std::to_string(cur_);
+						return 0;
+					}
+					src = it->second;
+					break;
+				}
+				case RK::Op:
+				{
+					auto pk = pack_.find({r.node, r.id});
+					if (pk != pack_.end())
+					{
+						const int t = Alloc();
+						tmp = true;
+						armAsm->Dup(V(t).V4S(), V(pk->second).V4S(), r.comp);
+						if (clamp)
+						{
+							armAsm->Fminnm(V(t).V4S(), V(t).V4S(), V(kCMax).V4S());
+							armAsm->Fmaxnm(V(t).V4S(), V(t).V4S(), V(kCMin).V4S());
+						}
+						return t;
+					}
+					auto it = regOf_.find({r.node, {r.id, r.comp}});
+					if (it == regOf_.end())
+					{
+						fail_ = true;
+						why_ = "value not available: n" + std::to_string(r.node) + " %" + std::to_string(r.id) + "." + std::to_string(r.comp) +
+							   " at step " + std::to_string(cur_);
+						return 0;
+					}
+					src = it->second;
+					break;
+				}
+				case RK::Vf0:
+				{
+					int ir, ie;
+					if (!InvElem(r, clamp, ir, ie))
+						return 0;
+					const int t = Alloc();
+					tmp = true;
+					armAsm->Dup(V(t).V4S(), V(ir).V4S(), ie);
+					return t;
+				}
+				case RK::Const:
+				{
+					const int t = Alloc();
+					tmp = true;
+					armAsm->Mov(a64::w16, r.bits);
+					armAsm->Dup(V(t).V4S(), a64::w16);
+					if (clamp)
+					{
+						armAsm->Fminnm(V(t).V4S(), V(t).V4S(), V(kCMax).V4S());
+						armAsm->Fmaxnm(V(t).V4S(), V(t).V4S(), V(kCMin).V4S());
+					}
+					return t;
+				}
+				default:
+					fail_ = true;
+					why_ = "bad ref";
+					return 0;
+			}
+			if (!clamp)
+				return src;
+			const int t = Alloc();
+			tmp = true;
+			armAsm->Fminnm(V(t).V4S(), V(src).V4S(), V(kCMax).V4S());
+			armAsm->Fmaxnm(V(t).V4S(), V(t).V4S(), V(kCMin).V4S());
+			return t;
+		}
+
+		bool Emitter::Emit(std::string& why)
+		{
+			Plan& p = p_;
+			Desc& d = *p.desc;
+			// loads sink to just before their first reader (never past a store): shorter live ranges
+			static const bool noSink = std::getenv("PCSX2_VU_VECNOSINK") != nullptr;
+			std::vector<char> sunk(p.steps.size(), 0); // each step moves at most once
+			for (size_t i = 0; i < p.steps.size() && !noSink; i++)
+			{
+				if ((p.steps[i].k != SK::Load && p.steps[i].k != SK::Carry) || sunk[i])
+					continue;
+				const Step ld = p.steps[i];
+				const bool isCarry = ld.k == SK::Carry;
+				const auto readsIt = [&](const Ref& r) {
+					return isCarry ? (r.k == RK::In && r.var == ld.var) : (r.k == RK::Op && r.node == ld.node && r.id == ld.id);
+				};
+				size_t to = i;
+				for (size_t j = i + 1; j < p.steps.size(); j++)
+				{
+					const Step& s = p.steps[j];
+					bool reads = s.k == SK::Store && !isCarry;
+					if (s.k == SK::Carry)
+						reads |= readsIt(p.finalOf.at(s.var));
+					else
+						ForEachUse(p, s, [&](const Ref& r) { reads |= readsIt(r); });
+					if (reads)
+						break;
+					to = j;
+				}
+				if (to > i)
+				{
+					p.steps.erase(p.steps.begin() + i);
+					p.steps.insert(p.steps.begin() + to, ld);
+					sunk.erase(sunk.begin() + i);
+					sunk.insert(sunk.begin() + to, 1);
+					i--; // the step now at i is unvisited
+				}
+			}
+			const a64::Register xMem = a64::x15, xSlots = a64::x14, wCount = a64::w13;
+			int nextG = 0;
+			const auto gReg = [&]() -> int {
+				static const int pool[] = {0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12};
+				if (nextG >= 12)
+				{
+					fail_ = true;
+					why_ = "out of general registers";
+					return 0;
+				}
+				return pool[nextG++];
+			};
+			armAsm->Mov(wCount, a64::w0); // the helper's group count, before w0 is reused
+			armAsm->Add(xMem, xState, kVU1MemFromState);
+			armMoveAddressToReg(xSlots, p.slots);
+			// per memory step: its address at the group's first trip and per trip (from the helper)
+			// per memory step: a pointer walked by post-index (base at the group's first trip), and
+			// the per-trip stride in bytes, shared by accesses that step alike
+			std::map<std::pair<int, ValueId>, std::pair<int, int>> addrReg; // (pointer reg, stride reg)
+			std::map<s32, int> strideRegOf;
+			armMoveAddressToReg(a64::x17, &d);
+			for (const Step& s : p.steps)
+				if (s.k == SK::Load || s.k == SK::Store)
+				{
+					const int i = p.memIdx[{s.node, s.id}];
+					const Aff& a = d.mems[i].addr;
+					// the stride's key: its VI coefficients (the same coefficients give the same stride)
+					s32 key = 0;
+					for (int q = 0; q < d.nInd; q++)
+						key = key * 31 + a.coef[d.indVar[q]] + 7;
+					const int rb = gReg();
+					armAsm->Ldr(a64::w16, a64::MemOperand(a64::x17, static_cast<s32>(offsetof(Desc, memA) + 4 * i)));
+					armAsm->Add(X(rb), xMem, a64::Operand(a64::w16, a64::UXTW, 4));
+					if (!strideRegOf.count(key))
+					{
+						const int rs = gReg();
+						strideRegOf[key] = rs;
+						armAsm->Ldrsw(X(rs), a64::MemOperand(a64::x17, static_cast<s32>(offsetof(Desc, memS) + 4 * i)));
+						armAsm->Lsl(X(rs), X(rs), 4);
+					}
+					addrReg[{s.node, s.id}] = {rb, strideRegOf[key]};
+				}
+			if (fail_)
+			{
+				why = why_;
+				return false;
+			}
+			// invariant registers whole (and clamped copies where an operation clamps them), VF0 among them
+			{
+				for (u16 x : p.invVars)
+					inv_.insert(x);
+				std::map<int, int> need; // group -> bit 1 raw, bit 2 clamped
+				std::map<int, int> uses;
+				for (u16 x : p.carVars) // finals stored as they are (a carried lane copied from an invariant one)
+				{
+					const Ref& f = p.finalOf[x];
+					int e;
+					if (f.k == RK::Vf0)
+						need[0] |= 1;
+					else if (f.k == RK::In && inv_.count(f.var))
+						need[GroupOf(f.var, e)] |= 1;
+				}
+				for (const Step& s : p.steps)
+				{
+					if (s.k == SK::Carry)
+						continue;
+					const Function& f = *p.fns[s.node];
+					const Inst& in = f.insts[s.id];
+					int ct = 0;
+					if (s.k == SK::Fmac)
+						ct = env_.clampOverflow ? ClampTypeOf(DecodeUpper(in.word)) : 0;
+					const UpperInst u = DecodeUpper(in.word);
+					int idx = 0;
+					ForEachUse(p, s, [&](const Ref& r) {
+						// Fmac order per lane: fs, ft[, acc]
+						bool cl = false;
+						if (s.k == SK::Fmac)
+						{
+							const int per = (u.kind == FmacKind::Madd || u.kind == FmacKind::Msub) ? 3 : 2;
+							const int pos = idx % per;
+							cl = (pos == 0 && (ct & 2)) || (pos == 1 && (ct & 1));
+						}
+						idx++;
+						int e, g = -1;
+						if (r.k == RK::Vf0)
+							g = 0;
+						else if (r.k == RK::In && inv_.count(r.var))
+							g = GroupOf(r.var, e);
+						if (g >= 0)
+						{
+							need[g] |= cl ? 2 : 1;
+							uses[g]++;
+						}
+					});
+				}
+				// the most used groups stay in registers; the rest are loaded where used
+				{
+					const int budget = invBudget_;
+					std::vector<std::pair<int, int>> order; // (uses, group)
+					for (auto [g, bits] : need)
+						if (g != 40)
+							order.push_back({uses[g], g});
+					std::sort(order.rbegin(), order.rend());
+					int held = 0;
+					for (auto [n, g] : order)
+					{
+						const int cost = (need[g] & 3) == 3 ? 1 : 1;
+						if (held + cost <= budget)
+							held += cost;
+						else
+							streamed_.insert(g);
+					}
+				}
+				for (auto [g, bits] : need)
+				{
+					if (streamed_.count(g))
+						continue;
+					int r;
+					if (g == 40)
+						r = kPQ;
+					else
+					{
+						r = Alloc();
+						if (g == 0)
+							armAsm->Ldr(Q(r), a64::MemOperand(xState, kOffVF));
+						else if (g <= 32)
+							armAsm->Ldr(Q(r), a64::MemOperand(xState, BoundaryLoc(VecVar(g), env_).off));
+						else
+							armAsm->Ldr(S(r), a64::MemOperand(xState, BoundaryLoc(g == 41 ? var::I : var::R, env_).off));
+					}
+					static const bool keepBoth = std::getenv("PCSX2_VU_VECKEEPCL") != nullptr;
+					if ((bits & 3) == 3 && !keepBoth)
+						clampOnUse_.insert(g);
+					else if (bits & 2)
+					{
+						const int c = (bits & 1) || g == 40 ? Alloc() : r;
+						armAsm->Fminnm(V(c).V4S(), V(r).V4S(), V(kCMax).V4S());
+						armAsm->Fmaxnm(V(c).V4S(), V(c).V4S(), V(kCMin).V4S());
+						aosCl_[g] = c;
+					}
+					if ((bits & 1) || clampOnUse_.count(g))
+						aos_[g] = r;
+				}
+			}
+			// carry slots: lane 3 = the value before the first trip (only where a carry reads it)
+			std::set<u16> carried;
+			for (const Step& s : p.steps)
+				if (s.k == SK::Carry)
+					carried.insert(s.var);
+			for (u16 x : p.carVars)
+			{
+				if (!carried.count(x))
+					continue;
+				const int sl = p.slotOf[x];
+				if (x >= var::QL0 && x <= var::PL1)
+					armAsm->Mov(a64::w16, V(kPQ).V4S(), static_cast<int>(x - var::QL0));
+				else
+				{
+					const MemLoc m = BoundaryLoc(x, env_);
+					armAsm->Ldr(a64::w16, a64::MemOperand(*m.base, (x < 132) ? m.off + static_cast<s32>(x & 3) * 4 : m.off));
+				}
+				armAsm->Str(a64::w16, a64::MemOperand(xSlots, sl * 16 + 12));
+			}
+			if (fail_)
+			{
+				why = why_;
+				return false;
+			}
+			// last uses (in step order) of every value, for freeing
+			std::map<std::pair<int, std::pair<ValueId, int>>, int> last;
+			std::map<u16, int> lastIn;
+			const auto noteUse = [&](const Ref& r, int at) {
+				if (r.k == RK::Op)
+				{
+					int& l = last[{r.node, {r.id, r.comp}}];
+					l = std::max(l, at);
+				}
+				else if (r.k == RK::In && p.slotOf.count(r.var))
+				{
+					int& l = lastIn[r.var];
+					l = std::max(l, at);
+				}
+			};
+			for (size_t si = 0; si < p.steps.size(); si++)
+			{
+				const Step& s = p.steps[si];
+				if (s.k == SK::Carry)
+				{
+					noteUse(p.finalOf[s.var], static_cast<int>(si));
+					continue;
+				}
+				ForEachUse(p, s, [&](const Ref& r) { noteUse(r, static_cast<int>(si)); });
+			}
+			// each final goes to its slot as soon as it exists and its carry (which reads the
+			// slot's previous value) is done
+			const int endAt = static_cast<int>(p.steps.size());
+			std::map<std::pair<int, ValueId>, int> defAt;
+			std::map<u16, int> carryAt;
+			for (size_t si = 0; si < p.steps.size(); si++)
+			{
+				const Step& s = p.steps[si];
+				if (s.k == SK::Carry)
+					carryAt[s.var] = static_cast<int>(si);
+				else
+					defAt[{s.node, s.id}] = static_cast<int>(si);
+			}
+			std::map<int, std::vector<u16>> storeAt;
+			// a lane variable no trip reads before writing it is written again by the scalar trips that
+			// follow the kernel (at least one whole trip): its kernel value is never needed
+			static const bool keepAll = std::getenv("PCSX2_VU_VECKEEPFINALS") != nullptr;
+			for (u16 x : p.carVars)
+			{
+				if (!carried.count(x) && !keepAll)
+					continue;
+				const Ref& f = p.finalOf[x];
+				int at = -1;
+				if (f.k == RK::Op)
+					at = defAt.at({f.node, f.id});
+				else if (f.k == RK::In && carryAt.count(f.var))
+					at = carryAt[f.var];
+				if (carryAt.count(x))
+					at = std::max(at, carryAt[x]);
+				storeAt[at].push_back(x);
+				noteUse(f, std::max(at, 0));
+			}
+			const auto storeFinals = [&](int at) {
+				auto it = storeAt.find(at);
+				if (it == storeAt.end())
+					return;
+				for (u16 x : it->second)
+				{
+					bool t;
+					const int r = Get(p.finalOf[x], t);
+					armAsm->Str(V(r), a64::MemOperand(xSlots, p.slotOf[x] * 16));
+					if (t)
+						Free(r);
+				}
+			};
+
+			// steps reading only invariants (or such steps): computed once, before the loop
+			static const bool noHoist = std::getenv("PCSX2_VU_VECNOHOIST") != nullptr;
+			std::vector<char> hoist(p.steps.size(), 0);
+			std::set<std::pair<int, ValueId>> hoisted;
+			for (size_t si = 0; si < p.steps.size() && !noHoist; si++)
+			{
+				const Step& s = p.steps[si];
+				if (s.k != SK::Fmac && s.k != SK::Fmac2)
+					continue;
+				bool ok = true;
+				ForEachUse(p, s, [&](const Ref& r) {
+					if (r.k == RK::Vf0 || r.k == RK::Const)
+						return;
+					if (r.k == RK::In && inv_.count(r.var))
+						return;
+					if (r.k == RK::Op && hoisted.count({r.node, r.id}))
+						return;
+					ok = false;
+				});
+				if (ok)
+				{
+					hoist[si] = 1;
+					hoisted.insert({s.node, s.id});
+				}
+			}
+			a64::Label loop;
+			const auto freeDead = [&](int at) {
+				for (auto it = regOf_.begin(); it != regOf_.end();)
+				{
+					auto l = last.find(it->first);
+					if (hoisted.count({it->first.first, it->first.second.first}))
+						++it;
+					else if (l == last.end() || l->second <= at)
+					{
+						Free(it->second);
+						it = regOf_.erase(it);
+					}
+					else
+						++it;
+				}
+				for (auto it = inReg_.begin(); it != inReg_.end();)
+				{
+					auto l = lastIn.find(it->first);
+					if (l == lastIn.end() || l->second <= at)
+					{
+						Free(it->second);
+						it = inReg_.erase(it);
+					}
+					else
+						++it;
+				}
+			};
+			// lane address: x16 = mem + ((base + j * step + off) & 0x3ff) * 16
+			// A lane access of the four trips: the pointer for lane j (lane offset `off` bytes into the
+			// quadword); `last` = this access's final pass, which moves the step's pointer on by four trips.
+			const auto lanePtr = [&](const Step& s, int off, bool last, int j) -> a64::MemOperand {
+				const auto [rb, rs] = addrReg[{s.node, s.id}];
+				if (off == 0 && last)
+					return a64::MemOperand(X(rb), X(rs), a64::PostIndex);
+				if (j == 0)
+					armAsm->Add(a64::x16, X(rb), off);
+				if (j == 3 && last)
+					armAsm->Add(X(rb), X(rb), a64::Operand(X(rs), a64::LSL, 2));
+				return a64::MemOperand(a64::x16, X(rs), a64::PostIndex);
+			};
+			for (int pass = 0; pass < 2 && !fail_; pass++)
+			for (size_t si = 0; si < p.steps.size() && !fail_; si++)
+			{
+				if (pass == 1 && si == 0)
+				{
+					// pack the hoisted values (each a broadcast) four to a register
+					for (const auto& key : hoisted)
+					{
+						const int pr = Alloc();
+						for (int c = 0; c < 4; c++)
+						{
+							auto it = regOf_.find({key.first, {key.second, c}});
+							if (it == regOf_.end())
+								continue;
+							armAsm->Mov(V(pr).V4S(), c, V(it->second).V4S(), 0);
+							Free(it->second);
+							regOf_.erase(it);
+						}
+						pack_[key] = pr;
+					}
+					armAsm->Bind(&loop);
+					storeFinals(-1);
+				}
+				if ((hoist[si] != 0) != (pass == 0))
+				{
+					if (pass == 1)
+					{
+						storeFinals(static_cast<int>(si));
+						freeDead(static_cast<int>(si));
+					}
+					continue;
+				}
+				cur_ = static_cast<int>(si);
+				const Step& s = p.steps[si];
+				switch (s.k)
+				{
+					case SK::Carry:
+					{
+						bool t;
+						const int fin = Get(p.finalOf[s.var], t);
+						const int r = Alloc();
+						armAsm->Ldr(V(r), a64::MemOperand(xSlots, p.slotOf[s.var] * 16));
+						armAsm->Ext(V(r).V16B(), V(r).V16B(), V(fin).V16B(), 12);
+						if (t)
+							Free(fin);
+						inReg_[s.var] = r;
+						break;
+					}
+					case SK::Fmac:
+					{
+						const Function& f = *p.fns[s.node];
+						const Inst& in = f.insts[s.id];
+						const UpperInst u = DecodeUpper(in.word);
+						const int ct = env_.clampOverflow ? ClampTypeOf(u) : 0;
+						for (int k = 0; k < 4; k++)
+						{
+							if (!MaskLane(in.mask, k))
+								continue;
+							const int dst = Alloc();
+							if (in.imm & 1)
+							{
+								armAsm->Movi(V(dst).V4S(), 0);
+								Def(s.node, s.id, k, dst);
+								continue;
+							}
+							bool t1 = false, t2 = false, t3 = false;
+							const Ref fsR = RefOf(p, s.node, in.args[k], k);
+							Ref ftR;
+							if (u.form == FtForm::Reg)
+								ftR = RefOf(p, s.node, in.args[4 + k], k);
+							else if (u.form == FtForm::Bc)
+								ftR = RefOf(p, s.node, in.args[4], in.lane);
+							else
+								ftR = RefOf(p, s.node, in.args[4], 0);
+							const bool mulKind = u.kind == FmacKind::Mul || u.kind == FmacKind::Madd || u.kind == FmacKind::Msub;
+							int fs = -1, ft = -1, er = -1, ee = 0;
+							bool byElem = false;
+							if (mulKind && InvElem(ftR, (ct & 1) != 0, er, ee) && !(fsR.k == RK::In && inv_.count(fsR.var)) && fsR.k != RK::Vf0)
+							{
+								fs = Get(fsR, t1, (ct & 2) != 0);
+								byElem = true; // fs * ft[e]
+							}
+							else if (mulKind && (ct & 2) && InvElem(fsR, true, er, ee) && !(ftR.k == RK::In && inv_.count(ftR.var)) && ftR.k != RK::Vf0)
+							{
+								// fs clamped, so never a NaN: the product's operand order does not show
+								fs = Get(ftR, t1, (ct & 1) != 0);
+								byElem = true;
+							}
+							else
+							{
+								fs = Get(fsR, t1, (ct & 2) != 0);
+								ft = Get(ftR, t2, (ct & 1) != 0);
+							}
+							fail_ = fail_; // (InvElem may have failed: checked after the step)
+							int acc = -1;
+							if (u.kind == FmacKind::Madd || u.kind == FmacKind::Msub)
+								acc = Get(RefOf(p, s.node, in.args[8 + k], k), t3);
+							const auto mul = [&](int d) {
+								if (byElem)
+									armAsm->Fmul(V(d).V4S(), V(fs).V4S(), S(er), ee);
+								else
+									armAsm->Fmul(V(d).V4S(), V(fs).V4S(), V(ft).V4S());
+							};
+							switch (u.kind)
+							{
+								case FmacKind::Add: armAsm->Fadd(V(dst).V4S(), V(fs).V4S(), V(ft).V4S()); break;
+								case FmacKind::Sub: armAsm->Fsub(V(dst).V4S(), V(fs).V4S(), V(ft).V4S()); break;
+								case FmacKind::Mul: mul(dst); break;
+								case FmacKind::Max:
+								case FmacKind::Mini:
+								{
+									// sign-magnitude order as signed integers (Lowerer::MaxMin); dst = fs > ft ? fs : ft
+									const int b = Alloc();
+									armAsm->Sshr(V(dst).V4S(), V(fs).V4S(), 31);
+									armAsm->Ushr(V(dst).V4S(), V(dst).V4S(), 1);
+									armAsm->Eor(V(dst).V16B(), V(dst).V16B(), V(fs).V16B());
+									armAsm->Sshr(V(b).V4S(), V(ft).V4S(), 31);
+									armAsm->Ushr(V(b).V4S(), V(b).V4S(), 1);
+									armAsm->Eor(V(b).V16B(), V(b).V16B(), V(ft).V16B());
+									if (u.kind == FmacKind::Max)
+										armAsm->Cmgt(V(dst).V4S(), V(dst).V4S(), V(b).V4S());
+									else
+										armAsm->Cmgt(V(dst).V4S(), V(b).V4S(), V(dst).V4S());
+									armAsm->Bsl(V(dst).V16B(), V(fs).V16B(), V(ft).V16B());
+									Free(b);
+									break;
+								}
+								default:
+								{
+									mul(dst);
+									if (u.kind == FmacKind::Msub)
+										armAsm->Fsub(V(dst).V4S(), V(acc).V4S(), V(dst).V4S());
+									else if (u.cls == UClass::FmacB)
+										armAsm->Fadd(V(dst).V4S(), V(acc).V4S(), V(dst).V4S());
+									else
+										armAsm->Fadd(V(dst).V4S(), V(dst).V4S(), V(acc).V4S());
+									break;
+								}
+							}
+							if (t1)
+								Free(fs);
+							if (t2 && ft >= 0)
+								Free(ft);
+							if (t3)
+								Free(acc);
+							Def(s.node, s.id, k, dst);
+						}
+						break;
+					}
+					case SK::Fmac2:
+					{
+						const Function& f = *p.fns[s.node];
+						const Inst& in = f.insts[s.id];
+						const UOp op = static_cast<UOp>(in.sub);
+						const float* ftoi[4] = {nullptr, mVUglob.FTOI_4, mVUglob.FTOI_12, mVUglob.FTOI_15};
+						const float* itof[4] = {nullptr, mVUglob.ITOF_4, mVUglob.ITOF_12, mVUglob.ITOF_15};
+						for (int k = 0; k < 4; k++)
+						{
+							if (!MaskLane(in.mask, k))
+								continue;
+							bool t1;
+							const int fs = Get(RefOf(p, s.node, in.args[k], k), t1);
+							const int dst = Alloc();
+							if (op == UOp::ABS)
+								armAsm->Fabs(V(dst).V4S(), V(fs).V4S());
+							else if (op >= UOp::FTOI0 && op <= UOp::FTOI15)
+							{
+								const int kk = static_cast<int>(op) - static_cast<int>(UOp::FTOI0);
+								const int fb = vuFixedPointBits(kk);
+								const bool scaled = !fb && ftoi[kk];
+								const int x = scaled ? Alloc() : fs, nn = Alloc(), sat = Alloc();
+								if (scaled)
+								{
+									armAsm->Ldr(V(x), a64::MemOperand(xGlob, G(ftoi[kk])));
+									armAsm->Fmul(V(x).V4S(), V(fs).V4S(), V(x).V4S());
+								}
+								if (absReg_ < 0)
+								{
+									absReg_ = Alloc();
+									armAsm->Ldr(V(absReg_), a64::MemOperand(xGlob, G(&mVUglob.absclip[0])));
+								}
+								armAsm->Fcmeq(V(nn).V4S(), V(x).V4S(), V(x).V4S());
+								armAsm->Sshr(V(sat).V4S(), V(x).V4S(), 31);
+								armAsm->Eor(V(sat).V16B(), V(sat).V16B(), V(absReg_).V16B());
+								if (fb)
+									armAsm->Fcvtzs(V(dst).V4S(), V(x).V4S(), fb);
+								else
+									armAsm->Fcvtzs(V(dst).V4S(), V(x).V4S());
+								armAsm->Bif(V(dst).V16B(), V(sat).V16B(), V(nn).V16B());
+								if (scaled)
+									Free(x);
+								Free(nn);
+								Free(sat);
+							}
+							else
+							{
+								const int kk = static_cast<int>(op) - static_cast<int>(UOp::ITOF0);
+								if (const int fb = vuFixedPointBits(kk))
+									armAsm->Scvtf(V(dst).V4S(), V(fs).V4S(), fb);
+								else if (itof[kk])
+								{
+									const int c = Alloc();
+									armAsm->Scvtf(V(dst).V4S(), V(fs).V4S());
+									armAsm->Ldr(V(c), a64::MemOperand(xGlob, G(itof[kk])));
+									armAsm->Fmul(V(dst).V4S(), V(dst).V4S(), V(c).V4S());
+									Free(c);
+								}
+								else
+									armAsm->Scvtf(V(dst).V4S(), V(fs).V4S());
+							}
+							if (t1)
+								Free(fs);
+							Def(s.node, s.id, k, dst);
+						}
+						break;
+					}
+					case SK::Div:
+					{
+						const Function& f = *p.fns[s.node];
+						const Inst& in = f.insts[s.id];
+						const LowerInst l = DecodeLower(in.word);
+						bool t1, t2;
+						const int fs = Get(RefOf(p, s.node, in.args[0], l.fsf), t1);
+						const int ft = Get(RefOf(p, s.node, in.args[1], l.ftf), t2);
+						const int q = Alloc(), m = Alloc(), z = Alloc();
+						armAsm->Fdiv(V(q).V4S(), V(fs).V4S(), V(ft).V4S());
+						if (!(in.imm & 1) && env_.clampOverflow)
+						{
+							armAsm->Fminnm(V(q).V4S(), V(q).V4S(), V(kCMax).V4S());
+							armAsm->Fmaxnm(V(q).V4S(), V(q).V4S(), V(kCMin).V4S());
+						}
+						armAsm->Fcmeq(V(m).V4S(), V(ft).V4S(), 0.0);
+						armAsm->Eor(V(z).V16B(), V(fs).V16B(), V(ft).V16B());
+						armAsm->Ushr(V(z).V4S(), V(z).V4S(), 31);
+						armAsm->Shl(V(z).V4S(), V(z).V4S(), 31);
+						armAsm->Orr(V(z).V16B(), V(z).V16B(), V(kCMax).V16B());
+						armAsm->Bit(V(q).V16B(), V(z).V16B(), V(m).V16B());
+						Free(m);
+						Free(z);
+						if (t1)
+							Free(fs);
+						if (t2)
+							Free(ft);
+						Def(s.node, s.id, 0, q);
+						break;
+					}
+					case SK::Load:
+					{
+						const Function& f = *p.fns[s.node];
+						const Inst& in = f.insts[s.id];
+						int lo = 4, hi = -1;
+						for (int k = 0; k < 4; k++)
+							if (MaskLane(in.mask, k))
+							{
+								lo = std::min(lo, k);
+								hi = std::max(hi, k);
+							}
+						const int n = hi - lo + 1;
+						const int r0 = AllocRun(n);
+						if (fail_)
+							break;
+						for (int j = 0; j < 4; j++)
+						{
+							const a64::MemOperand mo = lanePtr(s, lo * 4, true, j);
+							switch (n)
+							{
+								case 1: armAsm->Ld1(V(r0).V4S(), j, mo); break;
+								case 2: armAsm->Ld2(V(r0).V4S(), V((r0 + 1) & 31).V4S(), j, mo); break;
+								case 3: armAsm->Ld3(V(r0).V4S(), V((r0 + 1) & 31).V4S(), V((r0 + 2) & 31).V4S(), j, mo); break;
+								default: armAsm->Ld4(V(r0).V4S(), V((r0 + 1) & 31).V4S(), V((r0 + 2) & 31).V4S(), V((r0 + 3) & 31).V4S(), j, mo); break;
+							}
+						}
+						for (int k = lo; k <= hi; k++)
+						{
+							if (MaskLane(in.mask, k))
+								Def(s.node, s.id, k, (r0 + k - lo) & 31);
+							else
+								Free((r0 + k - lo) & 31);
+						}
+						break;
+					}
+					case SK::Store:
+					{
+						const Function& f = *p.fns[s.node];
+						const Inst& in = f.insts[s.id];
+						// contiguous runs of the mask
+						for (int k = 0; k < 4;)
+						{
+							if (!MaskLane(in.mask, k))
+							{
+								k++;
+								continue;
+							}
+							int e = k;
+							while (e + 1 < 4 && MaskLane(in.mask, e + 1))
+								e++;
+							const int n = e - k + 1;
+							const int r0 = AllocRun(n);
+							if (fail_)
+								break;
+							for (int c = k; c <= e; c++)
+							{
+								bool t;
+								const int src = Get(RefOf(p, s.node, in.args[2 + c], c), t);
+								armAsm->Mov(V((r0 + c - k) & 31).V16B(), V(src).V16B());
+								if (t)
+									Free(src);
+							}
+							bool lastRun = true;
+							for (int q = e + 1; q < 4; q++)
+								if (MaskLane(in.mask, q))
+									lastRun = false;
+							for (int j = 0; j < 4; j++)
+							{
+								const a64::MemOperand mo = lanePtr(s, k * 4, lastRun, j);
+								switch (n)
+								{
+									case 1: armAsm->St1(V(r0).V4S(), j, mo); break;
+									case 2: armAsm->St2(V(r0).V4S(), V((r0 + 1) & 31).V4S(), j, mo); break;
+									case 3: armAsm->St3(V(r0).V4S(), V((r0 + 1) & 31).V4S(), V((r0 + 2) & 31).V4S(), j, mo); break;
+									default: armAsm->St4(V(r0).V4S(), V((r0 + 1) & 31).V4S(), V((r0 + 2) & 31).V4S(), V((r0 + 3) & 31).V4S(), j, mo); break;
+								}
+							}
+							for (int i = 0; i < n; i++)
+								Free((r0 + i) & 31);
+							k = e + 1;
+						}
+						break;
+					}
+				}
+				for (int t : stepTemps_)
+					Free(t);
+				stepTemps_.clear();
+				stepCache_.clear();
+				if (pass == 1)
+				{
+					storeFinals(static_cast<int>(si));
+					freeDead(static_cast<int>(si));
+				}
+			}
+			if (fail_)
+			{
+				why = why_;
+				return false;
+			}
+			freeDead(endAt + 1);
+			armAsm->Subs(wCount, wCount, 1);
+			armAsm->B(&loop, a64::ne);
+			// write back: lane 3 of each carried slot
+			for (u16 x : p.carVars)
+			{
+				if (!carried.count(x) && !keepAll)
+					continue;
+				const int sl = p.slotOf[x];
+				armAsm->Ldr(a64::w16, a64::MemOperand(xSlots, sl * 16 + 12));
+				if (x >= var::QL0 && x <= var::PL1)
+					armAsm->Mov(V(kPQ).V4S(), static_cast<int>(x - var::QL0), a64::w16);
+				else
+				{
+					const MemLoc m = BoundaryLoc(x, env_);
+					armAsm->Str(a64::w16, a64::MemOperand(*m.base, (x < 132) ? m.off + static_cast<s32>(x & 3) * 4 : m.off));
+				}
+			}
+			if (fail_)
+			{
+				why = why_;
+				return false;
+			}
+			return true;
+		}
+	} // namespace vec
+
+	VecKernel* VecPlanLoop(const std::vector<const ir::Function*>& trip, const LowerEnv& env, std::string& why)
+	{
+		vec::Plan* p = vec::Build(trip, env, why);
+		return reinterpret_cast<VecKernel*>(p);
+	}
+
+	void VecSetBudget(VecKernel* k, s32 tripTake, s32 maxNeed, s32 offCycles, u32 headPc)
+	{
+		vec::Plan* p = reinterpret_cast<vec::Plan*>(k);
+		p->desc->tripTake = tripTake;
+		p->desc->maxNeed = maxNeed;
+		p->desc->offCycles = offCycles;
+		p->desc->headPc = headPc;
+	}
+
+	// The kernel, state in microVU's boundary locations (q28 live). Falls through at its end.
+	bool VecEmitKernel(VecKernel* k, const LowerEnv& env, std::string& why)
+	{
+		vec::Plan* p = reinterpret_cast<vec::Plan*>(k);
+		a64::Label skip;
+		armAsm->Str(a64::q28, a64::MemOperand(xFlag, env.offNeonBackup + 28 * 16));
+		armMoveAddressToReg(a64::x0, p->desc);
+		armAsm->Mov(a64::x1, xState);
+		armAsm->Mov(a64::x2, xFlag);
+		armEmitCall(reinterpret_cast<const void*>(&vec::VuAotVecHelper));
+		armAsm->Ldr(a64::q28, a64::MemOperand(xFlag, env.offNeonBackup + 28 * 16));
+		armAsm->Ldp(Q(kCMin), Q(kCMax), a64::MemOperand(xGlob, G(&mVUglob.minvals[0])));
+		armAsm->Cbz(a64::w0, &skip);
+		if (std::getenv("PCSX2_VU_VECDUMP"))
+			for (size_t i = 0; i < p->steps.size(); i++)
+			{
+				const vec::Step& st = p->steps[i];
+				std::fprintf(stderr, "[vec]  step %zu kind=%d n%d %%%u var=%s stage=%d\n", i, static_cast<int>(st.k), st.node, st.id,
+					st.k == vec::SK::Carry ? ir::var::Name(st.var).c_str() : "-", st.stage);
+			}
+		// the invariants kept in registers: as many as fit (on a failure, the code is taken back)
+		const ptrdiff_t at = armAsm->GetBuffer()->GetCursorOffset();
+		static const int first = std::getenv("PCSX2_VU_VECINVREGS") ? std::atoi(std::getenv("PCSX2_VU_VECINVREGS")) : 12;
+		bool ok = false;
+		for (int budget = first; budget >= 0 && !ok; budget -= 2)
+		{
+			vec::Emitter e(*p, env, budget);
+			ok = e.Emit(why);
+			if (!ok)
+				armAsm->GetBuffer()->Rewind(at);
+		}
+		armAsm->Bind(&skip);
+		if (!ok)
+			return false;
+		return true;
+	}
+
+	void VecEmitPrecheck(VecKernel* k, const HomeMap& homes, int cyclesReg, a64::Label* reject)
+	{
+		vec::Plan* p = reinterpret_cast<vec::Plan*>(k);
+		const vec::Desc& d = *p->desc;
+		// budget: room for one group
+		const int gmin = std::max(1, vec::MinGroups());
+		const int T = 4 * gmin + 1; // the last trip that must still pass every test
+		armAsm->Mov(a64::w16, d.maxNeed + 4 * d.tripTake * gmin);
+		armAsm->Cmp(W(cyclesReg), a64::w16);
+		armAsm->B(reject, a64::lt);
+		// a linear form in the VI (coefficients per VI, constant) into w16
+		const auto emitLin = [&](const s32* k, s32 c) {
+			armAsm->Mov(a64::w16, c);
+			for (int q = 1; q < 16; q++)
+			{
+				if (!k[q])
+					continue;
+				const Home& h = homes.home[ir::var::VI(q)];
+				if (h.kind == HomeKind::GReg)
+					armAsm->Mov(a64::w17, W(h.reg));
+				else
+					armAsm->Ldrh(a64::w17, a64::MemOperand(xState, kOffVI + q * kViStride));
+				// k * VI as shifted adds (w8 stays free)
+				const u32 m = static_cast<u32>(k[q] < 0 ? -k[q] : k[q]);
+				for (int b = 0; b < 31; b++)
+					if ((m >> b) & 1)
+					{
+						if (k[q] > 0)
+							armAsm->Add(a64::w16, a64::w16, a64::Operand(a64::w17, a64::LSL, b));
+						else
+							armAsm->Sub(a64::w16, a64::w16, a64::Operand(a64::w17, a64::LSL, b));
+					}
+			}
+		};
+		// an Aff's value at trip 0, and its change per trip, as linear forms in the VI
+		const auto forms = [&](const vec::Aff& a, s32* k0, s32& c0, s32* kd, s32& cd) {
+			for (int q = 0; q < 16; q++)
+				k0[q] = a.coef[q], kd[q] = 0;
+			c0 = a.c;
+			cd = 0;
+			for (int i = 0; i < d.nInd; i++)
+			{
+				const int r = d.indVar[i];
+				if (!a.coef[r])
+					continue;
+				const vec::Aff& f = d.indFinal[i];
+				for (int q = 0; q < 16; q++)
+					kd[q] += a.coef[r] * (f.coef[q] - (q == r ? 1 : 0));
+				cd += a.coef[r] * f.c;
+			}
+		};
+		for (const vec::CondRef& c : d.conds)
+		{
+			s32 ka[16], kad[16], kb[16], kbd[16], ca, cad, cb, cbd;
+			forms(c.a, ka, ca, kad, cad);
+			forms(c.b, kb, cb, kbd, cbd);
+			const bool two = c.op == LOp::IBNE || c.op == LOp::IBEQ;
+			s32 k0[16], kd[16];
+			for (int q = 0; q < 16; q++)
+			{
+				k0[q] = ka[q] - (two ? kb[q] : 0);
+				kd[q] = kad[q] - (two ? kbd[q] : 0);
+			}
+			emitLin(kd, cad - (two ? cbd : 0));
+			armAsm->Mov(a64::w8, a64::w16); // w8: the change per trip
+			emitLin(k0, ca - (two ? cb : 0)); // w16: the value at trip 0
+			// the ends, trip 0 and trip T (a linear walk without wrap holds between them when both hold)
+			armAsm->Mov(a64::w17, T);
+			armAsm->Madd(a64::w17, a64::w8, a64::w17, a64::w16);
+			switch (c.op)
+			{
+				case LOp::IBNE:
+					armAsm->Tst(a64::w16, 0xffff);
+					armAsm->B(reject, a64::eq);
+					armAsm->Tst(a64::w17, 0xffff);
+					armAsm->B(reject, a64::eq);
+					armAsm->Sxth(a64::w16, a64::w16);
+					armAsm->Sxth(a64::w17, a64::w17);
+					armAsm->Eor(a64::w16, a64::w16, a64::w17);
+					armAsm->Tbnz(a64::w16, 31, reject);
+					break;
+				case LOp::IBEQ:
+					armAsm->Tst(a64::w16, 0xffff);
+					armAsm->B(reject, a64::ne);
+					armAsm->Tst(a64::w17, 0xffff);
+					armAsm->B(reject, a64::ne);
+					break;
+				default:
+				{
+					const a64::Condition fail = c.op == LOp::IBLTZ ? a64::ge : c.op == LOp::IBGTZ ? a64::le : c.op == LOp::IBLEZ ? a64::gt : a64::lt;
+					armAsm->Sxth(a64::w16, a64::w16);
+					armAsm->Cmp(a64::w16, 0);
+					armAsm->B(reject, fail);
+					armAsm->Sxth(a64::w17, a64::w17);
+					armAsm->Cmp(a64::w17, 0);
+					armAsm->B(reject, fail);
+					break;
+				}
+			}
+		}
+	}
+
+	void VecStats(VecKernel* k, u64& calls, u64& groups)
+	{
+		vec::Plan* p = reinterpret_cast<vec::Plan*>(k);
+		calls = p->desc->calls;
+		groups = p->desc->groups;
+	}
+} // namespace vuaot

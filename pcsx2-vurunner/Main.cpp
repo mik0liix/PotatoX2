@@ -751,7 +751,9 @@ int RunDumpMicrocode(const std::vector<vu_capture::CaptureRecord>& records,
 		std::printf("// %s  vu%u start_pc=0x%08X dump=%u insns\n",
 			names[fi].c_str(), rec.vu_index, rec.start_pc, dump_count);
 
-		u32 pc = rec.start_pc & ~7u;
+		// VURUNNER_DUMP_ALL: the whole program memory from 0, past E-bits (analysis).
+		const bool dump_all = std::getenv("VURUNNER_DUMP_ALL") != nullptr;
+		u32 pc = dump_all ? 0u : (rec.start_pc & ~7u);
 		for (u32 i = 0; i < dump_count; ++i)
 		{
 			const u32 wrapped = pc & limit;
@@ -771,7 +773,8 @@ int RunDumpMicrocode(const std::vector<vu_capture::CaptureRecord>& records,
 			if (up & (1u << 30))
 			{
 				std::printf("  // [E-bit] — program end\n");
-				break;
+				if (!dump_all)
+					break;
 			}
 			pc += 8;
 		}

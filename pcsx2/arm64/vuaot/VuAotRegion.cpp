@@ -206,6 +206,25 @@ namespace vuaot
 			std::unique_ptr<a64::Label> label;
 		};
 		std::vector<PaidExit> paidExits_;
+		// Loop vectorization (VuAotVec.inl): an entry into a cycle's head from outside runs the
+		// kernel first.
+		struct VecLoop
+		{
+			int head = 0;
+			std::vector<int> cyc;
+			VecKernel* k = nullptr;
+			std::unique_ptr<a64::Label> entry, kernel;
+		};
+		std::vector<VecLoop> vecs_;
+		a64::Label* VecEntry(int from, int target)
+		{
+			for (VecLoop& v : vecs_)
+				if (v.head == target && std::find(v.cyc.begin(), v.cyc.end(), from) == v.cyc.end() &&
+					nodes_[from]->map == nodes_[target]->map)
+					return v.entry.get();
+			return nullptr;
+		}
+		void PlanVec();
 
 		RegionTier& t_;
 		const MvuEmitEnv& env_;
@@ -1708,6 +1727,9 @@ namespace vuaot
 	a64::Label* RegionBuilder::Target(int from, int target)
 	{
 		const int m = nodes_[from]->map;
+		if (target >= 0)
+			if (a64::Label* v = VecEntry(from, target))
+				return v;
 		if (target < 0 && nodes_[from]->out)
 		{
 			for (PaidExit& p : paidExits_)
@@ -1741,13 +1763,105 @@ namespace vuaot
 
 	void RegionBuilder::Jump(int from, int target, int next)
 	{
-		if (target >= 0 && target == next && nodes_[target]->map == nodes_[from]->map)
+		if (target >= 0 && target == next && nodes_[target]->map == nodes_[from]->map && !VecEntry(from, target))
 			return;
 		armAsm->B(Target(from, target));
 	}
 
+	void VecDumpNodeFn(const ir::Function& f, FILE* out);
+
+	void RegionBuilder::PlanVec()
+	{
+		static const bool on = !(vuOffBits() & 8388608);
+		static const bool dbg = std::getenv("PCSX2_VU_VECDUMP") != nullptr;
+		if (!on || acc_)
+			return;
+		std::vector<std::vector<int>> seen;
+		for (size_t i = 0; i < nodes_.size(); i++)
+		{
+			const Node& h = *nodes_[i];
+			if (h.alias || h.br.endKind != BlockEnd::CondBranch)
+				continue;
+			std::vector<int> cyc{static_cast<int>(i)};
+			int j = h.taken;
+			bool okc = true;
+			while (j >= 0 && j != 0x7fffffff && j != static_cast<int>(i) && cyc.size() < 4)
+			{
+				if (nodes_[j]->br.endKind != BlockEnd::CondBranch || nodes_[j]->map != h.map || nodes_[j]->alias)
+					okc = false;
+				cyc.push_back(j);
+				j = nodes_[j]->taken;
+			}
+			if (!okc || j != static_cast<int>(i))
+				continue;
+			// outside predecessors of the head (same map)
+			bool outside = false;
+			for (size_t q = 0; q < nodes_.size(); q++)
+			{
+				const Node& n = *nodes_[q];
+				if (n.alias || std::find(cyc.begin(), cyc.end(), static_cast<int>(q)) != cyc.end())
+					continue;
+				if ((n.taken == static_cast<int>(i) || n.fall == static_cast<int>(i)) && n.map == h.map)
+					outside = true;
+			}
+			if (!outside)
+				continue;
+			std::vector<const ir::Function*> trip;
+			s32 take = 0, need = 0;
+			for (int c : cyc)
+			{
+				const Node& n = *nodes_[c];
+				trip.push_back(&nodes_[n.rep]->fn);
+				take += static_cast<s32>(n.br.cycles) + n.out - n.paid;
+				if (n.checkpoint)
+					need = std::max<s32>(need, static_cast<s32>(n.need));
+			}
+			std::string why;
+			VecKernel* k = VecPlanLoop(trip, le_, why);
+			if (dbg)
+				std::fprintf(stderr, "[vec] head n%zu pc=%04x trip=%zu nodes take=%d need=%d: %s\n", i, h.pc, cyc.size(), take, need,
+					k ? "planned" : why.c_str());
+			if (!k)
+				continue;
+			VecSetBudget(k, take, need, env_.offCycles, h.pc);
+			VecLoop v;
+			v.head = static_cast<int>(i);
+			v.cyc = cyc;
+			v.k = k;
+			v.entry = std::make_unique<a64::Label>();
+			v.kernel = std::make_unique<a64::Label>();
+			vecs_.push_back(std::move(v));
+		}
+	}
+
 	void RegionBuilder::Emit(const u8*& regionEnd)
 	{
+		PlanVec();
+		if (std::getenv("PCSX2_VU_VECDUMP_IR"))
+			for (size_t i = 0; i < nodes_.size(); i++)
+			{
+				const Node& h = *nodes_[i];
+				if (h.alias || !h.checkpoint)
+					continue;
+				std::vector<int> cyc{static_cast<int>(i)};
+				int j = h.taken;
+				while (j >= 0 && j != 0x7fffffff && j != static_cast<int>(i) && cyc.size() < 4)
+				{
+					cyc.push_back(j);
+					j = nodes_[j]->taken;
+				}
+				if (j != static_cast<int>(i))
+					continue;
+				std::fprintf(stderr, "[vec] cycle at n%zu pc=%04x:", i, h.pc);
+				for (int c : cyc)
+					std::fprintf(stderr, " n%d(pc=%04x map=%d alias=%d kind=%d)", c, nodes_[c]->pc, nodes_[c]->map, nodes_[c]->alias, static_cast<int>(nodes_[c]->br.endKind));
+				std::fprintf(stderr, "\n");
+				for (int c : cyc)
+				{
+					std::fprintf(stderr, "[vec] n%d fn:\n", c);
+					VecDumpNodeFn(nodes_[nodes_[c]->rep]->fn, stderr);
+				}
+			}
 		const s32 cyclesOff = env_.offCycles;
 		a64::Label bailEntry, bailCompile, entryBail, bailGo;
 		std::vector<a64::Label> loadAll(maps_.size()), exitAll(maps_.size());
@@ -1903,6 +2017,27 @@ namespace vuaot
 				armAsm->Sub(W(kCyclesReg), W(kCyclesReg), np->paid);
 				armAsm->B(&np->head);
 			}
+		for (VecLoop& v : vecs_)
+		{
+			const Node& h = *nodes_[v.head];
+			armAsm->Bind(v.kernel.get());
+			std::string why;
+			const bool ok = VecEmitKernel(v.k, le_, why);
+			armAsm->Adr(a64::x8, &nodes_[v.head]->head);
+			armAsm->B(&loadAll[h.map]);
+			armAsm->Bind(v.entry.get());
+			if (ok && !std::getenv("PCSX2_VU_VECNOENTRY"))
+			{
+				if (!std::getenv("PCSX2_VU_VECNOPRE"))
+					VecEmitPrecheck(v.k, maps_[h.map], kCyclesReg, &nodes_[v.head]->head);
+				armAsm->Adr(a64::x8, v.kernel.get());
+				armAsm->B(&exitAll[h.map]);
+			}
+			else
+				armAsm->B(&nodes_[v.head]->head);
+			if (std::getenv("PCSX2_VU_VECDUMP"))
+				std::fprintf(stderr, "[vec] kernel at pc=%04x: %s\n", h.pc, ok ? "emitted" : why.c_str());
+		}
 		for (PaidExit& p : paidExits_)
 		{
 			armAsm->Bind(p.label.get());

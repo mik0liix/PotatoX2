@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <set>
 
 namespace vuaot
 {
@@ -6215,3 +6216,5 @@ namespace vuaot
 			armAsm->Str(W(homes.cycles), a64::MemOperand(xFlag, cyclesOff));
 	}
 } // namespace vuaot
+
+#include "VuAotVec.inl"
