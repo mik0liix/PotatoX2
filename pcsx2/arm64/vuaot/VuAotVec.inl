@@ -1099,6 +1099,7 @@ namespace vuaot
 			std::map<int, int> aosCl_;   // its clamped copy
 			std::set<int> clampOnUse_;   // groups kept raw only: clamped into a temporary where used
 			std::set<int> streamed_;     // groups not kept: loaded (and clamped) where used
+			std::map<int, int> clSlot_;  // a streamed group's clamped copy: its slot in the NEON backup area
 			std::vector<int> stepTemps_; // temporaries freed at the end of the step
 			std::map<std::pair<int, bool>, int> stepCache_; // (group, clamped) -> its temporary this step
 			static int GroupOf(u16 x, int& elem)
@@ -1146,6 +1147,15 @@ namespace vuaot
 						reg = c->second;
 						return true;
 					}
+				}
+				if (streamed_.count(g) && clamp && clSlot_.count(g))
+				{
+					const int t = Alloc();
+					stepCache_[{g, clamp}] = t;
+					armAsm->Ldr(Q(t), a64::MemOperand(xFlag, env_.offNeonBackup + clSlot_[g] * 16));
+					stepTemps_.push_back(t);
+					reg = t;
+					return true;
 				}
 				if (streamed_.count(g))
 				{
@@ -1527,6 +1537,26 @@ namespace vuaot
 							streamed_.insert(g);
 					}
 				}
+				// streamed groups read clamped: clamped once here, into the NEON backup area (free
+				// between the helper call and the loads of the homes)
+				if (!std::getenv("PCSX2_VU_VECNOCLSLOT"))
+					for (int g : streamed_)
+						if ((need[g] & 2) && g != 40 && static_cast<int>(clSlot_.size()) < 28)
+						{
+							const int k = static_cast<int>(clSlot_.size());
+							const int t = Alloc();
+							if (g == 0)
+								armAsm->Ldr(Q(t), a64::MemOperand(xState, kOffVF));
+							else if (g <= 32)
+								armAsm->Ldr(Q(t), a64::MemOperand(xState, BoundaryLoc(VecVar(g), env_).off));
+							else
+								armAsm->Ldr(S(t), a64::MemOperand(xState, BoundaryLoc(g == 41 ? var::I : var::R, env_).off));
+							armAsm->Fminnm(V(t).V4S(), V(t).V4S(), V(kCMax).V4S());
+							armAsm->Fmaxnm(V(t).V4S(), V(t).V4S(), V(kCMin).V4S());
+							armAsm->Str(Q(t), a64::MemOperand(xFlag, env_.offNeonBackup + k * 16));
+							Free(t);
+							clSlot_[g] = k;
+						}
 				for (auto [g, bits] : need)
 				{
 					if (streamed_.count(g))
