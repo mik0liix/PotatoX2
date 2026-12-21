@@ -2232,7 +2232,8 @@ namespace vuaot
 		for (int budget = first; budget >= 0 && !ok; budget -= 2)
 		{
 			vec::Emitter e(*p, env, budget);
-			e.maxBody_ = std::getenv("PCSX2_VU_VECNOCOST") ? 1 << 30 : maxBody;
+			static const int pct = std::getenv("PCSX2_VU_VECCOST") ? std::atoi(std::getenv("PCSX2_VU_VECCOST")) : 100;
+			e.maxBody_ = std::getenv("PCSX2_VU_VECNOCOST") ? 1 << 30 : maxBody * pct / 100;
 			ok = e.Emit(why);
 			if (!ok)
 				armAsm->GetBuffer()->Rewind(at);
