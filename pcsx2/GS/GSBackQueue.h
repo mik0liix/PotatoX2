@@ -364,6 +364,14 @@ namespace GSBackQueue
 			return &m_slots[head & (kCount - 1)];
 		}
 
+		// The slot after the one Peek returned, if the consumer already knows it is published (the shadow
+		// only, no load of the producer's line); nullptr otherwise. For prefetching.
+		const SlotT* PeekNextKnown() const
+		{
+			const u32 head = m_head.load(std::memory_order_relaxed);
+			return (m_cached_tail - head > 1) ? &m_slots[(head + 1) & (kCount - 1)] : nullptr;
+		}
+
 		void Pop()
 		{
 			m_head.store(m_head.load(std::memory_order_relaxed) + 1, std::memory_order_release);

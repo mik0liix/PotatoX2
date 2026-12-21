@@ -1138,6 +1138,22 @@ void GSState::GSStageStats::Tick()
 	last = now;
 }
 
+// debug.armsx2.gsbpf=0 / DEBUG_ARMSX2_GSBPF=0: no prefetch of the next back-queue record.
+static bool GSBackPrefetchOff()
+{
+	static const bool off = [] {
+		char b[96] = {};
+		if (const char* e = std::getenv("DEBUG_ARMSX2_GSBPF"))
+			std::snprintf(b, sizeof(b), "%s", e);
+#ifdef __ANDROID__
+		else
+			__system_property_get("debug.armsx2.gsbpf", b);
+#endif
+		return b[0] == '0';
+	}();
+	return off;
+}
+
 void GSState::BackThreadLoop()
 {
 	Threading::SetNameOfCurrentThread("GS Back");
@@ -1203,6 +1219,14 @@ void GSState::BackThreadLoop()
 
 		while (GSBackQueue::RecordSlot* slot = m_chan->ring.Peek())
 		{
+			// The next record asked for while this one runs (2026-12-21): the GS thread wrote it on another core,
+			// so its lines are misses here (device: the record header load was the loop's hottest line).
+			if (const GSBackQueue::RecordSlot* next = m_chan->ring.PeekNextKnown(); next && !(GSBackPrefetchOff()))
+			{
+				const u8* b = reinterpret_cast<const u8*>(next);
+				for (size_t o = 0; o < sizeof(GSBackQueue::RecordSlot); o += 64)
+					__builtin_prefetch(b + o, 0, 3);
+			}
 			ExecRecordSlot(*slot);
 			m_chan->ring.Pop();
 			m_chan->space.NotifyRetired([this]() { return m_chan->ring.Size(); });
