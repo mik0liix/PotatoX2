@@ -144,6 +144,7 @@ namespace vuaot
 			PipeState key;
 			BlockResult br;
 			ir::Function fn;
+			int codeInsns = 0; // its emitted code (head to the branches), host instructions
 			void* blk = nullptr;
 			u32 clamped[33] = {}; // clamped uses of each incoming vector register (NodeLowering::Check)
 			std::unique_ptr<NodeLowering> low; // analysed lowering of fn (refers to fn: Nodes do not move)
@@ -1973,6 +1974,7 @@ namespace vuaot
 			g_lowerMarks = nullptr;
 			pxAssertRel(r.ok, "vu-aot region: node no longer lowers with region homes");
 			const u8* tailStart = armGetCurrentCodePointer();
+			n.codeInsns = static_cast<int>((tailStart - headStart) / 4) + 1;
 			if (t_.profile)
 			{
 				const u8* at = bodyStart;
@@ -2022,7 +2024,11 @@ namespace vuaot
 			const Node& h = *nodes_[v.head];
 			armAsm->Bind(v.kernel.get());
 			std::string why;
-			const bool ok = VecEmitKernel(v.k, le_, why);
+			// four scalar trips: the most a group may cost
+			int trip = 0;
+			for (int c : v.cyc)
+				trip += nodes_[nodes_[c]->alias ? nodes_[c]->rep : c]->codeInsns;
+			const bool ok = VecEmitKernel(v.k, le_, 4 * trip, why);
 			armAsm->Adr(a64::x8, &nodes_[v.head]->head);
 			armAsm->B(&loadAll[h.map]);
 			armAsm->Bind(v.entry.get());
