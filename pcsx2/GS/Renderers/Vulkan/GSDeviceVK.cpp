@@ -9195,11 +9195,11 @@ VkPipeline GSDeviceVK::CreateTFXPipeline(const PipelineSelector& p)
 	// never written.
 	if (PsMapOn())
 	{
-		std::fprintf(stderr, "PSMAP sel tfx=%u tcc=%u fog=%u dither=%u fbmask=%u dst=%u fba=%u date=%u shuffle=%u fixa=%u rta=%u afs1=%u bfa=%u afail=%u q=%u sub=%u rov=%u colclip=%u cchw=%u mix=%u bhw=%u pabe=%u noc=%u am=%u ab=%u%u%u%u aa1=%u rinv=%u\n",
+		std::fprintf(stderr, "PSMAP sel tfx=%u tcc=%u fog=%u dither=%u fbmask=%u dst=%u fba=%u date=%u shuffle=%u fixa=%u rta=%u afs1=%u bfa=%u afail=%u q=%u sub=%u rov=%u colclip=%u cchw=%u mix=%u bhw=%u pabe=%u noc=%u am=%u ab=%u%u%u%u aa1=%u rinv=%u bs=%08x hnb=%u\n",
 			p.ps.tfx, p.ps.tcc, p.ps.fog, p.ps.dither, p.ps.fbmask, p.ps.dst_fmt, p.ps.fba, p.ps.date, p.ps.shuffle, p.ps.fixed_one_a,
 			p.ps.rta_correction, p.ps.af_in_src1, p.ps.blend_factor_in_alpha, static_cast<u32>(p.ps.afail), p.ps.quantize_color,
 			p.ps.substitute_alpha, p.ps.rov_color, p.ps.colclip, p.ps.colclip_hw, p.ps.blend_mix, p.ps.blend_hw, p.ps.pabe,
-			p.ps.no_color, p.ps.a_masked, p.ps.blend_a, p.ps.blend_b, p.ps.blend_c, p.ps.blend_d, static_cast<u32>(p.ps.aa1), p.ps.round_inv);
+			p.ps.no_color, p.ps.a_masked, p.ps.blend_a, p.ps.blend_b, p.ps.blend_c, p.ps.blend_d, static_cast<u32>(p.ps.aa1), p.ps.round_inv, p.bs.key, p.ps.half_out_nb);
 		std::fprintf(stderr, "PSMAP pipe %016llx %016llx %p\n", static_cast<unsigned long long>(p.ps.key_lo),
 			static_cast<unsigned long long>(p.ps.key_hi), reinterpret_cast<void*>(fs));
 	}
@@ -10893,6 +10893,35 @@ void GSDeviceVK::SetPSConstantBuffer(const GSHWDrawConfig::PSConstantBuffer& cb_
 		const u32 packed = half_of_int(hi) | (half_of_int(lo) << 16);
 		std::memcpy(&cb.GsCoord1.w, &packed, sizeof(packed));
 	}
+	{
+		// ScaleFactor.w (unused, tfx.glsl GsAref16): AREF as a 16-bit float in the low half, for the 16-bit alpha test
+		// of the shaders outside the +1024 domain. AREF is on the 16-bit grid already (GSDevice::HalfGridAref) for the
+		// tests that read it, so the value is exact; the others never read it.
+		const float x = cb.FogColor_AREF.w;
+		u32 h = 0;
+		const float ax = std::abs(x);
+		if (ax >= 65504.0f)
+			h = 0x7bffu;
+		else if (ax >= 0x1p-14f)
+		{
+			int e;
+			const float m = std::frexp(ax, &e); // ax = m * 2^e, m in [0.5, 1)
+			const u32 mant = static_cast<u32>(std::lround((m * 2.0f - 1.0f) * 1024.0f));
+			h = (static_cast<u32>(e - 1 + 15) << 10) + mant; // a mantissa carry moves into the exponent
+		}
+		else
+			h = static_cast<u32>(std::lround(ax * 0x1p24f)); // subnormal
+		if (x < 0.0f)
+			h |= 0x8000u;
+		// High half: TA0's byte, trunc(TA.x * 255 + 0.5) as the shader's U8_OF (one fma, then trunc), 0..255 exact.
+		const u32 ta0 = static_cast<u32>(std::clamp(std::trunc(std::fma(cb.TA_MaxDepth_Af.x, 255.0f, 0.5f)), 0.0f, 255.0f));
+		const u32 ta0h = (ta0 == 0) ? 0u : [](u32 n) { int e = 0; while ((n >> (e + 1)) != 0) e++;
+			return (static_cast<u32>(e + 15) << 10) | ((n - (1u << e)) << (10 - e)); }(ta0);
+		h |= ta0h << 16;
+		std::memcpy(&cb.ScaleFactor.w, &h, sizeof(h));
+		// NativeTexelGrid.w (unused): the one-read filter's row step / 16 (GsCoord1.x / 16, exact: a power of two).
+		cb.NativeTexelGrid.w = cb.GsCoord1.x * (1.0f / 16.0f);
+	}
 	if (m_ps_cb_cache.Update(cb))
 		m_dirty_flags |= DIRTY_FLAG_PS_CONSTANT_BUFFER;
 }
@@ -11412,6 +11441,30 @@ static bool HalfOutNoBlend()
 	}();
 	return on;
 }
+
+// A 16-bit output is exact into a blender whose factors are all ONE / ZERO (additive glow: Cs + Cd, Cs - Cd): the sum
+// of k / 255 values is rounded to the nearest byte, and the 16-bit value of k / 255 is off by < 2^-11, far below half a
+// byte step. Weighted factors (alpha, constant) multiply the error and round differently: 32-bit there.
+// debug.armsx2.halfoutadd 0 / DEBUG_ARMSX2_HALFOUTADD=0: only an unblended output at 16 bits.
+static bool HalfOutBlendOk(const GSHWDrawConfig::BlendState& bs)
+{
+	static const bool add_on = [] {
+		if (const char* e = std::getenv("DEBUG_ARMSX2_HALFOUTADD"))
+			return e[0] != '0';
+#ifdef __ANDROID__
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.halfoutadd", v) > 0)
+			return v[0] != '0';
+#endif
+		return true;
+	}();
+	if (!bs.enable)
+		return true;
+	const auto one_zero = [](u8 f) { return f == GSDevice::CONST_ONE || f == GSDevice::CONST_ZERO; };
+	return add_on && !bs.constant_enable && one_zero(bs.src_factor) && one_zero(bs.dst_factor) &&
+		   one_zero(bs.src_factor_alpha) && one_zero(bs.dst_factor_alpha);
+}
+
 
 
 void GSDeviceVK::DoRenderHW(GSHWDrawConfig& config)
@@ -12241,7 +12294,7 @@ void GSDeviceVK::DoRenderHW(GSHWDrawConfig& config)
 
 		pipe.bs = config.blend_multi_pass.blend;
 		config.blend_multi_pass.ApplyTo(pipe.ps);
-		pipe.ps.half_out_nb = HalfOutNoBlend() && !pipe.bs.enable;
+		pipe.ps.half_out_nb = HalfOutNoBlend() && HalfOutBlendOk(pipe.bs);
 		if (config.blend_multi_pass.alpha_only)
 		{
 			// The alpha the first pass left out (it carried the blend factor there): alpha only, no
@@ -12273,7 +12326,7 @@ void GSDeviceVK::DoRenderHW(GSHWDrawConfig& config)
 		pipe.bs = config.blend;
 		// The second pass's selector is a copy of the first's from before the backend set this bit: without it a
 		// no-blend second pass under 16-bit colour wrote its output at 32 bits (converted and divided at 32).
-		pipe.ps.half_out_nb = HalfOutNoBlend() && !pipe.bs.enable;
+		pipe.ps.half_out_nb = HalfOutNoBlend() && HalfOutBlendOk(pipe.bs);
 		if (BindDrawPipeline(pipe))
 		{
 			DeclareDrawFeedbackLoop(config, pipe);
@@ -12961,7 +13014,7 @@ void GSDeviceVK::UpdateHWPipelineSelector(GSHWDrawConfig& config, PipelineSelect
 	pipe.dss.key = config.ps.HasDepthROV() ? GSHWDrawConfig::DepthStencilSelector::NoDepth().key : config.depth.key;
 	pipe.bs.key = config.ps.HasColorROV() ? GSHWDrawConfig::BlendState().key : config.blend.key;
 	pipe.bs.constant = 0; // don't dupe states with different alpha values
-	pipe.ps.half_out_nb = HalfOutNoBlend() && !pipe.bs.enable;
+	pipe.ps.half_out_nb = HalfOutNoBlend() && HalfOutBlendOk(pipe.bs);
 	pipe.cms.key = config.ps.HasColorROV() ? GSHWDrawConfig::ColorMaskSelector().key : config.colormask.key;
 	pipe.topology = static_cast<u32>(config.topology);
 	pipe.rt = config.rt != nullptr && !config.ps.HasColorROV();

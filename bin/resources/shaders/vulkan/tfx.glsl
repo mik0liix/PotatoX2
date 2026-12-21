@@ -623,6 +623,8 @@ float trunc_fma(float a, float b, float c) { return trunc(a * b + c); }
 // under RTZ), and under either rounding of the fma: checked for all 256 in all four cases (any offset 0.125..0.875 is). The 16-bit forms below start from that integer: each constant and offset was
 // checked against the 32-bit expression for all 256 inputs, under both round-toward-zero and the exact floor.
 #define U8_OF(x) trunc(fma(x, 255.0f, 0.5f))
+// U8_OF(TA.x), worked out once per draw by the CPU (16-bit float in GsAref16's high half; exact, 0..255).
+#define GS_TA0_BYTE unpackHalf2x16(floatBitsToUint(GsAref16)).y
 #define U8_OF4(x) trunc(fma(x, vec4(255.0f), vec4(0.5f)))
 #endif
 
@@ -785,7 +787,7 @@ float trunc_fma(float a, float b, float c) { return trunc(a * b + c); }
 // to the bit, without the shift-and-mask round trip. The channels the pack does not write keep the unpacked values.
 #if PS_SHUFFLE && !PS_READ16_SRC && !PS_SHUFFLE_SAME && !(PS_PROCESS_BA == SHUFFLE_READWRITE && PS_PROCESS_RG == SHUFFLE_READWRITE) && \
 	PS_TFX == 1 && PS_TCC == 1 && PS_FOG == 0 && !SW_BLEND && PS_DITHER == 0 && PS_FBMASK == 0 && PS_DST_FMT != FMT_16 && \
-	PS_FBA == 0 && PS_DATE == 0 && PS_ATST == PS_ATST_NONE && PS_AA1 == 0 && PS_CHANNEL_FETCH == 0 && PS_DEPTH_FMT == 0 && \
+	PS_FBA == 0 && PS_DATE == 0 && PS_ATST == PS_ATST_NONE && PS_AA1 == 0 && PS_CHANNEL_FETCH == 0 && \
 	!(defined(PS_FIXED_ONE_A) && PS_FIXED_ONE_A) && !(defined(PS_BLEND_HW) && PS_BLEND_HW) && !(defined(PS_BLEND_MIX) && PS_BLEND_MIX) && !(defined(PS_COLCLIP) && PS_COLCLIP) && !(defined(PS_COLCLIP_HW) && PS_COLCLIP_HW) && !(defined(PS_QUANTIZE_COLOR) && PS_QUANTIZE_COLOR) && !(defined(PS_SUBSTITUTE_ALPHA) && PS_SUBSTITUTE_ALPHA) && !(defined(PS_ROV_COLOR) && PS_ROV_COLOR) && !(defined(PS_STENCIL_COUNTER) && PS_STENCIL_COUNTER) && !(defined(PS_AF_IN_SRC1) && PS_AF_IN_SRC1) && !(defined(PS_BLEND_FACTOR_IN_ALPHA) && PS_BLEND_FACTOR_IN_ALPHA) && \
 	(!(PS_PROCESS_BA & SHUFFLE_READ) || PS_NO_COLOR1) && !(defined(HALF_SHUF16) && HALF_SHUF16 == 0)
 	#define GS_SHUF16 1
@@ -839,7 +841,7 @@ layout(std140, set = 0, binding = 1) uniform cb1
 	float ScaledScaleFactor;
 	float RcpScaleFactor;
 	float RtScaleFactor; // the render target's scale; ScaledScaleFactor is the texture's
-	float _pad1_cb1;
+	float GsAref16; // AREF as a 16-bit float in the low half (GSDeviceVK fills it)
 	float LineCovScale;
 	uint SubstituteAlphaKeep;
 	uint SubstituteAlphaValue;
@@ -1627,7 +1629,9 @@ HCOL vec4 lerp_gs(HCOL vec4 a, HCOL vec4 b, HCOL float w)
 #else
 	#define GS_ROW1024 0
 #endif
-#if HCOL_ON && PS_HALF_INT && PS_LTF && defined(HALF_RTZ) && HALF_RTZ && PS_AEM_FMT == FMT_32 && \
+// 24-bit textures too on the 2-read filter (2026-12-21, exact): their alpha is the constant TA0 (+ 1024 there).
+#if HCOL_ON && PS_HALF_INT && PS_LTF && defined(HALF_RTZ) && HALF_RTZ && \
+	(PS_AEM_FMT == FMT_32 || (PS_AEM_FMT == FMT_24 && PS_AEM == 0 && PS_HALF_LTF2 && !(defined(HALF_B1024_24) && HALF_B1024_24 == 0))) && \
 	!(defined(HALF_B1024) && HALF_B1024 == 0)
 	#define GS_B1024 1
 #else
@@ -1713,7 +1717,7 @@ HCOL vec4 sample_color(vec2 st)
 		#endif
 		#if GS_LTF1
 			// Both axes at the GS weight: (R + 8) / 16 / size, the bilinear read does the rest.
-			float y1 = fma(R.y, GsCoord1.x * (1.0f / 16.0f), GsCoord1.y);
+			float y1 = fma(R.y, NativeTexelGrid.w, GsCoord1.y); // w = GsCoord1.x / 16, from the CPU
 			vec4 r0 = LTF2_SAMPLE(vec2(x, y1));
 			vec4 r1 = r0;
 		#else
@@ -1746,7 +1750,11 @@ HCOL vec4 sample_color(vec2 st)
 		#endif
 		#if PS_AEM_FMT == FMT_24
 			// 24-bit texture, AEM off (the only one sent here): every texel's alpha is TA0, so is the lerp's.
-			c[0].a = U8_OF(TA.x);
+		#if GS_B1024
+			c[0].a = GS_TA0_BYTE + 1024.0f; // the rows' domain
+		#else
+			c[0].a = GS_TA0_BYTE;
+		#endif
 			c[2].a = c[0].a;
 		#endif
 		}
@@ -1985,6 +1993,11 @@ bool atst_fail(HCOL vec4 C)
 #if GS_D1024
 	float a = C.a;
 	float aref = GsCoord1.z; // AREF + 1024 at 32 bits (fractional AREF kept): the offset costs nothing
+#elif HCOL_ON && (PS_ATST == PS_ATST_LEQUAL || PS_ATST == PS_ATST_GEQUAL) && !(defined(HALF_AREF16) && HALF_AREF16 == 0)
+	// AREF is on the 16-bit grid (HalfGridAref) and comes as a 16-bit float: both sides 16-bit, so the compare and
+	// discard is one GPU instruction (the 32-bit uniform made it widen + compare). Same outcome, exact.
+	HCOL float a = C.a;
+	HCOL float aref = unpackHalf2x16(floatBitsToUint(GsAref16)).x;
 #elif HCOL_ON
 	// At 16 bits; the CPU put AREF on the 16-bit grid (GSHWDrawConfig::HalfGridAref), so every outcome is the 32-bit one.
 	HCOL float a = C.a;
