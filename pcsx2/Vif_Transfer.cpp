@@ -427,6 +427,16 @@ _vifT static __fi bool vifTransfer(u32 *data, int size, bool TTE) {
 	int transferred = vifX.irqoffset.enabled ? vifX.irqoffset.value : 0;
 
 	vifX.vifpacketsize = size;
+	// The packet's lines asked for at once (vifoff 16384 off, 2026-12-21): the DMA source sits in EE memory, mostly
+	// not in this core's cache (device: vifTransferLoop and the copy to the VU queue ~15% of all DRAM misses). Asked
+	// together they arrive in parallel while the first codes are decoded, instead of one miss after another.
+	if (idx && !(g_vifoff & 16384))
+	{
+		const u8* p = reinterpret_cast<const u8*>(data);
+		const u8* const e = p + std::min<u32>(static_cast<u32>(size) * 4u, 16384u);
+		for (p = reinterpret_cast<const u8*>(reinterpret_cast<uptr>(p) & ~static_cast<uptr>(63)); p < e; p += 64)
+			__builtin_prefetch(p, 0, 0);
+	}
 	const bool defer = idx && THREAD_VU1 && !(g_vifoff & 4);
 	if (defer)
 		vu1Thread.DeferBegin();

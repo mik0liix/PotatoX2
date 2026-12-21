@@ -205,6 +205,8 @@ void MTGS::ShutdownThread()
 	s_thread.Join();
 }
 
+extern const u32 g_vifoff; // debug.armsx2.vifoff (Vif_Transfer.cpp): 65536 = no ring prefetch here
+
 void MTGS::ThreadEntryPoint()
 {
 	Threading::SetNameOfCurrentThread("GS");
@@ -499,9 +501,27 @@ void MTGS::MainLoop()
 
 		// note: m_ReadPos is intentionally not volatile, because it should only
 		// ever be modified by this thread.
+		// The published ring's lines asked for ahead (vifoff 65536 off, 2026-12-21): the EE and VU cores wrote them,
+		// so each is a miss here (device: the packet decode ~11% of all DRAM misses). Asked for in a batch they
+		// arrive in parallel instead of one after another as the decode reaches them. At most 32 KB ahead.
+		unsigned int pf_end = s_ReadPos.load(std::memory_order_relaxed);
 		while (s_ReadPos.load(std::memory_order_relaxed) != s_WritePos.load(std::memory_order_acquire))
 		{
 			const unsigned int local_ReadPos = s_ReadPos.load(std::memory_order_relaxed);
+			if (!(g_vifoff & 65536))
+			{
+				const unsigned int ahead = (s_WritePos.load(std::memory_order_relaxed) - local_ReadPos) & RingBufferMask;
+				const unsigned int cap = std::min(ahead, 2048u); // quadwords
+				unsigned int from = (pf_end - local_ReadPos) & RingBufferMask;
+				if (from > cap)
+					from = 0;
+				if (cap >= from + 16) // a batch at a time
+				{
+					for (unsigned int i = from & ~3u; i < cap; i += 4)
+						__builtin_prefetch(&RingBuffer[(local_ReadPos + i) & RingBufferMask], 0, 0);
+					pf_end = (local_ReadPos + cap) & RingBufferMask;
+				}
+			}
 
 			pxAssert(local_ReadPos < RingBufferSize);
 

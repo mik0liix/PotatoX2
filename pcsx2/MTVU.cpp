@@ -299,8 +299,27 @@ void VU_Thread::ExecuteRingBuffer()
 		// Dimensity). Everything up to a write position seen once is published (acquire), so drain
 		// to that snapshot and only then look again.
 		s32 write_snapshot = GetWritePos();
+		// The published queue's lines asked for at once (vifoff 32768 off, 2026-12-21): the EE core wrote them, so
+		// each is a miss here; asked together they arrive in parallel instead of one after another as the
+		// commands are read. At most 32 KB ahead of the read position.
+		s32 pf_end = m_ato_read_pos.load(std::memory_order_relaxed);
+		const auto prefetch_to = [&](s32 end) {
+			if (g_vifoff & 32768)
+				return;
+			const s32 rd = m_ato_read_pos.load(std::memory_order_relaxed);
+			const s32 ahead = (end - rd) & (buffer_size - 1);
+			const s32 cap = std::min<s32>(ahead, 8192); // words
+			s32 from = (pf_end - rd) & (buffer_size - 1); // already asked for
+			if (from > cap)
+				from = 0;
+			for (s32 i = from & ~15; i < cap; i += 16)
+				__builtin_prefetch(&buffer[(rd + i) & (buffer_size - 1)], 0, 0);
+			pf_end = (rd + cap) & (buffer_size - 1);
+		};
+		prefetch_to(write_snapshot);
 		while (m_ato_read_pos.load(std::memory_order_relaxed) != write_snapshot ||
-			   m_ato_read_pos.load(std::memory_order_relaxed) != (write_snapshot = GetWritePos()))
+			   (m_ato_read_pos.load(std::memory_order_relaxed) != (write_snapshot = GetWritePos()) &&
+				   (prefetch_to(write_snapshot), true)))
 		{
 			u32 tag = Read();
 			switch (tag)
