@@ -1342,6 +1342,17 @@ static u32 GifZcRead()
 	return 3;
 }
 u32 g_gifZcMask = GifZcRead();
+u32 Gif_P1RingBytes()
+{
+	const char* e = std::getenv("DEBUG_ARMSX2_P1RING");
+	u32 kb = e ? static_cast<u32>(std::strtoul(e, nullptr, 0)) : 256;
+#ifdef __ANDROID__
+	char v[PROP_VALUE_MAX] = {};
+	if (!e && __system_property_get("debug.armsx2.p1ring", v) > 0)
+		kb = static_cast<u32>(std::strtoul(v, nullptr, 0));
+#endif
+	return kb * 1024;
+}
 static const bool s_gifZcStat = std::getenv("DEBUG_ARMSX2_ZCSTAT") != nullptr;
 static u32 s_gifZcOldSize;
 static u8* s_gifZcMem;

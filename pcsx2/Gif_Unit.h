@@ -29,7 +29,8 @@ extern void Gif_ParsePacket(GS_Packet& gsPack, GIF_PATH path);
 // Zero copy (MTGS.cpp): while set, path n's packet data is read from EE RAM at this base (same offsets as its
 // buffer) and completed packets go to the GS thread as pointers. Not in Gif_Path: that is saved byte for byte.
 extern u8* g_gifZcBase[3];
-extern u32 g_gifZcMask; // debug.armsx2.gifzc: 1 path 2 (VIF DIRECT), 2 path 3 (GIF DMA)
+extern u32 g_gifZcMask;
+extern u32 Gif_P1RingBytes(); // debug.armsx2.gifzc: 1 path 2 (VIF DIRECT), 2 path 3 (GIF DMA)
 struct Gif_Path;
 extern bool Gif_ZcBegin(Gif_Path& path, u8* pMem, u32 size);
 extern void Gif_ZcEnd(Gif_Path& path);
@@ -551,6 +552,8 @@ struct Gif_Path
 	// nothing done, when the buffer must be realigned or waited for, or holds a partial packet.
 	__fi bool AppendWholeGSPacketMTVU(const u8* pMem, u32 size)
 	{
+		if (s_p1Stat) [[unlikely]]
+			P1Stat(size);
 		const u32 at = curSize;
 		if (at + size > buffSize || at > buffLimit || curOffset != at) [[unlikely]]
 			return false;
@@ -562,6 +565,28 @@ struct Gif_Path
 		gifTag.isValid = false;
 		memcpy(&buffer[at], pMem, size);
 		return true;
+	}
+
+	// DEBUG_ARMSX2_P1STAT: how much path 1 data the GS thread has still to read when the VU thread adds more.
+	static inline const bool s_p1Stat = std::getenv("DEBUG_ARMSX2_P1STAT") != nullptr;
+	__noinline void P1Stat(u32 size)
+	{
+		static u64 n, bytes, sumInflight, fails;
+		static u32 maxInflight, hist[8];
+		const u32 inflight = static_cast<u32>(getReadAmount()) + gsPack.size;
+		n++;
+		bytes += size;
+		sumInflight += inflight;
+		maxInflight = std::max(maxInflight, inflight);
+		hist[std::min<u32>(7, inflight >> 18)]++; // 256 KB steps
+		const u32 at = curSize;
+		const s32 readPos = static_cast<s32>(at - gsPack.size) - getReadAmount();
+		if (at + size > buffSize || at > buffLimit || (readPos < 0 && static_cast<s32>(buffLimit) + readPos <= static_cast<s32>(at + size)))
+			fails++;
+		if ((n & 0x3ffff) == 0)
+			std::fprintf(stderr, "P1STAT kicks=%llu bytes=%llu avgInflight=%llu maxInflight=%u fails=%llu hist256k=%u/%u/%u/%u/%u/%u/%u/%u\n",
+				(unsigned long long)n, (unsigned long long)bytes, (unsigned long long)(sumInflight / n), maxInflight, (unsigned long long)fails,
+				hist[0], hist[1], hist[2], hist[3], hist[4], hist[5], hist[6], hist[7]);
 	}
 
 	// MTVU: Gets called after VU1 execution on MTVU thread
@@ -620,6 +645,11 @@ struct Gif_Unit
 		, lastTranType(GIF_TRANS_INVALID)
 	{
 		gifPath[0].Init(GIF_PATH_1, _1mb * 9, _1mb + _1kb);
+		// Path 1 (VU1 XGKICK, copied by the VU thread, read by the GS thread) wraps within a smaller window, so the
+		// copy and the read hit cache instead of walking 8 MB: debug.armsx2.p1ring KB (default 256; 0: the whole buffer).
+		// GoW2: ~5.5 KB in flight on average, over 256 KB for ~0.2% of kicks (then the VU thread waits for the GS thread).
+		if (const u32 ring = Gif_P1RingBytes(); ring && ring < gifPath[0].buffLimit)
+			gifPath[0].buffLimit = ring;
 		gifPath[1].Init(GIF_PATH_2, EePathBufferBytes(GetPhysicalMemory()), _1mb + _1kb);
 		gifPath[2].Init(GIF_PATH_3, EePathBufferBytes(GetPhysicalMemory()), _1mb + _1kb);
 	}
