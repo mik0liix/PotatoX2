@@ -34,6 +34,7 @@ namespace MTGS
 		InitAndReadFIFO,
 		AsyncReadFIFO,
 		AsyncCall,
+		GSPacketPtr, // a GS packet read in place from EE RAM (zero copy): data[0] size, pointer
 	};
 
 	struct FreezeData

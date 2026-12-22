@@ -77,6 +77,11 @@ bool MTGSLagOn() { return MTGSLag::s_on; }
 #include "common/WrappedMemCopy.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <memory>
+#include <thread>
+#define XXH_INLINE_ALL
+#include "xxhash.h"
 #include <list>
 #include <mutex>
 #include <thread>
@@ -440,6 +445,20 @@ void MTGS::InitAndReadFIFO(u8* mem, u32 qwc)
 	EECycleRateSampler::EndGSWait(wait_begin);
 }
 
+std::atomic<u64> g_gsZcSent{0}, g_gsZcDone{0}; // GSPacketPtr packets sent (EE) and read (GS thread)
+// DEBUG_ARMSX2_ZCCHECK: each pointer packet's data hash when sent, checked when the GS thread reads it.
+static const bool s_gifZcCheck = std::getenv("DEBUG_ARMSX2_ZCCHECK") != nullptr;
+static std::unique_ptr<u64[]> s_gifZcHash;
+static constexpr u32 kGifZcHashMask = (1u << 20) - 1;
+static std::atomic<u64> s_gifZcChecked, s_gifZcBad;
+static __noinline void GifZcCheck(u64 seq, const u8* data, u32 size)
+{
+	const bool bad = XXH3_64bits(data, size) != s_gifZcHash[seq & kGifZcHashMask];
+	const u64 n = ++s_gifZcChecked, b = bad ? ++s_gifZcBad : s_gifZcBad.load();
+	if ((n & 0xffff) == 0 || (bad && b < 8))
+		std::fprintf(stderr, "GIFZCCHECK checked=%llu bad=%llu\n", (unsigned long long)n, (unsigned long long)b);
+}
+
 union PacketTagType
 {
 	struct
@@ -636,6 +655,15 @@ void MTGS::MainLoop()
 				}
 				break;
 #endif
+				case Command::GSPacketPtr:
+				{
+					if (s_gifZcCheck) [[unlikely]]
+						GifZcCheck(g_gsZcDone.load(std::memory_order_relaxed) + 1, (const u8*)tag.pointer, tag.data[0]);
+					GSgifTransfer((u8*)tag.pointer, tag.data[0] / 16);
+					g_gsZcDone.store(g_gsZcDone.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+					break;
+				}
+
 				case Command::GSPacket:
 				{
 					Gif_Path& path = gifUnit.gifPath[tag.data[2]];
@@ -812,6 +840,7 @@ void MTGS::MainLoop()
 
 	// Unblock any threads in WaitGS in case MTGS gets cancelled while still processing work
 	s_ReadPos.store(s_WritePos.load(std::memory_order_acquire), std::memory_order_relaxed);
+	g_gsZcDone.store(g_gsZcSent.load(std::memory_order_acquire), std::memory_order_release);
 	s_sem_event.Kill();
 }
 
@@ -1295,6 +1324,90 @@ void MTGS::SetRunIdle(bool enabled)
 	s_run_idle_flag.store(enabled, std::memory_order_release);
 }
 
+// ------------------------------------------------------------------------------------------------
+// GIF zero copy (2026-12-22): a GIF transfer whose data lies in static EE RAM pages (vtlb_ZcPin) is parsed in
+// place and its completed packets go to the GS thread as pointers; a packet left unfinished is copied into the
+// path buffer at the end. The pages stay read-only until the GS thread has read every packet in them (a write
+// waits for it), so the GS thread sees the bytes a copy would have held.
+u8* g_gifZcBase[3];
+static u32 GifZcRead()
+{
+	if (const char* e = std::getenv("DEBUG_ARMSX2_GIFZC"))
+		return static_cast<u32>(std::strtoul(e, nullptr, 0));
+#ifdef __ANDROID__
+	char v[PROP_VALUE_MAX] = {};
+	if (__system_property_get("debug.armsx2.gifzc", v) > 0)
+		return static_cast<u32>(std::strtoul(v, nullptr, 0));
+#endif
+	return 3;
+}
+u32 g_gifZcMask = GifZcRead();
+static const bool s_gifZcStat = std::getenv("DEBUG_ARMSX2_ZCSTAT") != nullptr;
+static u32 s_gifZcOldSize;
+static u8* s_gifZcMem;
+static u32 s_gifZcBytes;
+bool vtlb_ZcPinGs(const void* data, u32 bytes);           // vtlb.cpp
+void vtlb_ZcSetGsPin(const void* data, u32 bytes, u64 seq); // vtlb.cpp
+
+bool Gif_ZcBegin(Gif_Path& path, u8* pMem, u32 size)
+{
+	static u64 taken, declined, takenBytes, declinedBytes;
+	const bool ok = size >= 64 && !path.isMTVU() && path.curOffset == path.curSize && !path.gsPack.size &&
+					!path.gifTag.isValid && !g_gifZcBase[path.idx] && path.MakeRoomNoCopy(size) && vtlb_ZcPinGs(pMem, size);
+	if (s_gifZcStat) [[unlikely]]
+	{
+		(ok ? taken : declined)++;
+		(ok ? takenBytes : declinedBytes) += size;
+		if (((taken + declined) & 0x3fff) == 0)
+			std::fprintf(stderr, "GIFZCSTAT taken=%llu declined=%llu takenBytes=%llu declinedBytes=%llu sent=%llu\n",
+				(unsigned long long)taken, (unsigned long long)declined, (unsigned long long)takenBytes,
+				(unsigned long long)declinedBytes, (unsigned long long)g_gsZcSent.load());
+	}
+	if (!ok)
+		return false;
+	s_gifZcOldSize = path.curSize;
+	s_gifZcMem = pMem;
+	s_gifZcBytes = size;
+	g_gifZcBase[path.idx] = pMem - path.curSize;
+	path.curSize += size;
+	return true;
+}
+
+void Gif_ZcEnd(Gif_Path& path)
+{
+	u8* const base = g_gifZcBase[path.idx];
+	g_gifZcBase[path.idx] = nullptr;
+	if (path.curOffset == path.curSize && !path.gsPack.size)
+	{
+		// All of it went as pointers: the buffer is as before.
+		path.curSize = path.curOffset = path.gsPack.offset = s_gifZcOldSize;
+	}
+	else
+	{
+		// An unfinished packet (or data the GIF did not take yet): into the buffer, where the copy would have put it,
+		// moved down to the old end so the buffer stays contiguous for the GS read accounting.
+		const u32 from = std::min<u32>(path.gsPack.offset, path.curOffset);
+		std::memcpy(&path.buffer[s_gifZcOldSize], base + from, path.curSize - from);
+		const u32 delta = from - s_gifZcOldSize;
+		path.curOffset -= delta;
+		path.curSize -= delta;
+		path.gsPack.offset -= delta;
+	}
+	vtlb_ZcSetGsPin(s_gifZcMem, s_gifZcBytes, g_gsZcSent.load(std::memory_order_relaxed));
+}
+
+// Until the GS thread has read GS packet number `seq` (any thread).
+void MTGS_ZcWaitDone(u64 seq)
+{
+	while (g_gsZcDone.load(std::memory_order_acquire) < seq)
+	{
+		if (!MTGS::IsOpen())
+			return;
+		MTGS::s_sem_event.NotifyOfWork();
+		std::this_thread::yield();
+	}
+}
+
 // Used in MTVU mode... MTVU will later complete a real packet
 void Gif_AddGSPacketMTVU(GS_Packet& gsPack, GIF_PATH path)
 {
@@ -1303,6 +1416,22 @@ void Gif_AddGSPacketMTVU(GS_Packet& gsPack, GIF_PATH path)
 
 void Gif_AddCompletedGSPacket(GS_Packet& gsPack, GIF_PATH path)
 {
+	if (u8* const base = g_gifZcBase[path]) // zero copy: the GS thread reads it in EE RAM (pinned)
+	{
+		pxAssertMsg(!gsPack.readAmount, "Gif Unit - gsPack.readAmount only valid for MTVU path 1!");
+		if (s_gifZcCheck) [[unlikely]]
+		{
+			if (!s_gifZcHash)
+				s_gifZcHash = std::make_unique<u64[]>(kGifZcHashMask + 1);
+			s_gifZcHash[(g_gsZcSent.load() + 1) & kGifZcHashMask] = XXH3_64bits(base + gsPack.offset, gsPack.size);
+		}
+		MTGS::SendPointerPacket(MTGS::Command::GSPacketPtr, gsPack.size, base + gsPack.offset);
+		g_gsZcSent.store(g_gsZcSent.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+		MTGS::s_CopyDataTally += gsPack.size / 16;
+		if (MTGS::s_CopyDataTally > 0x2000)
+			MTGS::SetEvent();
+		return;
+	}
 	//DevCon.WriteLn("Adding Completed Gif Packet [size=%x]", gsPack.size);
 	if (COPY_GS_PACKET_TO_MTGS)
 	{

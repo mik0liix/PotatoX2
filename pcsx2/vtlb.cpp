@@ -1584,6 +1584,12 @@ alignas(16) static vtlb_PageProtectionInfo m_PageProtectInfo[Ps2MemSize::TotalRa
 // thus reads exactly what was in RAM when the EE queued the packet, as with a copy.
 std::atomic<u8> g_zc_state[kZcPages];
 std::atomic<u64> g_zc_pin[kZcPages];
+// GS side: the number of the last GS packet (g_gsZcSent) that points into the page; kZcGsPending while the EE thread
+// is still parsing a transfer in it.
+static std::atomic<u64> s_zc_pin_gs[kZcPages];
+static constexpr u64 kZcGsPending = ~0ull;
+void MTGS_ZcWaitDone(u64 seq); // MTGS.cpp
+extern std::atomic<u64> g_gsZcSent;
 namespace
 {
 	enum : u8 { ZcNone, ZcStatic = kZcStatic, ZcDynamic, ZcBusy };
@@ -1606,7 +1612,29 @@ static void vtlb_ZcSetWritable(u32 page, bool writable)
 
 // EE thread: true when every page of [data, data + bytes) is static and pinned until the VU thread's queue
 // position `pin`; false: copy it.
+static bool vtlb_ZcPinAny(const void* data, u32 bytes, std::atomic<u64>* pins, u64 pin);
 bool vtlb_ZcPin(const void* data, u32 bytes, u64 pin)
+{
+	return vtlb_ZcPinAny(data, bytes, g_zc_pin, pin);
+}
+void vtlb_ZcSetGsPin(const void* data, u32 bytes, u64 seq);
+bool vtlb_ZcPinGs(const void* data, u32 bytes)
+{
+	if (vtlb_ZcPinAny(data, bytes, s_zc_pin_gs, kZcGsPending))
+		return true;
+	// Pages it marked pending before giving up: back to a number (nothing of this transfer goes as a pointer).
+	const uptr off = reinterpret_cast<uptr>(data) - reinterpret_cast<uptr>(eeMem->Main);
+	if (bytes && off < Ps2MemSize::ExposedRam && off + bytes <= Ps2MemSize::ExposedRam)
+		vtlb_ZcSetGsPin(data, bytes, g_gsZcSent.load(std::memory_order_relaxed));
+	return false;
+}
+void vtlb_ZcSetGsPin(const void* data, u32 bytes, u64 seq)
+{
+	const uptr off = reinterpret_cast<uptr>(data) - reinterpret_cast<uptr>(eeMem->Main);
+	for (u32 a = static_cast<u32>(off >> __pageshift), last = static_cast<u32>((off + bytes - 1) >> __pageshift); a <= last; a++)
+		s_zc_pin_gs[a].store(seq, std::memory_order_seq_cst);
+}
+static bool vtlb_ZcPinAny(const void* data, u32 bytes, std::atomic<u64>* pins, u64 pin)
 {
 	const uptr off = reinterpret_cast<uptr>(data) - reinterpret_cast<uptr>(eeMem->Main);
 	if (off >= Ps2MemSize::ExposedRam || off + bytes > Ps2MemSize::ExposedRam || !bytes)
@@ -1630,7 +1658,7 @@ bool vtlb_ZcPin(const void* data, u32 bytes, u64 pin)
 		g_zc_state[a].store(ZcStatic, std::memory_order_seq_cst);
 	}
 	for (u32 a = first; a <= last; a++)
-		g_zc_pin[a].store(pin, std::memory_order_seq_cst);
+		pins[a].store(pin, std::memory_order_seq_cst);
 	// A writer that took a page meanwhile may have read the pin before this store: copy instead (its wait is then
 	// for a queue position the copy also passes).
 	for (u32 a = first; a <= last; a++)
@@ -1662,7 +1690,21 @@ static bool vtlb_ZcOnWrite(u32 page)
 		break;
 	}
 	g_zcFaults.fetch_add(1, std::memory_order_relaxed);
-	vtlb_ZcWaitPin(g_zc_pin[page].load(std::memory_order_seq_cst), pthread_equal(pthread_self(), s_zc_ee_thread));
+	const bool ee_thread = pthread_equal(pthread_self(), s_zc_ee_thread);
+	vtlb_ZcWaitPin(g_zc_pin[page].load(std::memory_order_seq_cst), ee_thread);
+	for (;;)
+	{
+		const u64 gs = s_zc_pin_gs[page].load(std::memory_order_seq_cst);
+		if (gs == kZcGsPending)
+		{
+			if (ee_thread) // (the EE thread itself writing during a transfer's parse: cannot happen)
+				break;
+			std::this_thread::yield(); // the EE thread is parsing a transfer here: its packets get a number soon
+			continue;
+		}
+		MTGS_ZcWaitDone(gs);
+		break;
+	}
 	const u16 b = s_zc_backoff[page];
 	s_zc_backoff[page] = b ? std::min<u16>(b * 2, 1024) : 8;
 	s_zc_retry[page] = g_FrameCount + s_zc_backoff[page];
@@ -1685,6 +1727,7 @@ static void vtlb_ZcReset()
 	{
 		g_zc_state[a].store(ZcNone, std::memory_order_relaxed);
 		g_zc_pin[a].store(0, std::memory_order_relaxed);
+		s_zc_pin_gs[a].store(0, std::memory_order_relaxed);
 		s_zc_retry[a] = 0;
 		s_zc_backoff[a] = 0;
 	}
@@ -1843,7 +1886,10 @@ void mmap_ResetBlockTracking()
 	//DbgCon.WriteLn( "vtlb/mmap: Block Tracking reset..." );
 	std::memset(m_PageProtectInfo, 0, sizeof(m_PageProtectInfo));
 	if (s_zc_any.load(std::memory_order_relaxed))
+	{
 		vtlb_ZcWaitPin(~0ull, true); // the VU thread past every pinned packet (all of its queue)
+		MTGS_ZcWaitDone(g_gsZcSent.load()); // and the GS thread
+	}
 	vtlb_ZcReset();
 	if (eeMem)
 		HostSys::MemProtect(eeMem->Main, Ps2MemSize::ExposedRam, PageAccess_ReadWrite());

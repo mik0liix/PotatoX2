@@ -26,6 +26,13 @@ extern void Gif_AddGSPacketMTVU(GS_Packet& gsPack, GIF_PATH path);
 extern void Gif_AddCompletedGSPacket(GS_Packet& gsPack, GIF_PATH path);
 extern void Gif_ParsePacket(u8* data, u32 size, GIF_PATH path);
 extern void Gif_ParsePacket(GS_Packet& gsPack, GIF_PATH path);
+// Zero copy (MTGS.cpp): while set, path n's packet data is read from EE RAM at this base (same offsets as its
+// buffer) and completed packets go to the GS thread as pointers. Not in Gif_Path: that is saved byte for byte.
+extern u8* g_gifZcBase[3];
+extern u32 g_gifZcMask; // debug.armsx2.gifzc: 1 path 2 (VIF DIRECT), 2 path 3 (GIF DMA)
+struct Gif_Path;
+extern bool Gif_ZcBegin(Gif_Path& path, u8* pMem, u32 size);
+extern void Gif_ZcEnd(Gif_Path& path);
 
 struct Gif_Tag
 {
@@ -282,6 +289,25 @@ struct Gif_Path
 	}
 
 	bool isMTVU() const { return !idx && THREAD_VU1; }
+	// Where ExecuteGSPacket reads packet data: the buffer, or EE RAM during a zero-copy transfer.
+	__fi u8* dataBase() const { return g_gifZcBase[idx] ? g_gifZcBase[idx] : buffer; }
+	// CopyGSPacketData's room making, without the copy (zero copy). False: no room without moving data.
+	bool MakeRoomNoCopy(u32 size)
+	{
+		if (curSize + size > buffLimit)
+			return false;
+		for (;;)
+		{
+			s32 offset = curOffset - gsPack.size;
+			s32 readPos = offset - getReadAmount();
+			if (readPos >= 0)
+				break;
+			if ((s32)buffLimit + readPos > (s32)curSize + (s32)size)
+				break;
+			mtgsReadWait();
+		}
+		return true;
+	}
 	s32 getReadAmount() { return readAmount.load(std::memory_order_acquire) + gsPack.readAmount; }
 	bool hasDataRemaining() const { return curOffset < curSize; }
 	bool isDone() const { return isMTVU() ? !mtvu.fakePackets : (!hasDataRemaining() && (state == GIF_PATH_IDLE || state == GIF_PATH_WAIT)); }
@@ -398,7 +424,7 @@ struct Gif_Path
 					RealignPacket();
 				}
 
-				gifTag.setTag(&buffer[curOffset], 1);
+				gifTag.setTag(&dataBase()[curOffset], 1);
 
 				state = (GIF_PATH_STATE)(gifTag.tag.FLG + 1);
 				GUNIT_WARN("PATH %d New tag State %d FLG %d EOP %d NLOOP %d", gifRegs.stat.APATH, gifRegs.stat.APATH, state, gifTag.tag.FLG, gifTag.tag.EOP, gifTag.tag.NLOOP);
@@ -427,7 +453,7 @@ struct Gif_Path
 					if (gifTag.curReg() == GIF_REG_A_D)
 					{
 						if (!isMTVU())
-							dblSIGNAL = Gif_HandlerAD(&buffer[curOffset]);
+							dblSIGNAL = Gif_HandlerAD(&dataBase()[curOffset]);
 					}
 					incTag(curOffset, gsPack.size, 16); // 1 QWC
 					gifTag.packedStep();
@@ -771,7 +797,16 @@ struct Gif_Unit
 			} // DirectHL Stall
 		}
 
-		gifPath[tranType & 3].CopyGSPacketData(pMem, size, aligned);
+		Gif_Path& zpath = gifPath[tranType & 3];
+		if (((tranType == GIF_TRANS_DIRECT || tranType == GIF_TRANS_DIRECTHL) ? (g_gifZcMask & 1) :
+				tranType == GIF_TRANS_DMA ? (g_gifZcMask & 2) : 0) &&
+			Gif_ZcBegin(zpath, pMem, size))
+		{
+			size -= Execute(tranType == GIF_TRANS_DMA, false);
+			Gif_ZcEnd(zpath);
+			return size;
+		}
+		zpath.CopyGSPacketData(pMem, size, aligned);
 		size -= Execute(tranType == GIF_TRANS_DMA, false);
 		return size;
 	}
