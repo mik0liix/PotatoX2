@@ -96,7 +96,6 @@ namespace vuaot
 			std::vector<CondRef> conds; // one per node, in trip order: the loop goes on while each holds
 			std::vector<MemRef> mems;   // in program order within the trip
 			s32 tripTake = 0, maxNeed = 0, offCycles = 0;
-			s32 fixTake = -1; // cycles every trip takes (the kernel adds the rest per lane); -1: tripTake
 			u64 calls = 0, groups = 0;
 			u32 headPc = 0;
 			// helper -> kernel: each memory access's address at the first trip, and per trip
@@ -181,9 +180,9 @@ namespace vuaot
 
 		// Does store i at some trip of a group hit access k at the same or a later trip of it
 		// (k later in the trip: the same trip counts)? Addresses wrap at VU memory's 1024 qwords.
-		static bool Hazard(bool sameTrip, s32 m0i, s32 mdi, s32 m0k, s32 mdk)
+		static bool Hazard(size_t i, size_t k, s32 m0i, s32 mdi, s32 m0k, s32 mdk)
 		{
-			for (int dt = (sameTrip ? 0 : 1); dt < 4; dt++)
+			for (int dt = (k > i ? 0 : 1); dt < 4; dt++)
 			{
 				if (mdi == mdk)
 				{
@@ -267,8 +266,7 @@ namespace vuaot
 						x[q] -= y[q];
 					const Lin diff = ToLin(x, 0);
 					const s32 c = a0.c - b0.c;
-					// (a later store of the same trip runs after this one in the kernel too)
-					const u8 dt0 = (k > i && !d->mems[k].store) ? 0 : 1;
+					const u8 dt0 = k > i ? 0 : 1;
 					HazGroup* g = nullptr;
 					for (HazGroup& h : d->hazGroups)
 						if (SameVars(h.diff, diff) && SameVars(h.stride, ad) && h.stride.c == ad.c)
@@ -393,7 +391,7 @@ namespace vuaot
 							return true;
 			}
 			for (const auto& [i, k] : d->hazPairs)
-				if (Hazard(k > i && !d->mems[k].store, m0[i], md[i], m0[k], md[k]))
+				if (Hazard(i, k, m0[i], md[i], m0[k], md[k]))
 					return true;
 			return false;
 		}
@@ -550,7 +548,7 @@ namespace vuaot
 			}
 			if (G < MinGroups())
 				return 0;
-			cycles -= G * 4 * (d->fixTake >= 0 ? d->fixTake : d->tripTake); // (branches: the kernel takes the rest per trip)
+			cycles -= G * 4 * d->tripTake;
 			for (size_t i = 0; i < nm; i++)
 			{
 				d->memA[i] = m0[i] & 0x3ff;
@@ -569,29 +567,6 @@ namespace vuaot
 			return static_cast<u32>(G);
 		}
 
-		// The kernel abandoned its last `left` groups (a trip in a node it does not run): give back
-		// their cycles and move the induction variables back.
-		extern "C" void VuAotVecUndo(Desc* d, VURegs* regs, u8* flagBase, u32 left)
-		{
-			s32& cycles = *reinterpret_cast<s32*>(flagBase + d->offCycles);
-			cycles += static_cast<s32>(left) * 4 * (d->fixTake >= 0 ? d->fixTake : d->tripTake);
-			const auto ev = [&](const Lin& l) {
-				s32 v = l.c;
-				for (int i = 0; i < l.n; i++)
-					v += l.k[i] * static_cast<s32>(static_cast<u16>(regs->VI[l.q[i]].UL));
-				return v;
-			};
-			s32 nv[16];
-			for (int i = 0; i < d->nInd; i++)
-				nv[i] = static_cast<s32>(static_cast<u16>(regs->VI[d->indVar[i]].UL)) - static_cast<s32>(left) * 4 * ev(d->indStep[i]);
-			for (int i = 0; i < d->nInd; i++)
-				regs->VI[d->indVar[i]].UL = static_cast<u16>(nv[i]);
-			d->groups -= left;
-			static const bool dump = std::getenv("PCSX2_VU_VECDUMP") != nullptr;
-			if (dump)
-				std::fprintf(stderr, "[vec] abandon pc=%04x left=%u\n", d->headPc, left);
-		}
-
 		// ---- planning
 
 		enum class RK : u8
@@ -602,7 +577,6 @@ namespace vuaot
 			Op,    // component `comp` of an operation's result
 			Const, // a float constant (bits)
 			Vf0,   // VF0 component comp
-			Syn,   // a value the planner made (Plan::syn[id]): a lane mask, a select, a broadcast
 		};
 		struct Ref
 		{
@@ -633,29 +607,7 @@ namespace vuaot
 			FlagRd, // FMAND / FMEQ / FMOR of a MAC word and a VI
 			Mtir,  // MTIR: a VF lane's bits as a per-trip VI
 			StoreI, // ISW: a VI into fields of four trips' quadwords
-			Syn,    // Plan::syn[id]
-			ClipB,  // CLIP: the six judgement bits per trip
-			ClipU,  // the clip flag shifted on by one CLIP (var 1: from a zero start, see ZRef)
-			FcGet,  // FCGET: the clip flag's low 12 bits
-			Abort,  // a group with a lane in an abandoned node ends the kernel before its effects
 		};
-		enum class SY : u8
-		{
-			And,   // a & b
-			Bic,   // a & ~b (a all ones: ~b)
-			Or,    // a | b
-			Sel,   // m ? a : b
-			Bcast, // an invariant VI form in every lane
-			Cond,  // a branch's test per trip (op: LOp; b unused for the one-operand tests)
-		};
-		struct Syn
-		{
-			SY op;
-			u8 lop = 0;
-			Ref a, b, m;
-			Aff aff;
-		};
-		constexpr u8 kSynNode = 255; // the node number of a Syn value (register map key)
 		struct Step
 		{
 			SK k;
@@ -687,63 +639,10 @@ namespace vuaot
 			std::set<int> needVI;                       // (planning) per-trip VI found read at trip start
 			u8* slots = nullptr;                        // carry slots, 16 bytes each
 			int nSlots = 0;
-			// trips with branches: every node runs for all four trips, each trip's own path chosen
-			// by lane masks (a node's mask: the trips that run it)
-			std::vector<VecTripNode> g;
-			std::vector<Syn> syn;
-			std::vector<Ref> predOf;                                         // per node
-			std::map<std::pair<int, ValueId>, std::pair<int, ValueId>> alias; // a value equal to an earlier one
-			std::map<std::string, std::pair<int, ValueId>> gvn;
-			std::map<u16, Ref> carrySrc;                       // a carry's source when not the final (clip: ZRef)
-			std::map<std::pair<int, ValueId>, Ref> zArg;       // ClipU twin: its previous value; FcGet: its source
-			std::map<std::pair<int, ValueId>, Ref> storePred;  // a store run only by some trips
-			std::map<int, s32> cycW;                           // Syn mask -> cycles the trips in it take
-			Ref abortPred;
-			std::set<int> abortNodes;
-			std::vector<Aff> bcasts;                           // invariant forms put in lanes (checked invariant)
-			int abortWant = -1;                                // (planning) a node to abandon on a retry
 		};
 
 		static bool IsLaneVar(u32 v) { return v < 132 || (v >= var::QL0 && v <= var::PL1) || v == var::I || v == var::R; }
 		static bool IsMacVar(u32 v) { return v >= var::M(0) && v <= var::M(3); }
-		static bool IsClipVar(u32 v) { return v >= var::C(0) && v <= var::C(3); }
-		static bool AllOnes(const Ref& r) { return r.k == RK::Const && r.bits == 0xffffffffu; }
-		static Ref OnesRef()
-		{
-			Ref r;
-			r.k = RK::Const;
-			r.bits = 0xffffffffu;
-			return r;
-		}
-		static Ref SynRef(int id)
-		{
-			Ref r;
-			r.k = RK::Syn;
-			r.node = kSynNode;
-			r.id = static_cast<ValueId>(id);
-			return r;
-		}
-		static bool SameAff(const Aff& a, const Aff& b)
-		{
-			if (a.bad != b.bad || a.c != b.c)
-				return false;
-			for (int q = 0; q < 16; q++)
-				if (a.coef[q] != b.coef[q])
-					return false;
-			return true;
-		}
-		// A step's value key: (node, id), a clip twin's id marked
-		constexpr ValueId kTwin = 0x40000000u;
-		static std::pair<int, ValueId> StepKey(const Step& s)
-		{
-			return {s.node, (s.k == SK::ClipU && s.var == 1) ? (s.id | kTwin) : s.id};
-		}
-		static std::string RefKey(const Ref& r)
-		{
-			char b[64];
-			std::snprintf(b, sizeof(b), "%d.%u.%u.%u.%u.%08x", static_cast<int>(r.k), r.var, r.node, r.comp, r.id, r.bits);
-			return b;
-		}
 		static bool IsViVar(u32 v) { return v >= var::VI(1) && v <= var::VI(15); }
 		static bool IsFlagVar(u32 v) { return (v >= var::S(0) && v <= var::C(3)) || v == var::DIVFLAG; }
 
@@ -792,12 +691,6 @@ namespace vuaot
 			r.node = static_cast<u8>(n);
 			r.id = v;
 			r.comp = static_cast<u8>(in.type == Type::Vec ? k : 0);
-			auto al = p.alias.find({n, v});
-			if (al != p.alias.end())
-			{
-				r.node = static_cast<u8>(al->second.first);
-				r.id = al->second.second;
-			}
 			return r;
 		}
 
@@ -832,30 +725,7 @@ namespace vuaot
 		template <class F>
 		static void ForEachUse(const Plan& p, const Step& s, F&& fn);
 
-		static LOp NegateTest(LOp op)
-		{
-			switch (op)
-			{
-				case LOp::IBEQ: return LOp::IBNE;
-				case LOp::IBNE: return LOp::IBEQ;
-				case LOp::IBLTZ: return LOp::IBGEZ;
-				case LOp::IBGEZ: return LOp::IBLTZ;
-				case LOp::IBGTZ: return LOp::IBLEZ;
-				default: return LOp::IBGTZ; // IBLEZ
-			}
-		}
-
-		static std::string AffKey(const Aff& a)
-		{
-			std::string k = std::to_string(a.c) + (a.bad ? "b" : "");
-			for (int q = 0; q < 16; q++)
-				if (a.coef[q])
-					k += "," + std::to_string(q) + "*" + std::to_string(a.coef[q]);
-			return k;
-		}
-
-		static Plan* Build(const std::vector<VecTripNode>& g, const LowerEnv& env, std::string& why, const std::set<int>& carVI, std::set<int>& needVI,
-			const std::set<int>& abortNodes, int& abortWant)
+		static Plan* Build(const std::vector<const Function*>& fns, const LowerEnv& env, std::string& why, const std::set<int>& carVI, std::set<int>& needVI)
 		{
 			if (env.clampExtra || env.clampSign || env.softwareFlush || env.stickyAcc)
 			{
@@ -863,13 +733,8 @@ namespace vuaot
 				return nullptr;
 			}
 			auto p = std::make_unique<Plan>();
-			std::vector<const Function*> fns;
-			for (const VecTripNode& t : g)
-				fns.push_back(t.fn);
 			p->fns = fns;
-			p->g = g;
 			p->carVI = carVI;
-			p->abortNodes = abortNodes;
 			const int N = static_cast<int>(fns.size());
 			p->envIn.resize(N);
 			p->viIn.resize(N);
@@ -878,7 +743,7 @@ namespace vuaot
 			std::map<u16, Aff> vi0;
 			for (u32 v = 0; v < var::Count; v++)
 			{
-				if (IsLaneVar(v) || IsMacVar(v) || IsClipVar(v) || (IsViVar(v) && carVI.count(v - var::VI(0))))
+				if (IsLaneVar(v) || IsMacVar(v) || (IsViVar(v) && carVI.count(v - var::VI(0))))
 				{
 					Ref r;
 					r.k = RK::In;
@@ -905,269 +770,10 @@ namespace vuaot
 				const Inst& in = p->fns[n]->insts[x];
 				return in.op == Op::LiveIn && IsViVar(in.var) && p->envIn[n].count(static_cast<u16>(in.var));
 			};
-			static const bool noGvn = std::getenv("PCSX2_VU_VECNOGVN") != nullptr;
-			// a value equal to one already planned (the same operation on the same inputs, as the two
-			// ways of a branch often compute): the earlier one stands for it
-			const auto dedup = [&](SK k, int n, ValueId v, const std::string& extra) -> bool {
-				if (noGvn)
-					return false;
-				const Inst& in = fns[n]->insts[v];
-				std::string key = std::to_string(static_cast<int>(k)) + "|" + std::to_string(in.word) + "|" + std::to_string(in.sub) + "|" +
-								  std::to_string(in.mask) + "|" + std::to_string(in.lane) + "|" + std::to_string(in.imm) + "|" + extra;
-				if (k == SK::FcGet || k == SK::MacF)
-					key += "|" + RefKey(RefOf(*p, n, in.args[0], 0));
-				else
-				{
-					const Step st{k, static_cast<u8>(n), v};
-					ForEachUse(*p, st, [&](const Ref& r) { key += "|" + RefKey(r); });
-				}
-				auto it = p->gvn.find(key);
-				if (it != p->gvn.end())
-				{
-					p->alias[{n, v}] = it->second;
-					if (p->vint.count(it->second))
-						p->vint.insert({n, v});
-					return true;
-				}
-				p->gvn[key] = {n, v};
-				return false;
-			};
-			const auto mkSyn = [&](const Syn& sy) -> Ref {
-				p->syn.push_back(sy);
-				const int id = static_cast<int>(p->syn.size()) - 1;
-				p->steps.push_back({SK::Syn, kSynNode, static_cast<ValueId>(id)});
-				return SynRef(id);
-			};
-			const auto mkAnd = [&](const Ref& a, const Ref& b) -> Ref {
-				if (AllOnes(a))
-					return b;
-				if (AllOnes(b) || a == b)
-					return a;
-				Syn sy{SY::And};
-				sy.a = a, sy.b = b;
-				return mkSyn(sy);
-			};
-			const auto mkBic = [&](const Ref& a, const Ref& b) -> Ref {
-				Syn sy{SY::Bic};
-				sy.a = a, sy.b = b;
-				return mkSyn(sy);
-			};
-			const auto mkOr = [&](const Ref& a, const Ref& b) -> Ref {
-				if (AllOnes(a) || AllOnes(b))
-					return OnesRef();
-				if (a == b)
-					return a;
-				// (x & c) | (x & ~c) == x
-				if (a.k == RK::Syn && b.k == RK::Syn)
-				{
-					const Syn &sa = p->syn[a.id], &sb = p->syn[b.id];
-					if (((sa.op == SY::And && sb.op == SY::Bic) || (sa.op == SY::Bic && sb.op == SY::And)) && sa.a == sb.a && sa.b == sb.b)
-						return sa.a;
-				}
-				Syn sy{SY::Or};
-				sy.a = a, sy.b = b;
-				return mkSyn(sy);
-			};
-			const auto mkSel = [&](const Ref& m, const Ref& a, const Ref& b) -> Ref {
-				if (a == b)
-					return a;
-				if (a.k == RK::None || b.k == RK::None)
-					return Ref();
-				Syn sy{SY::Sel};
-				sy.m = m, sy.a = a, sy.b = b;
-				return mkSyn(sy);
-			};
-			const auto mkBcast = [&](const Aff& a) -> Ref {
-				Syn sy{SY::Bcast};
-				sy.aff = a;
-				p->bcasts.push_back(a);
-				return mkSyn(sy);
-			};
-			struct EdgeIn
-			{
-				Ref pred;
-				std::map<u16, Ref> env;
-				std::map<u16, Aff> vi;
-				bool dontCare = false; // from an abandoned node: its trips' values never matter
-			};
-			std::vector<std::vector<EdgeIn>> inE(N);
-			std::vector<EdgeIn> backE;
-			std::set<int> maybeVI;
-			// a node's entry: its links' masks joined, each variable's value chosen by them
-			const auto merge = [&](std::vector<EdgeIn>& all, Ref& pr, std::map<u16, Ref>& en, std::map<u16, Aff>& va, bool atEnd) {
-				// the mask: complementary halves of one test joined first, in any order
-				{
-					std::vector<Ref> ms;
-					for (const EdgeIn& e : all)
-						ms.push_back(e.pred);
-					for (bool again = true; again && ms.size() > 1;)
-					{
-						again = false;
-						for (size_t i = 0; i < ms.size() && !again; i++)
-							for (size_t j = i + 1; j < ms.size() && !again; j++)
-							{
-								const Ref o = mkOr(ms[i], ms[j]);
-								const bool simple = o.k != RK::Syn || p->syn[o.id].op != SY::Or || o == ms[i] || o == ms[j];
-								if (!simple)
-								{
-									p->syn.pop_back(); // (the Or just made: not wanted yet)
-									p->steps.pop_back();
-									continue;
-								}
-								ms[i] = o;
-								ms.erase(ms.begin() + j);
-								again = true;
-							}
-					}
-					pr = ms[0];
-					for (size_t i = 1; i < ms.size(); i++)
-						pr = mkOr(pr, ms[i]);
-				}
-				std::vector<EdgeIn> es;
-				for (const EdgeIn& e : all)
-					if (!e.dontCare)
-						es.push_back(e);
-				if (es.empty())
-					es.push_back(all[0]);
-				std::set<u16> keys;
-				for (const EdgeIn& e : es)
-					for (const auto& kv : e.env)
-						keys.insert(kv.first);
-				en.clear();
-				for (u16 key : keys)
-				{
-					std::vector<Ref> rs;
-					for (const EdgeIn& e : es)
-					{
-						auto it = e.env.find(key);
-						if (it != e.env.end())
-							rs.push_back(it->second);
-						else if (IsViVar(key) && !e.vi.at(key).bad)
-							rs.push_back(mkBcast(e.vi.at(key))); // an affine value on this way
-						else
-							rs.push_back(Ref());
-					}
-					Ref r = rs.back();
-					for (int i = static_cast<int>(rs.size()) - 2; i >= 0; i--)
-						r = mkSel(es[i].pred, rs[i], r);
-					en[key] = r;
-				}
-				va = es[0].vi;
-				for (auto& [key, a] : va)
-				{
-					bool same = true, someId = false, allId = true;
-					for (const EdgeIn& e : es)
-					{
-						const Aff& b = e.vi.at(key);
-						same &= SameAff(a, b);
-						const bool id = b.Identity(key - var::VI(0));
-						someId |= id;
-						allId &= id;
-					}
-					if (!same)
-					{
-						a = Aff();
-						a.bad = true;
-					}
-					if (atEnd && someId && !allId)
-						maybeVI.insert(key - var::VI(0));
-				}
-			};
-			// a link back into a copy of the head: its variables under the head's names
-			const auto rename = [&](EdgeIn& e, const std::vector<std::pair<u16, u16>>& ren) -> bool {
-				const auto fam = [](u16 v) { return IsClipVar(v) ? 1 : IsMacVar(v) ? 2 : (v >= var::S(0) && v <= var::S(3)) ? 3 : 0; };
-				std::set<int> fams;
-				for (auto [a, b] : ren)
-					if (a != b)
-					{
-						if (!fam(a) || fam(a) != fam(b))
-							return false;
-						fams.insert(fam(a));
-					}
-				std::map<u16, Ref> out = e.env;
-				for (auto& [k, r] : out)
-					if (fams.count(fam(k)))
-						r = Ref();
-				for (auto [a, b] : ren)
-				{
-					auto it = e.env.find(a);
-					if (it != e.env.end())
-						out[b] = it->second;
-				}
-				e.env = out;
-				return true;
-			};
-			// an integer operand of a per-trip operation: a per-trip value, or an affine one in lanes
-			const auto intOperand = [&](int n, ValueId x) -> Ref {
-				if (perTrip(n, x))
-					return RefOf(*p, n, x, 0);
-				Aff a;
-				if (AffOf(*p, n, x, a))
-					return mkBcast(a);
-				return Ref();
-			};
-			p->predOf.assign(N, Ref());
-			s32 fixTake = 0;
-			// the head writes the branch's VI backup every trip: the scalar trips write it again
-			bool headBackup = false;
-			for (const Block& b : fns[0]->blocks)
-				for (ValueId v : b.insts)
-					if (fns[0]->insts[v].op == Op::Leave && fns[0]->insts[v].args.size() > var::VIBACKUP && fns[0]->insts[v].args[var::VIBACKUP])
-						headBackup = true;
 			for (int n = 0; n < N; n++)
 			{
-				Ref pred;
-				if (n == 0)
-				{
-					envCur = env0;
-					viCur = vi0;
-					pred = OnesRef();
-				}
-				else
-				{
-					if (inE[n].empty())
-					{
-						why = "node not reached";
-						return nullptr;
-					}
-					merge(inE[n], pred, envCur, viCur, false);
-				}
-				p->predOf[n] = pred;
 				p->envIn[n] = envCur;
 				p->viIn[n] = viCur;
-				if (abortNodes.count(n))
-				{
-					// abandoned: a group with a trip here ends the kernel before it (never planned); its
-					// mask still goes on (those groups never finish), its values do not
-					p->abortPred = p->abortPred.k == RK::None ? pred : mkOr(p->abortPred, pred);
-					bool ok = true;
-					for (int t : {g[n].taken, g[n].cond ? g[n].fall : kVecExit})
-					{
-						EdgeIn e{pred, envCur, viCur, true};
-						if (t >= 0 && t > n && t < N)
-							inE[t].push_back(std::move(e));
-						else if (t == kVecBack)
-							backE.push_back(std::move(e));
-						else if (t != kVecExit)
-							ok = false;
-					}
-					if (!ok)
-					{
-						why = "abandoned node link";
-						return nullptr;
-					}
-					continue;
-				}
-				if (AllOnes(pred))
-					fixTake += g[n].weight;
-				else if (pred.k == RK::Syn)
-					p->cycW[pred.id] += g[n].weight;
-				else
-				{
-					why = "node mask";
-					return nullptr;
-				}
-				ValueId condId = 0;
 				const Function& f = *fns[n];
 				const Block* body = nullptr;
 				for (const Block& b : f.blocks)
@@ -1202,14 +808,10 @@ namespace vuaot
 								why = "fmac form";
 								return nullptr;
 							}
-							if (dedup(SK::Fmac, n, v, ""))
-								break;
 							p->steps.push_back({SK::Fmac, static_cast<u8>(n), v});
 							break;
 						}
 						case Op::Fmac2:
-							if (dedup(SK::Fmac2, n, v, ""))
-								break;
 							p->steps.push_back({SK::Fmac2, static_cast<u8>(n), v});
 							break;
 						case Op::Div:
@@ -1218,8 +820,6 @@ namespace vuaot
 								why = "sqrt/rsqrt";
 								return nullptr;
 							}
-							if (dedup(SK::Div, n, v, ""))
-								break;
 							p->steps.push_back({SK::Div, static_cast<u8>(n), v});
 							break;
 						case Op::LoadQ:
@@ -1232,13 +832,6 @@ namespace vuaot
 								return nullptr;
 							}
 							a.c += in.imm;
-							if (in.op == Op::LoadQ && dedup(SK::Load, n, v, AffKey(a)))
-								break;
-							if (in.op == Op::StoreQ && !AllOnes(p->predOf[n]))
-							{
-								why = "sq on some trips";
-								return nullptr;
-							}
 							if (!p->desc)
 								p->desc = new Desc();
 							if (p->desc->mems.size() >= 16)
@@ -1297,8 +890,6 @@ namespace vuaot
 								{
 									p->vint.insert({n, v});
 									p->ivOps[{n, v}] = {va, vb};
-									if (dedup(SK::IAluV, n, v, AffKey(va) + "/" + AffKey(vb)))
-										break;
 									p->steps.push_back({SK::IAluV, static_cast<u8>(n), v});
 									break;
 								}
@@ -1327,9 +918,6 @@ namespace vuaot
 								return nullptr;
 							}
 							a.c += in.imm;
-							p->vint.insert({n, v}); // (its value is data: never an affine one)
-							if (dedup(SK::LoadI, n, v, AffKey(a)))
-								break;
 							if (!p->desc)
 								p->desc = new Desc();
 							if (p->desc->mems.size() >= 16)
@@ -1339,6 +927,7 @@ namespace vuaot
 							}
 							p->memIdx[{n, v}] = static_cast<int>(p->desc->mems.size());
 							p->desc->mems.push_back({false, a, in.mask});
+							p->vint.insert({n, v}); // (its value is data: never an affine one)
 							p->steps.push_back({SK::LoadI, static_cast<u8>(n), v});
 							break;
 						}
@@ -1349,14 +938,29 @@ namespace vuaot
 								why = "mfir source";
 								return nullptr;
 							}
-							if (dedup(SK::Mfir, n, v, ""))
-								break;
 							p->steps.push_back({SK::Mfir, static_cast<u8>(n), v});
 							break;
 						}
 						case Op::Cond:
-							condId = v; // (at the node's end)
+						{
+							const LOp op = static_cast<LOp>(in.sub);
+							CondRef c;
+							c.op = op;
+							if (!AffOf(*p, n, in.args[0], c.a) || (in.args.size() > 1 && in.args[1] && !AffOf(*p, n, in.args[1], c.b)))
+							{
+								why = "cond operand";
+								return nullptr;
+							}
+							if (!p->desc)
+								p->desc = new Desc();
+							if (p->desc->conds.size() >= 8)
+							{
+								why = "too many tests";
+								return nullptr;
+							}
+							p->desc->conds.push_back(c);
 							break;
+						}
 						case Op::Leave:
 						{
 							for (u32 x = 0; x < var::Count && x < in.args.size(); x++)
@@ -1391,23 +995,14 @@ namespace vuaot
 										r = RefOf(*p, n, a, 0);
 									else
 									{
-										// made from other VI: carry those too (a retry); a constant: in lanes
+										// made from other VI: carry those too (a retry)
 									Aff af;
-									bool cst = AffOf(*p, n, a, af);
-									if (cst)
+									if (AffOf(*p, n, a, af))
 										for (int q = 1; q < 16; q++)
-											if (af.coef[q])
-											{
-												cst = false;
-												if (!carVI.count(q))
-													needVI.insert(q);
-											}
-									if (!cst)
-									{
-										why = "carried vi not per-trip: " + ir::var::Name(x) + " op " + OpName(ai.op);
+											if (af.coef[q] && !carVI.count(q))
+												needVI.insert(q);
+									why = "carried vi not per-trip: " + ir::var::Name(x) + " op " + OpName(ai.op);
 										return nullptr;
-									}
-									r = mkBcast(af);
 									}
 									if (r.k == RK::None)
 									{
@@ -1424,8 +1019,7 @@ namespace vuaot
 								else if (IsMacVar(x))
 								{
 									const Ref r = RefOf(*p, n, a, 0);
-									const bool ok = (r.k == RK::In && IsMacVar(r.var)) || r.k == RK::Syn ||
-													(r.k == RK::Op && p->fns[r.node]->insts[r.id].op == Op::MacFlags);
+									const bool ok = (r.k == RK::In && IsMacVar(r.var)) || (r.k == RK::Op && p->fns[r.node]->insts[r.id].op == Op::MacFlags);
 									Ref none;
 									envCur[static_cast<u16>(x)] = ok ? r : none; // none: a value the kernel cannot make (a read of it is refused)
 									if (ok && !(r.k == RK::In && r.var == x))
@@ -1433,39 +1027,24 @@ namespace vuaot
 									else
 										written.erase(static_cast<u16>(x));
 								}
-								else if (IsClipVar(x))
-								{
-									Ref r = RefOf(*p, n, a, 0);
-									if (r.k == RK::Op && p->fns[r.node]->insts[r.id].op != Op::ClipUpd)
-										r = Ref(); // a value the kernel does not make (a read of it is refused)
-									envCur[static_cast<u16>(x)] = r;
-								}
 								else if (x >= var::VI(1) && x <= var::VI(15))
 								{
-									const Inst& ai = f.insts[a];
-									if (ai.op == Op::LiveIn && ai.var == x)
-										continue; // unchanged
 									Aff a2;
-									if (perTrip(n, a))
+									if (p->vint.count({n, a}))
 									{
-										// a per-trip value: in lanes for the nodes after (the scalar trips after
-										// the kernel write it again: checked below)
 										a2 = Aff();
-										a2.bad = true;
-										envCur[static_cast<u16>(x)] = RefOf(*p, n, a, 0);
+										a2.bad = true; // the scalar trips after the kernel write it again (checked below)
 									}
 									else if (!AffOf(*p, n, a, a2))
 									{
 										why = "leave vi not affine";
 										return nullptr;
 									}
-									else
-										envCur.erase(static_cast<u16>(x));
 									viCur[static_cast<u16>(x)] = a2;
 								}
 								else if (IsFlagVar(x) || x == var::MEM || x == var::VIBACKUP)
 								{
-									if (x == var::VIBACKUP && f.insts[a].op != Op::LiveIn && !headBackup)
+									if (x == var::VIBACKUP && f.insts[a].op != Op::LiveIn)
 									{
 										why = "vi backup written";
 										return nullptr;
@@ -1485,27 +1064,13 @@ namespace vuaot
 						case Op::FlagRead:
 						{
 							const LOp op = static_cast<LOp>(in.sub);
-							if (op == LOp::FCGET)
-							{
-								const Ref fr = RefOf(*p, n, in.args[0], 0);
-								if (fr.k == RK::None)
-								{
-									why = "fcget source";
-									return nullptr;
-								}
-								p->vint.insert({n, v});
-								if (dedup(SK::FcGet, n, v, ""))
-									break;
-								p->steps.push_back({SK::FcGet, static_cast<u8>(n), v});
-								break;
-							}
 							if (op != LOp::FMAND && op != LOp::FMEQ && op != LOp::FMOR)
 							{
 								why = "flagread kind";
 								return nullptr;
 							}
 							const Ref fr = RefOf(*p, n, in.args[0], 0);
-							const bool macOp = (fr.k == RK::Op && p->fns[fr.node]->insts[fr.id].op == Op::MacFlags) || fr.k == RK::Syn;
+							const bool macOp = fr.k == RK::Op && p->fns[fr.node]->insts[fr.id].op == Op::MacFlags;
 							if (!macOp && !(fr.k == RK::In && IsMacVar(fr.var)))
 							{
 								why = "flagread source";
@@ -1521,8 +1086,6 @@ namespace vuaot
 							}
 							p->viOp[{n, v}] = b;
 							p->vint.insert({n, v});
-							if (dedup(SK::FlagRd, n, v, AffKey(b)))
-								break;
 							p->steps.push_back({SK::FlagRd, static_cast<u8>(n), v});
 							break;
 						}
@@ -1535,8 +1098,6 @@ namespace vuaot
 								return nullptr;
 							}
 							p->vint.insert({n, v});
-							if (dedup(SK::Mtir, n, v, ""))
-								break;
 							p->steps.push_back({SK::Mtir, static_cast<u8>(n), v});
 							break;
 						}
@@ -1566,33 +1127,10 @@ namespace vuaot
 							p->memIdx[{n, v}] = static_cast<int>(p->desc->mems.size());
 							p->desc->mems.push_back({true, a, in.mask});
 							p->viOp[{n, v}] = b;
-							if (!AllOnes(p->predOf[n]))
-								p->storePred[{n, v}] = p->predOf[n];
 							p->steps.push_back({SK::StoreI, static_cast<u8>(n), v});
 							break;
 						}
 						case Op::Move: // its lanes are its source's (RefOf)
-							break;
-						case Op::ClipBits:
-							if (dedup(SK::ClipB, n, v, ""))
-								break;
-							p->steps.push_back({SK::ClipB, static_cast<u8>(n), v});
-							break;
-						case Op::ClipUpd:
-						{
-							const Ref pr = RefOf(*p, n, in.args[0], 0);
-							if (pr.k == RK::None)
-							{
-								why = "clip start value";
-								return nullptr;
-							}
-							if (dedup(SK::ClipU, n, v, ""))
-								break;
-							p->steps.push_back({SK::ClipU, static_cast<u8>(n), v});
-							break;
-						}
-						case Op::MacFlags:
-							dedup(SK::MacF, n, v, ""); // (made later, only where read)
 							break;
 						default:
 							if (IsFlagOp(in.op))
@@ -1605,116 +1143,11 @@ namespace vuaot
 							return nullptr;
 					}
 				}
-				// the node's links: each with the trips that take it
-				const VecTripNode& gn = g[n];
-				const auto addEdge = [&](int t, const Ref& epr, const std::vector<std::pair<u16, u16>>& ren) -> bool {
-					EdgeIn e{epr, envCur, viCur};
-					if (t >= 0)
-					{
-						if (t <= n || t >= N)
-							return false;
-						inE[t].push_back(std::move(e));
-						return true;
-					}
-					if (t == kVecBack)
-					{
-						if (!ren.empty() && !rename(e, ren))
-							return false;
-						backE.push_back(std::move(e));
-						return true;
-					}
-					return false;
-				};
-				bool linked = true;
-				if (gn.cond)
-				{
-					if (!condId)
-					{
-						why = "no test";
-						return nullptr;
-					}
-					const Inst& ci = f.insts[condId];
-					const LOp op = static_cast<LOp>(ci.sub);
-					const bool inT = gn.taken != kVecExit, inF = gn.fall != kVecExit;
-					const bool two = op == LOp::IBEQ || op == LOp::IBNE;
-					if (inT && inF)
-					{
-						// both ways stay in the trip: the test per trip, in lanes
-						Syn c{SY::Cond};
-						c.lop = static_cast<u8>(op);
-						c.a = intOperand(n, ci.args[0]);
-						if (two)
-							c.b = intOperand(n, ci.args[1]);
-						if (c.a.k == RK::None || (two && c.b.k == RK::None))
-						{
-							why = "branch operand";
-							return nullptr;
-						}
-						const Ref cr = mkSyn(c);
-						linked = addEdge(gn.taken, mkAnd(pred, cr), gn.renTaken) && addEdge(gn.fall, mkBic(pred, cr), gn.renFall);
-					}
-					else if (inT || inF)
-					{
-						// the loop's own test: holds (for the way on) in every trip the kernel runs
-						CondRef c;
-						c.op = inT ? op : NegateTest(op);
-						if (!AffOf(*p, n, ci.args[0], c.a) || (two && !AffOf(*p, n, ci.args[1], c.b)))
-						{
-							why = "cond operand";
-							return nullptr;
-						}
-						if (!p->desc)
-							p->desc = new Desc();
-						if (p->desc->conds.size() >= 8)
-						{
-							why = "too many tests";
-							return nullptr;
-						}
-						p->desc->conds.push_back(c);
-						linked = inT ? addEdge(gn.taken, pred, gn.renTaken) : addEdge(gn.fall, pred, gn.renFall);
-					}
-					else
-						linked = false;
-				}
-				else
-					linked = addEdge(gn.taken, pred, gn.renTaken);
-				if (!linked)
-				{
-					why = "link";
-					return nullptr;
-				}
 			}
-			if (backE.empty())
-			{
-				why = "no way back";
-				return nullptr;
-			}
-			{
-				Ref endPred;
-				merge(backE, endPred, envCur, viCur, true);
-			}
-			if (!p->desc || p->desc->conds.empty())
+			if (!p->desc || p->desc->conds.size() != static_cast<size_t>(N))
 			{
 				why = "conds";
 				return nullptr;
-			}
-			p->desc->fixTake = fixTake;
-			// written: a final value that is not the variable's own start value. The clip flag only
-			// where the trip has a CLIP or reads the flag (else its instances, at most turned round
-			// the ring, are left to the scalar code as before)
-			bool clipOps = false;
-			for (const Step& st : p->steps)
-				clipOps |= st.k == SK::ClipU || st.k == SK::ClipB || st.k == SK::FcGet;
-			if (!clipOps)
-				for (u32 c = var::C(0); c <= var::C(3); c++)
-					envCur.erase(static_cast<u16>(c));
-			written.clear();
-			for (const auto& [x, r] : envCur)
-			{
-				if (r.k == RK::None || (r.k == RK::In && r.var == x))
-					continue;
-				if (IsLaneVar(x) || IsMacVar(x) || IsClipVar(x) || (IsViVar(x) && carVI.count(x - var::VI(0))))
-					written.insert(x);
 			}
 			// VI: invariant, or stepping each trip by an amount made of invariant VI
 			Desc& d = *p->desc;
@@ -1726,11 +1159,6 @@ namespace vuaot
 				if (invVI[r])
 					continue;
 				const Aff& a = viCur[static_cast<u16>(var::VI(r))];
-				if (maybeVI.count(r) && !carVI.count(r))
-				{
-					why = "vi written on some ways only";
-					return nullptr;
-				}
 				if (a.bad || (a.coef[r] == 0 && !p->readStart.count(r)))
 				{
 					// a VI each trip writes before any read (a per-trip value, or one made from other
@@ -1759,35 +1187,6 @@ namespace vuaot
 				d.indFinal[d.nInd] = a;
 				d.nInd++;
 			}
-			// broadcast forms must not change from trip to trip
-			for (const Aff& a : p->bcasts)
-				for (int q = 1; q < 16; q++)
-					if (a.coef[q] && !invVI[q])
-					{
-						why = "broadcast of a stepping vi";
-						return nullptr;
-					}
-			// a store to a fixed address (a counter): trips of a group would race on it; its node is
-			// abandoned on a retry (a group with a trip there runs in the scalar code)
-			for (const Step& st : p->steps)
-				if (st.k == SK::Store || st.k == SK::StoreI)
-				{
-					const Aff& a = d.mems[p->memIdx.at({st.node, st.id})].addr;
-					bool steps = false;
-					for (int i = 0; i < d.nInd; i++)
-						steps |= a.coef[d.indVar[i]] != 0;
-					if (!steps)
-					{
-						if (st.node == 0)
-						{
-							why = "store to a fixed address";
-							return nullptr;
-						}
-						abortWant = st.node;
-						why = "store to a fixed address (node " + std::to_string(st.node) + ")";
-						return nullptr;
-					}
-				}
 			// the affine operands of per-trip integer ops must not change from trip to trip
 			for (auto& [key, ops] : p->ivOps)
 				for (const Aff* a : {&ops.first, &ops.second})
@@ -1897,11 +1296,6 @@ namespace vuaot
 					work.pop_back();
 					if (r.k == RK::Op)
 						need.insert({r.node, r.id});
-					else if (r.k == RK::Syn && p->syn[r.id].op == SY::Sel)
-					{
-						work.push_back(p->syn[r.id].a);
-						work.push_back(p->syn[r.id].b);
-					}
 					else if (r.k == RK::In && IsMacVar(r.var))
 					{
 						if (std::find(p->carVars.begin(), p->carVars.end(), r.var) == p->carVars.end())
@@ -1921,10 +1315,10 @@ namespace vuaot
 				for (const auto& [n, id] : need)
 				{
 					const Inst& mi = p->fns[n]->insts[id];
-					const Ref sr = RefOf(*p, n, mi.args[0], 0);
+					const ValueId src = mi.args[0];
 					size_t at = p->steps.size();
 					for (size_t i = 0; i < p->steps.size(); i++)
-						if (p->steps[i].k == SK::Fmac && sr.k == RK::Op && p->steps[i].node == sr.node && p->steps[i].id == sr.id)
+						if (p->steps[i].k == SK::Fmac && p->steps[i].node == n && p->steps[i].id == src)
 							at = i;
 					if (at == p->steps.size())
 					{
@@ -1933,164 +1327,6 @@ namespace vuaot
 					}
 					p->steps.insert(p->steps.begin() + at + 1, Step{SK::MacF, static_cast<u8>(n), id});
 				}
-			}
-			// The clip flag: each CLIP shifts it on by six bits (24 kept), so a value some CLIPs after
-			// the trip's start holds the trip's own bits low. Its flag reads (FCGET: 12 bits) and the
-			// carry of the flag to the next trip take it made from a zero start (a twin chain): exact
-			// in the low 6 * (CLIPs) bits, which is all they read when every way runs at least two.
-			// The real chain (from the carried start) makes the final value kept for the scalar code.
-			{
-				std::map<std::string, Ref> zMemo;
-				std::function<Ref(const Ref&)> zref = [&](const Ref& r) -> Ref {
-					if (r.k == RK::In && IsClipVar(r.var))
-					{
-						Ref z;
-						z.k = RK::Const;
-						z.bits = 0;
-						return z;
-					}
-					const std::string key = RefKey(r);
-					auto it = zMemo.find(key);
-					if (it != zMemo.end())
-						return it->second;
-					Ref out;
-					if (r.k == RK::Op && p->fns[r.node]->insts[r.id].op == Op::ClipUpd)
-					{
-						const Inst& in = p->fns[r.node]->insts[r.id];
-						const Ref prev = zref(RefOf(*p, r.node, in.args[0], 0));
-						if (prev.k == RK::None)
-							return prev;
-						p->zArg[{r.node, r.id}] = prev;
-						size_t at = p->steps.size();
-						for (size_t i = 0; i < p->steps.size(); i++)
-							if (p->steps[i].k == SK::ClipU && p->steps[i].var == 0 && p->steps[i].node == r.node && p->steps[i].id == r.id)
-								at = i;
-						if (at == p->steps.size())
-							return Ref();
-						Step tw{SK::ClipU, r.node, r.id};
-						tw.var = 1;
-						p->steps.insert(p->steps.begin() + at + 1, tw);
-						out = r;
-						out.comp = 1;
-					}
-					else if (r.k == RK::Syn && p->syn[r.id].op == SY::Sel)
-					{
-						const Syn sy = p->syn[r.id];
-						const Ref a = zref(sy.a), b = zref(sy.b);
-						out = mkSel(sy.m, a, b);
-					}
-					zMemo[key] = out;
-					return out;
-				};
-				std::function<int(const Ref&)> depth = [&](const Ref& r) -> int {
-					if (r.k == RK::Op && p->fns[r.node]->insts[r.id].op == Op::ClipUpd)
-						return std::min(4, depth(RefOf(*p, r.node, p->fns[r.node]->insts[r.id].args[0], 0)) + 1);
-					if (r.k == RK::Syn && p->syn[r.id].op == SY::Sel)
-						return std::min(depth(p->syn[r.id].a), depth(p->syn[r.id].b));
-					return 0;
-				};
-				const std::vector<Step> before = p->steps;
-				for (const Step& st : before)
-					if (st.k == SK::FcGet)
-					{
-						const Ref src = RefOf(*p, st.node, p->fns[st.node]->insts[st.id].args[0], 0);
-						const Ref z = depth(src) >= 2 ? zref(src) : Ref();
-						if (z.k == RK::None)
-						{
-							why = "fcget of a clip flag from fewer than two CLIPs";
-							return nullptr;
-						}
-						p->zArg[{st.node, st.id}] = z;
-					}
-				for (u16 x : p->carVars)
-					if (IsClipVar(x))
-					{
-						const Ref z = depth(p->finalOf[x]) >= 2 ? zref(p->finalOf[x]) : Ref();
-						if (z.k != RK::None)
-							p->carrySrc[x] = z;
-						else
-							p->carrySrc[x] = Ref(); // (refused below if read)
-					}
-			}
-			// only steps something needs: stores, masks (cycles, the abandon test), and what they
-			// read; a carried variable's final and carry source once its start value is read
-			{
-				std::map<std::pair<int, ValueId>, size_t> defOf;
-				for (size_t i = 0; i < p->steps.size(); i++)
-					defOf[StepKey(p->steps[i])] = i;
-				std::vector<char> live(p->steps.size(), 0);
-				std::vector<size_t> work;
-				std::set<u16> inSeen;
-				bool bad = false;
-				std::function<void(const Ref&)> use = [&](const Ref& r) {
-					std::pair<int, ValueId> key;
-					if (r.k == RK::Op)
-						key = {r.node, (r.comp == 1 && p->fns[r.node]->insts[r.id].op == Op::ClipUpd) ? (r.id | kTwin) : r.id};
-					else if (r.k == RK::Syn)
-						key = {kSynNode, r.id};
-					else
-					{
-						if (r.k == RK::In && p->finalOf.count(r.var) && inSeen.insert(r.var).second)
-						{
-							auto cs = p->carrySrc.find(r.var);
-							if (cs != p->carrySrc.end())
-							{
-								if (cs->second.k == RK::None)
-									bad = true;
-								use(cs->second);
-							}
-							use(p->finalOf[r.var]);
-						}
-						return;
-					}
-					auto it = defOf.find(key);
-					if (it != defOf.end() && !live[it->second])
-					{
-						live[it->second] = 1;
-						work.push_back(it->second);
-					}
-				};
-				for (size_t i = 0; i < p->steps.size(); i++)
-					if (p->steps[i].k == SK::Store || p->steps[i].k == SK::StoreI)
-					{
-						live[i] = 1;
-						work.push_back(i);
-						auto sp = p->storePred.find({p->steps[i].node, p->steps[i].id});
-						if (sp != p->storePred.end())
-							use(sp->second);
-					}
-				for (const auto& kv : p->cycW)
-					if (kv.second)
-						use(SynRef(kv.first));
-				if (p->abortPred.k != RK::None)
-					use(p->abortPred);
-				// a variable some ways leave alone: its final reads its start value, kept for the scalar code
-				std::function<bool(const Ref&, u16)> keeps = [&](const Ref& r, u16 x) -> bool {
-					if (r.k == RK::In)
-						return r.var == x;
-					if (r.k == RK::Syn && p->syn[r.id].op == SY::Sel)
-						return keeps(p->syn[r.id].a, x) || keeps(p->syn[r.id].b, x);
-					return false;
-				};
-				for (u16 x : p->carVars)
-					if (keeps(p->finalOf[x], x))
-						use(p->finalOf[x]);
-				while (!work.empty())
-				{
-					const size_t i = work.back();
-					work.pop_back();
-					ForEachUse(*p, p->steps[i], use);
-				}
-				if (bad)
-				{
-					why = "clip flag carried from fewer than two CLIPs";
-					return nullptr;
-				}
-				std::vector<Step> kept;
-				for (size_t i = 0; i < p->steps.size(); i++)
-					if (live[i] || std::getenv("PCSX2_VU_VECNODCE"))
-						kept.push_back(p->steps[i]);
-				p->steps = kept;
 			}
 			// stages
 			std::map<std::pair<int, ValueId>, int> stOf;
@@ -2101,10 +1337,9 @@ namespace vuaot
 					auto it = inStage.find(r.var);
 					return it == inStage.end() ? 0 : it->second;
 				}
-				if (r.k == RK::Op || r.k == RK::Syn)
+				if (r.k == RK::Op)
 				{
-					const ValueId id = (r.k == RK::Op && r.comp == 1 && p->fns[r.node]->insts[r.id].op == Op::ClipUpd) ? (r.id | kTwin) : r.id;
-					auto it = stOf.find({r.node, id});
+					auto it = stOf.find({r.node, r.id});
 					return it == stOf.end() ? 0 : it->second;
 				}
 				return 0;
@@ -2116,15 +1351,15 @@ namespace vuaot
 				{
 					int st = 0;
 					ForEachUse(*p, s, [&](const Ref& r) { st = std::max(st, refStage(r)); });
-					if (stOf[StepKey(s)] != st)
+					if (stOf[{s.node, s.id}] != st)
 					{
-						stOf[StepKey(s)] = st;
+						stOf[{s.node, s.id}] = st;
 						changed = true;
 					}
 				}
 				for (u16 x : p->carVars)
 				{
-					const int st = refStage(p->carrySrc.count(x) ? p->carrySrc[x] : p->finalOf[x]) + 1;
+					const int st = refStage(p->finalOf[x]) + 1;
 					if (inStage[x] != st)
 					{
 						inStage[x] = st;
@@ -2162,60 +1397,20 @@ namespace vuaot
 			{
 				if (std::find(p->carVars.begin(), p->carVars.end(), x) == p->carVars.end())
 				{
-					if (IsViVar(x) || IsMacVar(x) || IsClipVar(x))
+					if (IsViVar(x) || IsMacVar(x))
 					{
 						if (IsViVar(x))
 							needVI.insert(-static_cast<int>(x - var::VI(0))); // never written: not a carried one (a retry)
-						why = "integer lane read, never written: " + ir::var::Name(x);
+						why = "integer lane read, never written";
 						return nullptr;
 					}
 					p->invVars.push_back(x);
 				}
 			}
-			// each step as late as its first use lets it (shorter lives, fewer registers): a carry's
-			// source stays before its carry; a step nothing reads stays where it was
-			std::map<std::pair<int, ValueId>, int> late;
-			{
-				const auto keyOf = [&](const Ref& r, std::pair<int, ValueId>& k) {
-					if (r.k != RK::Op && r.k != RK::Syn)
-						return false;
-					const ValueId id = (r.k == RK::Op && r.comp == 1 && p->fns[r.node]->insts[r.id].op == Op::ClipUpd) ? (r.id | kTwin) : r.id;
-					k = {r.node, id};
-					return true;
-				};
-				static const bool noAlap = std::getenv("PCSX2_VU_VECNOALAP") != nullptr;
-				for (u16 x : p->carVars)
-				{
-					std::pair<int, ValueId> k;
-					if (keyOf(p->carrySrc.count(x) ? p->carrySrc[x] : p->finalOf[x], k))
-					{
-						const int c = inStage[x] - 1;
-						late[k] = late.count(k) ? std::min(late[k], c) : c;
-					}
-				}
-				for (size_t i = p->steps.size(); i-- > 0;)
-				{
-					const Step& s = p->steps[i];
-					const auto sk = StepKey(s);
-					int st = stOf[sk];
-					if (!noAlap && late.count(sk) && s.k != SK::Store && s.k != SK::StoreI && s.k != SK::Abort)
-						st = std::max(st, late[sk]);
-					late[sk] = st;
-					ForEachUse(*p, s, [&](const Ref& r) {
-						std::pair<int, ValueId> k;
-						if (keyOf(r, k))
-							late[k] = late.count(k) ? std::min(late[k], st) : st;
-					});
-				}
-				if (!noAlap)
-					for (auto& [k, st] : late)
-						if (stOf.count(k) && st < stOf[k])
-							st = stOf[k];
-			}
 			u32 order = 0;
 			for (Step& s : p->steps)
 			{
-				s.stage = late.count(StepKey(s)) ? late[StepKey(s)] : stOf[StepKey(s)];
+				s.stage = stOf[{s.node, s.id}];
 				s.order = order++;
 			}
 			for (u16 x : p->carVars)
@@ -2235,53 +1430,21 @@ namespace vuaot
 					return a.k == SK::Carry;
 				return a.order < b.order;
 			});
-			// The helper's overlap check takes every load of a group before every store, and an
-			// abandoned group must have stored nothing: stores go after the last load and after the
-			// abandon test (which goes right after its mask).
+			// loads and stores keep their relative order inside a stage only; across stages a store
+			// may move before a load of a later stage: the helper's check covers the group as a whole
+			// (every load before every store) only if no store comes before a load here.
+			bool seenStore = false;
+			for (const Step& s : p->steps)
 			{
-				int after = -1;
-				for (size_t i = 0; i < p->steps.size(); i++)
-					if (p->steps[i].k == SK::Load || p->steps[i].k == SK::LoadI)
-						after = static_cast<int>(i);
-				if (p->abortPred.k != RK::None)
+				if (s.k == SK::Store || s.k == SK::StoreI)
+					seenStore = true;
+				if ((s.k == SK::Load || s.k == SK::LoadI) && seenStore)
 				{
-					if (p->abortPred.k != RK::Syn)
-					{
-						why = "every trip abandoned";
-						return nullptr;
-					}
-					int at = -1;
-					for (size_t i = 0; i < p->steps.size(); i++)
-						if (p->steps[i].k == SK::Syn && p->steps[i].id == p->abortPred.id)
-							at = static_cast<int>(i);
-					if (at < 0)
-					{
-						why = "abandon mask";
-						return nullptr;
-					}
-					Step ab;
-					ab.k = SK::Abort;
-					ab.stage = p->steps[at].stage;
-					p->steps.insert(p->steps.begin() + at + 1, ab);
-					if (after > at)
-						after++;
-					after = std::max(after, at + 1);
+					why = "store before load";
+					return nullptr;
 				}
-				std::vector<Step> moved, rest;
-				for (size_t i = 0; i < p->steps.size(); i++)
-				{
-					const Step& st = p->steps[i];
-					if (static_cast<int>(i) < after && (st.k == SK::Store || st.k == SK::StoreI))
-						moved.push_back(st);
-					else
-						rest.push_back(st);
-					if (static_cast<int>(i) == after)
-						rest.insert(rest.end(), moved.begin(), moved.end()), moved.clear();
-				}
-				rest.insert(rest.end(), moved.begin(), moved.end());
-				p->steps = rest;
 			}
-			p->slots = static_cast<u8*>(std::aligned_alloc(16, std::max(16, 2 * p->nSlots * 16))); // (second half: finals before the abandon test)
+			p->slots = static_cast<u8*>(std::aligned_alloc(16, std::max(16, p->nSlots * 16)));
 			return p.release();
 		}
 
@@ -2313,31 +1476,6 @@ namespace vuaot
 		{
 			if (s.k == SK::Carry)
 				return;
-			if (s.k == SK::Syn)
-			{
-				const Syn& sy = p.syn[s.id];
-				switch (sy.op)
-				{
-					case SY::Sel: fn(sy.m); fn(sy.a); fn(sy.b); break;
-					case SY::Bcast: break;
-					case SY::Cond:
-						fn(sy.a);
-						if (sy.b.k != RK::None)
-							fn(sy.b);
-						break;
-					default:
-						if (!AllOnes(sy.a))
-							fn(sy.a);
-						fn(sy.b);
-						break;
-				}
-				return;
-			}
-			if (s.k == SK::Abort)
-			{
-				fn(p.abortPred);
-				return;
-			}
 			const Function& f = *p.fns[s.node];
 			const Inst& in = f.insts[s.id];
 			switch (s.k)
@@ -2407,38 +1545,9 @@ namespace vuaot
 					fn(RefOf(p, s.node, in.args[0], DecodeLower(in.word).fsf));
 					break;
 				case SK::StoreI:
-				{
 					if (p.viOp.at({s.node, s.id}).bad)
 						fn(RefOf(p, s.node, in.args[2], 0));
-					auto sp = p.storePred.find({s.node, s.id});
-					if (sp != p.storePred.end())
-						fn(sp->second);
 					break;
-				}
-				case SK::ClipB:
-					for (int k = 0; k < 3; k++)
-						fn(RefOf(p, s.node, in.args[k], k));
-					fn(RefOf(p, s.node, in.args[3], 3));
-					break;
-				case SK::ClipU:
-				{
-					if (s.var == 1)
-					{
-						const Ref& z = p.zArg.at({s.node, s.id});
-						if (z.k != RK::Const)
-							fn(z);
-					}
-					else
-						fn(RefOf(p, s.node, in.args[0], 0));
-					fn(RefOf(p, s.node, in.args[1], 0));
-					break;
-				}
-				case SK::FcGet:
-				{
-					auto z = p.zArg.find({s.node, s.id});
-					fn(z != p.zArg.end() ? z->second : RefOf(p, s.node, in.args[0], 0));
-					break;
-				}
 				default:
 					break;
 			}
@@ -2586,44 +1695,6 @@ namespace vuaot
 					why_ = "out of NEON registers at step " + std::to_string(cur_) + " aos " + std::to_string(aos_.size()) + " cl " +
 						   std::to_string(aosCl_.size()) + " clu " + std::to_string(clampOnUse_.size()) + " pack " + std::to_string(pack_.size()) +
 						   " vals " + std::to_string(regOf_.size()) + " ins " + std::to_string(inReg_.size()) + " tmps " + std::to_string(stepTemps_.size());
-					if (std::getenv("PCSX2_VU_VECDUMP"))
-					{
-						static int dumps = 0;
-						if (dumps++ == 0)
-							for (size_t i = 0; i < p_.steps.size(); i++)
-								std::fprintf(stderr, "[vec]  emit-step %zu kind=%d n%d %%%u\n", i, static_cast<int>(p_.steps[i].k), p_.steps[i].node, p_.steps[i].id);
-						for (auto& e : regOf_)
-						{
-							std::vector<int> rd;
-							for (size_t i = 0; i < p_.steps.size(); i++)
-							{
-								bool r = false;
-								ForEachUse(p_, p_.steps[i], [&](const Ref& q) {
-									r |= (q.k == RK::Op || q.k == RK::Syn) && q.id == e.first.second.first && (q.k == RK::Syn ? e.first.first == kSynNode : q.node == e.first.first);
-								});
-								if (r)
-									rd.push_back(static_cast<int>(i));
-							}
-							std::string rs;
-							for (int x : rd)
-								rs += " " + std::to_string(x);
-							std::fprintf(stderr, "[vec]  live n%d %%%u.%d v%d readers%s\n", e.first.first, e.first.second.first, e.first.second.second, e.second, rs.c_str());
-						}
-						for (auto& e : inReg_)
-							std::fprintf(stderr, "[vec]  live in %s v%d last %d\n", ir::var::Name(e.first).c_str(), e.second, inLast_.count(e.first) ? inLast_[e.first] : -1);
-						for (auto& e : pack_)
-							std::fprintf(stderr, "[vec]  live pack n%d %%%u v%d\n", e.first.first, e.first.second, e.second);
-						u32 known = 0;
-						for (auto& e : regOf_)
-							known |= 1u << e.second;
-						for (auto& e : inReg_)
-							known |= 1u << e.second;
-						for (auto& e : pack_)
-							known |= 1u << e.second;
-						for (int t : stepTemps_)
-							known |= 1u << t;
-						std::fprintf(stderr, "[vec]  pool %08x free %08x known %08x other %08x\n", kPool, free_, known, kPool & ~free_ & ~known);
-					}
 					return 0;
 				}
 				const int r = Ctz(free_);
@@ -2779,18 +1850,6 @@ namespace vuaot
 					src = it->second;
 					break;
 				}
-				case RK::Syn:
-				{
-					auto it = regOf_.find({kSynNode, {r.id, 0}});
-					if (it == regOf_.end())
-					{
-						fail_ = true;
-						why_ = "made value not available: s" + std::to_string(r.id) + " at step " + std::to_string(cur_);
-						return 0;
-					}
-					src = it->second;
-					break;
-				}
 				case RK::Vf0:
 				{
 					int ir, ie;
@@ -2848,9 +1907,9 @@ namespace vuaot
 				for (size_t j = i + 1; j < p.steps.size(); j++)
 				{
 					const Step& s = p.steps[j];
-					bool reads = (s.k == SK::Store || s.k == SK::StoreI || s.k == SK::Abort) && !isCarry;
+					bool reads = s.k == SK::Store && !isCarry;
 					if (s.k == SK::Carry)
-						reads |= readsIt(p.carrySrc.count(s.var) ? p.carrySrc.at(s.var) : p.finalOf.at(s.var));
+						reads |= readsIt(p.finalOf.at(s.var));
 					else
 						ForEachUse(p, s, [&](const Ref& r) { reads |= readsIt(r); });
 					if (reads)
@@ -2864,65 +1923,6 @@ namespace vuaot
 					sunk.erase(sunk.begin() + i);
 					sunk.insert(sunk.begin() + to, 1);
 					i--; // the step now at i is unvisited
-				}
-			}
-			// value steps sink too, last first (a chain goes down whole), where that lengthens at
-			// most one operand's life: just before their first reader
-			static const bool noSink2 = std::getenv("PCSX2_VU_VECNOSINK2") != nullptr;
-			if (!noSink && !noSink2)
-			{
-				std::set<std::pair<int, std::pair<int, ValueId>>> finals; // (kind,(node,id)) kept to the end
-				const auto rkey = [](const Ref& r) { return std::make_pair(static_cast<int>(r.k), std::make_pair(static_cast<int>(r.node), r.id)); };
-				for (u16 x : p.carVars)
-				{
-					finals.insert(rkey(p.finalOf.at(x)));
-					if (p.carrySrc.count(x))
-						finals.insert(rkey(p.carrySrc.at(x)));
-				}
-				for (const auto& [x, r] : p.finalOf)
-					finals.insert(rkey(r));
-				const auto readsOf = [&](const Step& s, const auto& want) {
-					bool reads = false;
-					if (s.k == SK::Carry)
-						reads = want(p.carrySrc.count(s.var) ? p.carrySrc.at(s.var) : p.finalOf.at(s.var));
-					else
-						ForEachUse(p, s, [&](const Ref& r) { reads |= want(r); });
-					return reads;
-				};
-				for (size_t i = p.steps.size(); i-- > 0;)
-				{
-					const Step st = p.steps[i];
-					const bool isLoad = st.k == SK::LoadI;
-					if (st.k != SK::Fmac && st.k != SK::Fmac2 && st.k != SK::IAluV && st.k != SK::Mfir && st.k != SK::Mtir && st.k != SK::FlagRd &&
-						st.k != SK::Syn && st.k != SK::ClipB && !isLoad)
-						continue;
-					const RK myK = st.k == SK::Syn ? RK::Syn : RK::Op;
-					const auto mine = [&](const Ref& r) { return r.k == myK && r.id == st.id && (myK == RK::Syn || r.node == st.node); };
-					size_t to = i;
-					for (size_t j = i + 1; j < p.steps.size(); j++)
-					{
-						const Step& s = p.steps[j];
-						if (readsOf(s, mine) || (isLoad && (s.k == SK::Store || s.k == SK::StoreI || s.k == SK::Abort)))
-							break;
-						to = j;
-					}
-					if (to == i)
-						continue;
-					// operands whose last reader this step is (their lives would grow)
-					int dying = 0;
-					ForEachUse(p, st, [&](const Ref& r) {
-						if ((r.k != RK::Op && r.k != RK::Syn) || finals.count(rkey(r)))
-							return;
-						const auto same = [&](const Ref& q) { return q.k == r.k && q.id == r.id && (r.k == RK::Syn || q.node == r.node); };
-						bool later = false;
-						for (size_t j = i + 1; j < p.steps.size() && !later; j++)
-							later = readsOf(p.steps[j], same);
-						dying += !later;
-					});
-					if (dying > 1)
-						continue;
-					p.steps.erase(p.steps.begin() + i);
-					p.steps.insert(p.steps.begin() + to, st);
 				}
 			}
 			const a64::Register xMem = a64::x15, xSlots = a64::x14, wCount = a64::w13;
@@ -2989,7 +1989,7 @@ namespace vuaot
 				}
 				for (const Step& s : p.steps)
 				{
-					if (s.k == SK::Carry || s.k == SK::Syn || s.k == SK::Abort)
+					if (s.k == SK::Carry)
 						continue;
 					const Function& f = *p.fns[s.node];
 					const Inst& in = f.insts[s.id];
@@ -3121,9 +2121,9 @@ namespace vuaot
 			std::map<std::pair<int, std::pair<ValueId, int>>, int> last;
 			std::map<u16, int> lastIn;
 			const auto noteUse = [&](const Ref& r, int at) {
-				if (r.k == RK::Op || r.k == RK::Syn)
+				if (r.k == RK::Op)
 				{
-					int& l = last[{r.node, {r.id, r.k == RK::Syn ? 0 : r.comp}}];
+					int& l = last[{r.node, {r.id, r.comp}}];
 					l = std::max(l, at);
 				}
 				else if (r.k == RK::In && p.slotOf.count(r.var))
@@ -3137,7 +2137,7 @@ namespace vuaot
 				const Step& s = p.steps[si];
 				if (s.k == SK::Carry)
 				{
-					noteUse(p.carrySrc.count(s.var) ? p.carrySrc[s.var] : p.finalOf[s.var], static_cast<int>(si));
+					noteUse(p.finalOf[s.var], static_cast<int>(si));
 					continue;
 				}
 				ForEachUse(p, s, [&](const Ref& r) { noteUse(r, static_cast<int>(si)); });
@@ -3153,15 +2153,9 @@ namespace vuaot
 				if (s.k == SK::Carry)
 					carryAt[s.var] = static_cast<int>(si);
 				else
-					defAt[StepKey(s)] = static_cast<int>(si);
+					defAt[{s.node, s.id}] = static_cast<int>(si);
 			}
-			// an abandoned group must not touch the slots: finals stored only after the test
-			int abortAt = -1;
-			for (size_t si = 0; si < p.steps.size(); si++)
-				if (p.steps[si].k == SK::Abort)
-					abortAt = static_cast<int>(si);
 			std::map<int, std::vector<u16>> storeAt;
-			std::vector<u16> shadowed;
 			// a lane variable no trip reads before writing it is written again by the scalar trips that
 			// follow the kernel (at least one whole trip): its kernel value is never needed
 			static const bool keepAll = std::getenv("PCSX2_VU_VECKEEPFINALS") != nullptr;
@@ -3173,20 +2167,10 @@ namespace vuaot
 				int at = -1;
 				if (f.k == RK::Op)
 					at = defAt.at({f.node, f.id});
-				else if (f.k == RK::Syn)
-					at = defAt.at({kSynNode, f.id});
 				else if (f.k == RK::In && carryAt.count(f.var))
 					at = carryAt[f.var];
 				if (carryAt.count(x))
 					at = std::max(at, carryAt[x]);
-				static const bool noShadow = std::getenv("PCSX2_VU_VECNOSHADOW") != nullptr;
-				if (abortAt >= 0 && at >= 0 && at < abortAt)
-				{
-					if (noShadow)
-						at = abortAt;
-					else
-						shadowed.push_back(x); // to its shadow now, to the slot after the test
-				}
 				storeAt[at].push_back(x);
 				noteUse(f, std::max(at, 0));
 			}
@@ -3198,23 +2182,10 @@ namespace vuaot
 				{
 					bool t;
 					const int r = Get(p.finalOf[x], t);
-					const bool sh = std::find(shadowed.begin(), shadowed.end(), x) != shadowed.end();
-					armAsm->Str(V(r), a64::MemOperand(xSlots, (p.slotOf[x] + (sh ? p.nSlots : 0)) * 16));
+					armAsm->Str(V(r), a64::MemOperand(xSlots, p.slotOf[x] * 16));
 					if (t)
 						Free(r);
 				}
-			};
-			// after the abandon test: the shadowed finals into their slots
-			const auto commitShadows = [&]() {
-				if (shadowed.empty())
-					return;
-				const int t = Alloc();
-				for (u16 x : shadowed)
-				{
-					armAsm->Ldr(Q(t), a64::MemOperand(xSlots, (p.slotOf[x] + p.nSlots) * 16));
-					armAsm->Str(Q(t), a64::MemOperand(xSlots, p.slotOf[x] * 16));
-				}
-				Free(t);
 			};
 
 			// steps reading only invariants (or such steps): computed once, before the loop
@@ -3242,15 +2213,7 @@ namespace vuaot
 					hoisted.insert({s.node, s.id});
 				}
 			}
-			a64::Label loop, abortL;
-			// cycles of the trips' own ways: per lane this group (cycG), all groups (cycT)
-			int cycG = -1, cycT = -1;
-			if (!p.cycW.empty())
-			{
-				cycG = Alloc();
-				cycT = Alloc();
-				armAsm->Movi(V(cycT).V4S(), 0);
-			}
+			a64::Label loop;
 			const auto freeDead = [&](int at) {
 				for (auto it = regOf_.begin(); it != regOf_.end();)
 				{
@@ -3311,8 +2274,6 @@ namespace vuaot
 						pack_[key] = pr;
 					}
 					armAsm->Bind(&loop);
-					if (cycG >= 0)
-						armAsm->Movi(V(cycG).V4S(), 0);
 					storeFinals(-1);
 				}
 				if ((hoist[si] != 0) != (pass == 0))
@@ -3331,7 +2292,7 @@ namespace vuaot
 					case SK::Carry:
 					{
 						bool t;
-						const int fin = Get(p.carrySrc.count(s.var) ? p.carrySrc[s.var] : p.finalOf[s.var], t);
+						const int fin = Get(p.finalOf[s.var], t);
 						const int r = Alloc();
 						armAsm->Ldr(V(r), a64::MemOperand(xSlots, p.slotOf[s.var] * 16));
 						armAsm->Ext(V(r).V16B(), V(r).V16B(), V(fin).V16B(), 12);
@@ -3665,212 +2626,6 @@ namespace vuaot
 							Free(src);
 						break;
 					}
-					case SK::Syn:
-					{
-						const Syn& sy = p.syn[s.id];
-						int dst = -1;
-						if (sy.op == SY::Bcast)
-							dst = InvInt(sy.aff);
-						else if (sy.op == SY::Cond)
-						{
-							bool ta, tb = false;
-							const int a = Get(sy.a, ta);
-							const int b = sy.b.k != RK::None ? Get(sy.b, tb) : -1;
-							dst = Alloc();
-							const LOp op = static_cast<LOp>(sy.lop);
-							if (op == LOp::IBEQ || op == LOp::IBNE)
-							{
-								armAsm->Eor(V(dst).V16B(), V(a).V16B(), V(b).V16B());
-								armAsm->Shl(V(dst).V4S(), V(dst).V4S(), 16);
-								armAsm->Cmeq(V(dst).V4S(), V(dst).V4S(), 0);
-								if (op == LOp::IBNE)
-									armAsm->Mvn(V(dst).V16B(), V(dst).V16B());
-							}
-							else
-							{
-								// the VI as signed 16 bits
-								armAsm->Shl(V(dst).V4S(), V(a).V4S(), 16);
-								switch (op)
-								{
-									case LOp::IBLTZ: armAsm->Cmlt(V(dst).V4S(), V(dst).V4S(), 0); break;
-									case LOp::IBGEZ: armAsm->Cmge(V(dst).V4S(), V(dst).V4S(), 0); break;
-									case LOp::IBGTZ: armAsm->Cmgt(V(dst).V4S(), V(dst).V4S(), 0); break;
-									default: armAsm->Cmle(V(dst).V4S(), V(dst).V4S(), 0); break;
-								}
-							}
-							if (ta)
-								Free(a);
-							if (tb)
-								Free(b);
-						}
-						else
-						{
-							bool ta = false, tb = false, tm = false;
-							const bool ones = AllOnes(sy.a) && sy.op == SY::Bic;
-							const int a = ones ? -1 : Get(sy.a, ta);
-							const int b = Get(sy.b, tb);
-							dst = Alloc();
-							switch (sy.op)
-							{
-								case SY::And: armAsm->And(V(dst).V16B(), V(a).V16B(), V(b).V16B()); break;
-								case SY::Or: armAsm->Orr(V(dst).V16B(), V(a).V16B(), V(b).V16B()); break;
-								case SY::Bic:
-									if (ones)
-										armAsm->Mvn(V(dst).V16B(), V(b).V16B());
-									else
-										armAsm->Bic(V(dst).V16B(), V(a).V16B(), V(b).V16B());
-									break;
-								default:
-								{
-									const int m = Get(sy.m, tm);
-									armAsm->Mov(V(dst).V16B(), V(m).V16B());
-									armAsm->Bsl(V(dst).V16B(), V(a).V16B(), V(b).V16B());
-									if (tm)
-										Free(m);
-									break;
-								}
-							}
-							if (ta)
-								Free(a);
-							if (tb)
-								Free(b);
-						}
-						Def(kSynNode, s.id, 0, dst);
-						// the cycles of the nodes this mask runs, per lane
-						auto cw = p.cycW.find(static_cast<int>(s.id));
-						if (cw != p.cycW.end() && cw->second && cycG >= 0)
-						{
-							const s32 w = cw->second;
-							const s32 aw = w < 0 ? -w : w;
-							if (aw <= 2)
-							{
-								for (int i = 0; i < aw; i++)
-								{
-									if (w > 0)
-										armAsm->Sub(V(cycG).V4S(), V(cycG).V4S(), V(dst).V4S()); // (a mask lane is -1)
-									else
-										armAsm->Add(V(cycG).V4S(), V(cycG).V4S(), V(dst).V4S());
-								}
-							}
-							else
-							{
-								const int t = Alloc();
-								if (aw < 256)
-									armAsm->Movi(V(t).V4S(), aw);
-								else
-								{
-									armAsm->Mov(a64::w16, aw);
-									armAsm->Dup(V(t).V4S(), a64::w16);
-								}
-								if (w > 0)
-									armAsm->Mls(V(cycG).V4S(), V(dst).V4S(), V(t).V4S());
-								else
-									armAsm->Mla(V(cycG).V4S(), V(dst).V4S(), V(t).V4S());
-								Free(t);
-							}
-						}
-						break;
-					}
-					case SK::Abort:
-					{
-						bool t;
-						const int m = Get(p.abortPred, t);
-						const int u = Alloc();
-						armAsm->Umaxv(S(u), V(m).V4S());
-						armAsm->Fmov(a64::w16, S(u));
-						Free(u);
-						if (t)
-							Free(m);
-						armAsm->Cbnz(a64::w16, &abortL);
-						// a test: every N-th group (N a power of two) abandoned anyway
-						static const int forceN = std::getenv("PCSX2_VU_VECFORCEABANDON") ? std::atoi(std::getenv("PCSX2_VU_VECFORCEABANDON")) : 0;
-						if (forceN > 1)
-						{
-							armAsm->Tst(wCount, forceN - 1);
-							armAsm->B(&abortL, a64::eq);
-						}
-						commitShadows();
-						break;
-					}
-					case SK::ClipB:
-					{
-						// mVU_CLIP per trip: |x|,|y|,|z| against |w| (denormals as zero), bits x+ 1, x- 2,
-						// y+ 4, y- 8, z+ 16, z- 32 (Lowerer::ClipJudge, the lanes being trips)
-						const Inst& in = p.fns[s.node]->insts[s.id];
-						bool tw;
-						const int wr = Get(RefOf(p, s.node, in.args[3], 3), tw);
-						const int w = Alloc(), nw = Alloc(), ce = Alloc(), acc = Alloc(), t = Alloc(), q = Alloc();
-						armAsm->Fabs(V(w).V4S(), V(wr).V4S());
-						armAsm->Fneg(V(nw).V4S(), V(w).V4S());
-						if (tw)
-							Free(wr);
-						armAsm->Ldr(Q(ce), a64::MemOperand(xGlob, G(&mVUglob.exponent[0])));
-						for (int k = 0; k < 3; k++)
-						{
-							bool tf;
-							const int fs = Get(RefOf(p, s.node, in.args[k], k), tf);
-							armAsm->Cmtst(V(t).V4S(), V(fs).V4S(), V(ce).V4S());
-							armAsm->And(V(t).V16B(), V(fs).V16B(), V(t).V16B());
-							if (tf)
-								Free(fs);
-							armAsm->Cmgt(V(q).V4S(), V(t).V4S(), V(w).V4S());  // +
-							armAsm->Cmhi(V(t).V4S(), V(t).V4S(), V(nw).V4S()); // -
-							if (k == 0)
-								armAsm->Ushr(V(acc).V4S(), V(q).V4S(), 31);
-							else
-							{
-								armAsm->Ushr(V(q).V4S(), V(q).V4S(), 31);
-								armAsm->Sli(V(acc).V4S(), V(q).V4S(), 2 * k);
-							}
-							armAsm->Ushr(V(t).V4S(), V(t).V4S(), 31);
-							armAsm->Sli(V(acc).V4S(), V(t).V4S(), 2 * k + 1);
-						}
-						Free(w);
-						Free(nw);
-						Free(ce);
-						Free(t);
-						Free(q);
-						Def(s.node, s.id, 0, acc);
-						break;
-					}
-					case SK::ClipU:
-					{
-						// (prev << 6 | bits) & 0xffffff; a twin from a zero start: its first is the bits
-						const Inst& in = p.fns[s.node]->insts[s.id];
-						const bool twin = s.var == 1;
-						const Ref prev = twin ? p.zArg.at({s.node, s.id}) : RefOf(p, s.node, in.args[0], 0);
-						bool tb;
-						const int b = Get(RefOf(p, s.node, in.args[1], 0), tb);
-						const int dst = Alloc();
-						armAsm->Mov(V(dst).V16B(), V(b).V16B());
-						if (tb)
-							Free(b);
-						if (prev.k != RK::Const)
-						{
-							bool tp;
-							const int pr = Get(prev, tp);
-							armAsm->Sli(V(dst).V4S(), V(pr).V4S(), 6);
-							armAsm->Bic(V(dst).V4S(), 0xff, 24);
-							if (tp)
-								Free(pr);
-						}
-						Def(s.node, s.id, twin ? 1 : 0, dst);
-						break;
-					}
-					case SK::FcGet:
-					{
-						const Inst& in = p.fns[s.node]->insts[s.id];
-						auto z = p.zArg.find({s.node, s.id});
-						bool t;
-						const int src = Get(z != p.zArg.end() ? z->second : RefOf(p, s.node, in.args[0], 0), t);
-						const int dst = Alloc();
-						armAsm->Shl(V(dst).V4S(), V(src).V4S(), 20);
-						armAsm->Ushr(V(dst).V4S(), V(dst).V4S(), 20);
-						if (t)
-							Free(src);
-						Def(s.node, s.id, 0, dst);
-						break;
-					}
 					case SK::MacF:
 					{
 						// mVUupdateFlags' MAC word (Lowerer::PackFlags): per field of the mask, the
@@ -3980,42 +2735,6 @@ namespace vuaot
 						for (int k = 0; k < 4; k++)
 							if (MaskLane(in.mask, k))
 								last = k;
-						auto sp = p.storePred.find({s.node, s.id});
-						if (sp != p.storePred.end())
-						{
-							// only the trips that run the node: none (most groups) skips at once
-							bool tp;
-							const int pr = Get(sp->second, tp);
-							const auto [rb, rs] = addrReg[{s.node, s.id}];
-							a64::Label none;
-							const int u = Alloc();
-							armAsm->Umaxv(S(u), V(pr).V4S());
-							armAsm->Fmov(a64::w16, S(u));
-							Free(u);
-							armAsm->Cbz(a64::w16, &none);
-							for (int k = 0; k < 4; k++)
-							{
-								if (!MaskLane(in.mask, k))
-									continue;
-								armAsm->Add(a64::x16, X(rb), k * 4);
-								for (int j = 0; j < 4; j++)
-								{
-									a64::Label skip;
-									armAsm->Mov(a64::w17, V(pr).V4S(), j);
-									armAsm->Cbz(a64::w17, &skip);
-									armAsm->St1(V(v).V4S(), j, a64::MemOperand(a64::x16));
-									armAsm->Bind(&skip);
-									if (j < 3)
-										armAsm->Add(a64::x16, a64::x16, X(rs));
-								}
-							}
-							armAsm->Bind(&none);
-							armAsm->Add(X(rb), X(rb), a64::Operand(X(rs), a64::LSL, 2));
-							if (tp)
-								Free(pr);
-							Free(v);
-							break;
-						}
 						for (int k = 0; k < 4; k++)
 						{
 							if (!MaskLane(in.mask, k))
@@ -4091,38 +2810,8 @@ namespace vuaot
 				return false;
 			}
 			freeDead(endAt + 1);
-			if (cycG >= 0)
-				armAsm->Add(V(cycT).V4S(), V(cycT).V4S(), V(cycG).V4S());
 			armAsm->Subs(wCount, wCount, 1);
 			armAsm->B(&loop, a64::ne);
-			const bool canAbort = p.abortPred.k != RK::None;
-			if (canAbort)
-				armAsm->Bind(&abortL); // (wCount: the groups not run, this one among them)
-			if (cycT >= 0)
-			{
-				const int u = Alloc();
-				armAsm->Addv(S(u), V(cycT).V4S());
-				armAsm->Fmov(a64::w16, S(u));
-				Free(u);
-				armAsm->Ldr(a64::w17, a64::MemOperand(xFlag, d.offCycles));
-				armAsm->Sub(a64::w17, a64::w17, a64::w16);
-				armAsm->Str(a64::w17, a64::MemOperand(xFlag, d.offCycles));
-			}
-			if (canAbort)
-			{
-				a64::Label whole;
-				armAsm->Cbz(wCount, &whole);
-				armAsm->Str(a64::q28, a64::MemOperand(xFlag, env_.offNeonBackup + 28 * 16));
-				armMoveAddressToReg(a64::x0, &d);
-				armAsm->Mov(a64::x1, xState);
-				armAsm->Mov(a64::x2, xFlag);
-				armAsm->Mov(a64::w3, wCount);
-				armEmitCall(reinterpret_cast<const void*>(&VuAotVecUndo));
-				armAsm->Ldr(a64::q28, a64::MemOperand(xFlag, env_.offNeonBackup + 28 * 16));
-				armAsm->Ldp(Q(kCMin), Q(kCMax), a64::MemOperand(xGlob, G(&mVUglob.minvals[0])));
-				armMoveAddressToReg(xSlots, p.slots);
-				armAsm->Bind(&whole);
-			}
 			const int body = static_cast<int>((armAsm->GetBuffer()->GetCursorOffset() - loop.GetLocation()) / 4);
 			if (std::getenv("PCSX2_VU_VECDUMP"))
 				std::fprintf(stderr, "[vec]  loop body %d insns, four scalar trips %d (invariants in registers %d)\n", body, maxBody_, invBudget_);
@@ -4159,82 +2848,34 @@ namespace vuaot
 		}
 	} // namespace vec
 
-	static vec::Plan* VecPlanRetry(const std::vector<VecTripNode>& g, const LowerEnv& env, std::string& why)
+	VecKernel* VecPlanLoop(const std::vector<const ir::Function*>& trip, const LowerEnv& env, std::string& why)
 	{
 		// VI a trip reads at its start and writes as a per-trip value: carried as lane variables,
-		// found by planning again (each round adds the ones it met; a negative entry: a VI found
-		// never written, so not carried after all). A node storing to a fixed address: abandoned.
-		std::set<int> carVI, banned, aborts;
+		// found by planning again (each round adds the ones it met)
+		// (a negative entry: a VI found never written, so not carried after all)
+		std::set<int> carVI, banned;
 		static const bool noCarVI = std::getenv("PCSX2_VU_VECNOCARVI") != nullptr;
-		static const bool noAbort = std::getenv("PCSX2_VU_VECNOABANDON") != nullptr;
-		// a test: nodes at this pc (hex) abandoned too (the scalar way must take their groups over)
-		static const int testPc = std::getenv("PCSX2_VU_VECTESTABANDON") ? static_cast<int>(std::strtol(std::getenv("PCSX2_VU_VECTESTABANDON"), nullptr, 16)) : -1;
-		if (testPc >= 0)
-			for (size_t n = 1; n < g.size(); n++)
-			{
-				u32 lo = 0xffffffffu;
-				for (const ir::Inst& in : g[n].fn->insts)
-					if (in.op != ir::Op::LiveIn && in.pc)
-						lo = std::min(lo, in.pc);
-				if (static_cast<int>(lo) == testPc)
-					aborts.insert(static_cast<int>(n));
-				if (std::getenv("PCSX2_VU_VECDUMP"))
-					std::fprintf(stderr, "[vec] test node %zu pc=%04x%s\n", n, lo, static_cast<int>(lo) == testPc ? " abandoned" : "");
-			}
-		for (int round = 0; round < 16; round++)
+		for (int round = 0; round < 12; round++)
 		{
 			std::set<int> needVI;
-			int abortWant = -1;
-			vec::Plan* p = vec::Build(g, env, why, carVI, needVI, aborts, abortWant);
-			if (p)
-				return p;
-			bool progress = false;
-			if (abortWant > 0 && !noAbort && !aborts.count(abortWant))
+			vec::Plan* p = vec::Build(trip, env, why, carVI, needVI);
+			if (p || noCarVI || needVI.empty())
+				return reinterpret_cast<VecKernel*>(p);
+			const std::set<int> before = carVI;
+			for (int r : needVI)
 			{
-				aborts.insert(abortWant);
-				progress = true;
-			}
-			if (!noCarVI)
-			{
-				const std::set<int> before = carVI;
-				for (int r : needVI)
+				if (r < 0)
 				{
-					if (r < 0)
-					{
-						carVI.erase(-r);
-						banned.insert(-r);
-					}
-					else if (!banned.count(r))
-						carVI.insert(r);
+					carVI.erase(-r);
+					banned.insert(-r);
 				}
-				progress |= carVI != before;
+				else if (!banned.count(r))
+					carVI.insert(r);
 			}
-			if (!progress)
+			if (carVI == before)
 				break;
 		}
 		return nullptr;
-	}
-
-	VecKernel* VecPlanLoop(const std::vector<const ir::Function*>& trip, const LowerEnv& env, std::string& why)
-	{
-		// a straight trip: each node's taken branch goes on, its fall leaves
-		std::vector<VecTripNode> g(trip.size());
-		for (size_t i = 0; i < trip.size(); i++)
-		{
-			g[i].fn = trip[i];
-			g[i].cond = true;
-			g[i].taken = i + 1 < trip.size() ? static_cast<int>(i + 1) : kVecBack;
-			g[i].fall = kVecExit;
-		}
-		vec::Plan* p = VecPlanRetry(g, env, why);
-		if (p)
-			p->desc->fixTake = -1; // the trip's cycles: VecSetBudget's
-		return reinterpret_cast<VecKernel*>(p);
-	}
-
-	VecKernel* VecPlanGraph(const std::vector<VecTripNode>& g, const LowerEnv& env, std::string& why)
-	{
-		return reinterpret_cast<VecKernel*>(VecPlanRetry(g, env, why));
 	}
 
 	void VecSetBudget(VecKernel* k, s32 tripTake, s32 maxNeed, s32 offCycles, u32 headPc)
