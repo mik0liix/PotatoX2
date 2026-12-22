@@ -539,6 +539,10 @@ struct microProgram
 	// mVUcacheProg can be skipped.
 	u64           writeGenAtAnchor;
 
+	// microVU::microMemWriteGen when every range last compared equal to live micro memory (mVUcmpProg);
+	// 0: unknown (new program, or its ranges re-cached since), compare everything.
+	u64           cmpGen;
+
 	// Count of mVU.prog.prog[] deque slots holding a (non-owning) pointer
 	// to this microProgram. Bumped on each push_front, decremented at eviction.
 	// The single owner is mVU.prog.contentMap[contentHash]; per-PC deques are
@@ -1001,6 +1005,10 @@ struct microVU
 	// whole-image drift hash when a write can actually have occurred since
 	// the program's identity was anchored.
 	u64 microMemWriteGen;
+	// microMemWriteGen of the last write to each 256-byte block of micro memory (mVUclear). A program
+	// compared equal at generation g (microProgram::cmpGen) still matches in every block written at or
+	// before g, so mVUcmpProg compares only the blocks written since (microVU::blkWriteGen).
+	u64 blkWriteGen[0x4000 / 256];
 
 	microProgManager               prog;
 	microProfiler                  profiler;

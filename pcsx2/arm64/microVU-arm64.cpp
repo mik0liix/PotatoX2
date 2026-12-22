@@ -1186,6 +1186,12 @@ void mVUreset(microVU& mVU, bool resetReserve, bool vu1Idle)
 {
 	EECycleRate::NoteVuReset(mVU.index);
 
+	// Micro memory may have been replaced without mVUclear (a loaded state): every block counts as written now,
+	// so no program skips a compare on the strength of an older one (mVUcmpProg, microProgram::cmpGen).
+	mVU.microMemWriteGen++;
+	for (u64& g : mVU.blkWriteGen)
+		g = mVU.microMemWriteGen;
+
 #ifdef mVUcacheTrace
 	mVUCacheTraceDump(mVU, "pre-reset");
 	++g_mVUCacheTrace[mVU.index & 1].reset_calls;
@@ -1423,6 +1429,12 @@ __fi void mVUclear(mV, u32 addr, u32 size)
 	// against their writeGenAtAnchor so mVUcacheProg knows whether the live
 	// image can still match their anchored contentHash (drift check).
 	mVU.microMemWriteGen++;
+	if (size)
+	{
+		const u32 last = std::min<u32>((addr + size - 1) >> 8, (mVU.microMemSize >> 8) - 1);
+		for (u32 b = std::min<u32>(addr >> 8, last); b <= last; b++)
+			mVU.blkWriteGen[b] = mVU.microMemWriteGen;
+	}
 
 	// Disarm the parked resume on ANY micro-mem write — same unconditional
 	// contract as the lpState zero below. A mid-run write to the running
@@ -1597,6 +1609,7 @@ static __ri void mVUcontentMapEvict(microVU& mVU, microProgram& prog)
 
 __ri void mVUcacheProg(microVU& mVU, microProgram& prog)
 {
+	prog.cmpGen = 0; // (the ranges change: compare them all next time)
 	if (!doWholeProgCompare)
 	{
 		auto cmpOffset = [&](void* x) { return (u8*)x + mVUrange.start; };
@@ -1703,12 +1716,56 @@ __fi bool mVUcmpProg(microVU& mVU, microProgram& prog)
 	}
 	else
 	{
+		// Only the blocks written since the last equal compare can differ (debug.armsx2.mvucmpall 1: every byte).
+		static const bool cmpAll = [] {
+			if (const char* e = std::getenv("DEBUG_ARMSX2_MVUCMPALL"))
+				return std::atoi(e) != 0;
+#ifdef __ANDROID__
+			char v[PROP_VALUE_MAX] = {};
+			if (__system_property_get("debug.armsx2.mvucmpall", v) > 0)
+				return std::atoi(v) != 0;
+#endif
+			return false;
+		}();
+		const u64 since = cmpAll ? 0 : prog.cmpGen;
 		for (const auto& range : *prog.ranges)
 		{
 #if defined(PCSX2_DEVBUILD) || defined(_DEBUG)
 			if ((range.start < 0) || (range.end < 0))
 				DevCon.Error("microVU%d: Negative Range![%d][%d]", mVU.index, range.start, range.end);
 #endif
+			if (since && range.start >= 0 && range.end > range.start && static_cast<u32>(range.end) <= mVU.microMemSize)
+			{
+				bool same = true;
+				for (u32 b = static_cast<u32>(range.start) >> 8; same && b <= (static_cast<u32>(range.end) - 1) >> 8; b++)
+				{
+					if (mVU.blkWriteGen[b] <= since)
+						continue;
+					const u32 lo = std::max<u32>(b << 8, range.start), hi = std::min<u32>((b + 1) << 8, range.end);
+					same = !memcmp((u8*)prog.data + lo, mVU.regs().Micro + lo, hi - lo);
+				}
+				if (same)
+				{
+					// DEBUG_ARMSX2_MVUCMPCHECK: every skip checked against the whole range, counted on stderr
+					static const bool check = std::getenv("DEBUG_ARMSX2_MVUCMPCHECK") != nullptr;
+					if (check) [[unlikely]]
+					{
+						static u64 skips = 0, wrong = 0, saved = 0, compared = 0;
+						skips++;
+						for (u32 b = static_cast<u32>(range.start) >> 8; b <= (static_cast<u32>(range.end) - 1) >> 8; b++)
+						{
+							const u32 lo = std::max<u32>(b << 8, range.start), hi = std::min<u32>((b + 1) << 8, range.end);
+							(mVU.blkWriteGen[b] <= since ? saved : compared) += hi - lo;
+						}
+						if (memcmp((u8*)prog.data + range.start, mVU.regs().Micro + range.start, range.end - range.start))
+							wrong++;
+						if ((skips & 4095) == 0 || wrong == 1)
+							std::fprintf(stderr, "MVUCMPCHECK skips=%llu wrong=%llu bytes_saved=%llu bytes_compared=%llu\n",
+								(unsigned long long)skips, (unsigned long long)wrong, (unsigned long long)saved, (unsigned long long)compared);
+					}
+					continue; // (equal: the rest of the range was equal at `since` and is unwritten)
+				}
+			}
 			auto cmpOffset = [&](void* x) { return (u8*)x + range.start; };
 
 			if (memcmp(cmpOffset(prog.data), cmpOffset(mVU.regs().Micro), (range.end - range.start)) &&
@@ -1719,6 +1776,7 @@ __fi bool mVUcmpProg(microVU& mVU, microProgram& prog)
 	mVU.prog.cleared = 0;
 	mVU.prog.cur = &prog;
 	mVU.prog.isSame = doWholeProgCompare ? 1 : -1;
+	prog.cmpGen = mVU.microMemWriteGen;
 	return true;
 }
 
