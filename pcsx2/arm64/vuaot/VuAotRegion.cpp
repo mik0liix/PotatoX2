@@ -214,6 +214,8 @@ namespace vuaot
 		{
 			int head = 0;
 			std::vector<int> cyc;
+			std::vector<int> dag;                  // a trip with branches: its nodes (forward order)
+			std::vector<std::vector<int>> dagSucc; // their successors (indices into dag)
 			VecKernel* k = nullptr;
 			std::unique_ptr<a64::Label> entry, kernel;
 		};
@@ -227,6 +229,9 @@ namespace vuaot
 			return nullptr;
 		}
 		void PlanVec();
+		std::vector<std::vector<char>> vdom_; // vdom_[u][d]: d dominates u (VecGraph)
+		bool VecGraph(int h, VecLoop& v, std::vector<VecTripNode>& g, s32& maxTake, s32& need);
+		bool VecEquiv(int a, int b, const std::set<int>& loop, std::map<u16, u16>& ren, std::set<std::pair<int, int>>& seen);
 
 		RegionTier& t_;
 		const MvuEmitEnv& env_;
@@ -1772,12 +1777,355 @@ namespace vuaot
 
 	void VecDumpNodeFn(const ir::Function& f, FILE* out);
 
+	// Two nodes at one pc running the same code, their variables but flag instances alike: `ren`
+	// collects a's flag instance -> b's. Successors pairwise the same, or alike again.
+	bool RegionBuilder::VecEquiv(int a, int b, const std::set<int>& loop, std::map<u16, u16>& ren, std::set<std::pair<int, int>>& seen)
+	{
+		const auto res = [&](int x) { return nodes_[x]->alias ? nodes_[x]->rep : x; };
+		a = res(a), b = res(b);
+		if (a == b || !seen.insert({a, b}).second)
+			return true;
+		const Node &na = *nodes_[a], &nb = *nodes_[b];
+		if (na.pc != nb.pc || na.br.endKind != nb.br.endKind || na.br.cycles != nb.br.cycles || na.paid != nb.paid || na.out != nb.out ||
+			na.map != nb.map)
+			return false;
+		const ir::Function &fa = na.fn, &fb = nb.fn;
+		if (fa.insts.size() != fb.insts.size() || fa.blocks.size() != fb.blocks.size())
+			return false;
+		const auto fam = [](u32 v) {
+			return (v >= ir::var::C(0) && v <= ir::var::C(3)) ? 1 : (v >= ir::var::M(0) && v <= ir::var::M(3)) ? 2 : (v >= ir::var::S(0) && v <= ir::var::S(3)) ? 3 : 0;
+		};
+		std::set<int> renamedFams;
+		for (size_t bi = 0; bi < fa.blocks.size(); bi++)
+			if (fa.blocks[bi].insts != fb.blocks[bi].insts || fa.blocks[bi].node != fb.blocks[bi].node || fa.blocks[bi].phis != fb.blocks[bi].phis)
+				return false;
+		for (size_t i = 0; i < fa.insts.size(); i++)
+		{
+			const ir::Inst &x = fa.insts[i], &y = fb.insts[i];
+			if (x.op != y.op || x.sub != y.sub || x.mask != y.mask || x.lane != y.lane || x.imm != y.imm || x.word != y.word || x.type != y.type ||
+				x.dead != y.dead || x.args.size() != y.args.size())
+				return false;
+			for (size_t k = 0; k < x.args.size(); k++)
+				if (x.args[k] != y.args[k])
+					return false;
+			if (x.var != y.var)
+			{
+				if (x.op != ir::Op::LiveIn || !fam(x.var) || fam(x.var) != fam(y.var))
+					return false;
+				renamedFams.insert(fam(x.var));
+			}
+			if (x.op == ir::Op::LiveIn && fam(x.var))
+			{
+				auto it = ren.find(static_cast<u16>(x.var));
+				if (it != ren.end() && it->second != y.var)
+					return false;
+				ren[static_cast<u16>(x.var)] = static_cast<u16>(y.var);
+			}
+		}
+		// a renamed family must be set whole at the node's end (no instance handed on unnamed)
+		for (size_t i = 0; i < fa.insts.size(); i++)
+			if (fa.insts[i].op == ir::Op::Leave)
+				for (int f : renamedFams)
+					for (u32 v = 0; v < ir::var::Count && v < fa.insts[i].args.size(); v++)
+						if (fam(v) == f && !fa.insts[i].args[v])
+							return false;
+		for (auto [ta, tb] : {std::make_pair(na.taken, nb.taken), std::make_pair(na.fall, nb.fall)})
+		{
+			const bool va = ta >= 0 && ta != 0x7fffffff, vb = tb >= 0 && tb != 0x7fffffff;
+			const bool inA = va && loop.count(res(ta)), inB = vb && loop.count(res(tb));
+			if (inA != inB)
+				return false;
+			if (inA && !VecEquiv(ta, tb, loop, ren, seen))
+				return false;
+		}
+		return true;
+	}
+
+	// The loop through head h as a trip with branches: the nodes that h reaches and that reach h
+	// again; links to h or to a copy of it (VecEquiv) end the trip.
+	bool RegionBuilder::VecGraph(int h, VecLoop& v, std::vector<VecTripNode>& g, s32& maxTake, s32& need)
+	{
+		const auto VecGraphNo = [&](int hh, int why) { static const bool dump = std::getenv("PCSX2_VU_VECDUMP") != nullptr; if (dump) std::fprintf(stderr, "[vec] graph no n%d pc=%04x why=%d\n", hh, nodes_[hh]->pc, why); return false; };
+		const auto res = [&](int x) { return nodes_[x]->alias ? nodes_[x]->rep : x; };
+		const auto valid = [&](int x) { return x >= 0 && x != 0x7fffffff; };
+		const Node& hn = *nodes_[h];
+		// dominators over the region (aliases as their representatives), once per region
+		const int NN = static_cast<int>(nodes_.size());
+		if (static_cast<int>(vdom_.size()) != NN)
+		{
+			std::vector<std::vector<int>> preds(NN);
+			for (int q = 0; q < NN; q++)
+				for (int t : {nodes_[q]->taken, nodes_[q]->fall})
+					if (valid(t) && res(t) != res(q))
+						preds[res(t)].push_back(res(q));
+			vdom_.assign(NN, std::vector<char>(NN, 1));
+			for (int q = 0; q < NN; q++)
+				if (res(q) == q && (q == res(0) || preds[q].empty()))
+				{
+					std::fill(vdom_[q].begin(), vdom_[q].end(), 0);
+					vdom_[q][q] = 1;
+				}
+			for (bool changed = true; changed;)
+			{
+				changed = false;
+				for (int q = 0; q < NN; q++)
+				{
+					if (res(q) != q || q == res(0) || preds[q].empty())
+						continue;
+					std::vector<char> d(NN, 1);
+					for (int pq : preds[q])
+						for (int x = 0; x < NN; x++)
+							d[x] &= vdom_[pq][x];
+					d[q] = 1;
+					if (d != vdom_[q])
+					{
+						vdom_[q] = d;
+						changed = true;
+					}
+				}
+			}
+		}
+		// the natural loop: nodes h dominates that reach a link back to h (or to a node at h's pc
+		// that h does not dominate: a copy of h, checked below)
+		const auto backTo = [&](int t) {
+			const int r = res(t);
+			return r == h || nodes_[r]->pc == hn.pc;
+		};
+		std::set<int> loop{h};
+		std::vector<int> work;
+		for (int q = 0; q < NN; q++)
+		{
+			if (res(q) != q || !vdom_[q][h] || nodes_[q]->map != hn.map)
+				continue;
+			for (int t : {nodes_[q]->taken, nodes_[q]->fall})
+				if (valid(t) && backTo(t) && loop.insert(q).second)
+					work.push_back(q);
+		}
+		{
+			std::vector<std::vector<int>> preds(NN);
+			for (int q = 0; q < NN; q++)
+				for (int t : {nodes_[q]->taken, nodes_[q]->fall})
+					if (valid(t))
+						preds[res(t)].push_back(res(q));
+			while (!work.empty())
+			{
+				const int u = work.back();
+				work.pop_back();
+				if (u == h)
+					continue;
+				for (int pq : preds[u])
+					if (vdom_[pq][h] && nodes_[pq]->map == hn.map && loop.insert(pq).second)
+					{
+						if (loop.size() > 40)
+							return VecGraphNo(h, 1);
+						work.push_back(pq);
+					}
+			}
+		}
+		// Copies of the same code (pipeline variants) leave the loop alike: a link that one copy takes
+		// out of the loop leaves from every copy at that pc (to a node at the same pc). Then only
+		// what h reaches inside, and what reaches h (or a node at h's pc) back, stays.
+		for (bool changed = true; changed;)
+		{
+			changed = false;
+			for (int u : std::vector<int>(loop.begin(), loop.end()))
+				for (int vv : loop)
+				{
+					if (vv == u || nodes_[vv]->pc != nodes_[u]->pc)
+						continue;
+					const int tu[2] = {nodes_[u]->taken, nodes_[u]->fall}, tv[2] = {nodes_[vv]->taken, nodes_[vv]->fall};
+					for (int k = 0; k < 2; k++)
+					{
+						if (!valid(tu[k]) || !loop.count(res(tu[k])) || res(tu[k]) == h)
+							continue;
+						const bool outV = !valid(tv[k]) || !loop.count(res(tv[k]));
+						if (outV && (!valid(tv[k]) || nodes_[res(tv[k])]->pc == nodes_[res(tu[k])]->pc))
+						{
+							loop.erase(res(tu[k]));
+							changed = true;
+						}
+					}
+				}
+			std::set<int> fw{h};
+			std::vector<int> st{h};
+			while (!st.empty())
+			{
+				const int u = st.back();
+				st.pop_back();
+				if (u != h && nodes_[u]->pc == hn.pc)
+					continue; // (a copy of h: the trip ends there)
+				for (int t : {nodes_[u]->taken, nodes_[u]->fall})
+					if (valid(t) && loop.count(res(t)) && fw.insert(res(t)).second)
+						st.push_back(res(t));
+			}
+			std::set<int> bk;
+			for (int u : loop)
+				if (u == h || nodes_[u]->pc == hn.pc)
+					bk.insert(u);
+			for (bool c2 = true; c2;)
+			{
+				c2 = false;
+				for (int u : loop)
+				{
+					if (bk.count(u))
+						continue;
+					for (int t : {nodes_[u]->taken, nodes_[u]->fall})
+						if (valid(t) && bk.count(res(t)))
+						{
+							bk.insert(u);
+							c2 = true;
+							break;
+						}
+				}
+			}
+			for (auto it = loop.begin(); it != loop.end();)
+				if (!fw.count(*it) || !bk.count(*it))
+				{
+					it = loop.erase(it);
+					changed = true;
+				}
+				else
+					++it;
+		}
+		if (loop.size() < 2)
+			return VecGraphNo(h, 2);
+		// an entry from outside (the kernel runs there)
+		bool outside = false;
+		for (size_t q = 0; q < nodes_.size() && !outside; q++)
+		{
+			const Node& n = *nodes_[q];
+			if (loop.count(res(static_cast<int>(q))) || n.map != hn.map)
+				continue;
+			outside = n.taken == h || n.fall == h;
+		}
+		if (!outside)
+			return VecGraphNo(h, 3);
+		// copies of the head
+		std::map<int, std::vector<std::pair<u16, u16>>> copies;
+		std::set<int> copyNodes;
+		for (int u : loop)
+			for (int t : {nodes_[u]->taken, nodes_[u]->fall})
+				if (valid(t) && res(t) != h && backTo(t))
+					copyNodes.insert(res(t));
+		for (int u : copyNodes)
+		{
+			std::map<u16, u16> ren;
+			std::set<std::pair<int, int>> seen;
+			if (!VecEquiv(u, h, loop, ren, seen))
+				return VecGraphNo(h, 4);
+			copies[u] = std::vector<std::pair<u16, u16>>(ren.begin(), ren.end());
+		}
+		std::vector<int> dagNodes;
+		for (int u : loop)
+			if (!copies.count(u) && (u == h || nodes_[u]->pc != hn.pc))
+				dagNodes.push_back(u);
+		// forward order (links back to h or its copies end the trip)
+		std::map<int, int> indeg;
+		for (int u : dagNodes)
+			indeg[u] = 0;
+		for (int u : dagNodes)
+			for (int t : {nodes_[u]->taken, nodes_[u]->fall})
+				if (valid(t) && indeg.count(res(t)) && res(t) != h)
+					indeg[res(t)]++;
+		std::vector<int> order;
+		std::vector<int> ready{h};
+		if (indeg[h] != 0)
+			return VecGraphNo(h, 5);
+		while (!ready.empty())
+		{
+			const int u = ready.back();
+			ready.pop_back();
+			order.push_back(u);
+			for (int t : {nodes_[u]->taken, nodes_[u]->fall})
+				if (valid(t) && indeg.count(res(t)) && res(t) != h && --indeg[res(t)] == 0)
+					ready.push_back(res(t));
+		}
+		if (order.size() != dagNodes.size() || order.size() > 32)
+			return VecGraphNo(h, 6);
+		std::map<int, int> idx;
+		for (size_t i = 0; i < order.size(); i++)
+			idx[order[i]] = static_cast<int>(i);
+		g.assign(order.size(), VecTripNode());
+		v.dagSucc.assign(order.size(), {});
+		need = 0;
+		for (size_t i = 0; i < order.size(); i++)
+		{
+			const Node& n = *nodes_[order[i]];
+			VecTripNode& t = g[i];
+			t.fn = &n.fn;
+			t.cond = n.br.endKind == BlockEnd::CondBranch;
+			t.weight = static_cast<s32>(n.br.cycles) + n.out - n.paid;
+			if (n.checkpoint)
+				need = std::max<s32>(need, static_cast<s32>(n.need));
+			const auto link = [&](int x, int& to, std::vector<std::pair<u16, u16>>& ren) -> bool {
+				if (!valid(x))
+				{
+					to = kVecExit;
+					return true;
+				}
+				const int r = res(x);
+				if (r == h)
+					to = kVecBack;
+				else if (copies.count(r))
+				{
+					to = kVecBack;
+					ren = copies[r];
+				}
+				else if (idx.count(r))
+				{
+					to = idx[r];
+					v.dagSucc[i].push_back(idx[r]);
+				}
+				else
+					to = kVecExit;
+				return true;
+			};
+			link(n.taken, t.taken, t.renTaken);
+			if (t.cond)
+				link(n.fall, t.fall, t.renFall);
+			else if (valid(n.fall))
+				return VecGraphNo(h, 7); // (a jump has one way)
+			if (n.br.endKind != BlockEnd::CondBranch && n.br.endKind != BlockEnd::Branch)
+				return VecGraphNo(h, 8);
+		}
+		// the longest way's cycles (the budget per trip)
+		std::vector<s32> best(order.size(), 0);
+		maxTake = 0;
+		for (size_t a = 0; a < order.size(); a++)
+		{
+			best[a] += g[a].weight;
+			maxTake = std::max(maxTake, best[a]);
+			for (int b : v.dagSucc[a])
+				best[b] = std::max(best[b], best[a]);
+		}
+		v.head = h;
+		v.dag = order;
+		for (size_t q = 0; q < nodes_.size(); q++)
+			if (loop.count(res(static_cast<int>(q))))
+				v.cyc.push_back(static_cast<int>(q)); // (links from these into the head are the loop's own)
+		return true;
+	}
+
 	void RegionBuilder::PlanVec()
 	{
 		static const bool on = !(vuOffBits() & 8388608);
 		static const bool dbg = std::getenv("PCSX2_VU_VECDUMP") != nullptr;
 		if (!on || acc_)
 			return;
+		if (const char* g = std::getenv("PCSX2_VU_VECGRAPH"))
+		{
+			// the region's node graph; the IR of nodes whose pc is in [lo, hi] ("lo-hi", hex)
+			unsigned lo = 0, hi = 0;
+			std::sscanf(g, "%x-%x", &lo, &hi);
+			for (size_t i = 0; i < nodes_.size(); i++)
+			{
+				const Node& n = *nodes_[i];
+				std::fprintf(stderr, "[vecg] n%zu pc=%04x taken=%d fall=%d end=%d map=%d alias=%d rep=%d cyc=%u chk=%d paid=%d out=%d need=%u code=%d\n", i, n.pc, n.taken,
+					n.fall, static_cast<int>(n.br.endKind), n.map, n.alias, n.rep, n.br.cycles, n.checkpoint, n.paid, n.out, n.need, n.codeInsns);
+				if (n.pc >= lo && n.pc <= hi && !n.alias)
+					VecDumpNodeFn(n.fn, stderr);
+			}
+		}
 		std::vector<std::vector<int>> seen;
 		for (size_t i = 0; i < nodes_.size(); i++)
 		{
@@ -1795,7 +2143,29 @@ namespace vuaot
 				j = nodes_[j]->taken;
 			}
 			if (!okc || j != static_cast<int>(i))
+			{
+				static const bool noGraph = std::getenv("PCSX2_VU_VECNOGRAPH") != nullptr;
+				if (noGraph)
+					continue;
+				VecLoop v;
+				std::vector<VecTripNode> g;
+				s32 maxTake = 0, gneed = 0;
+				if (!VecGraph(static_cast<int>(i), v, g, maxTake, gneed))
+					continue;
+				std::string why;
+				VecKernel* k = VecPlanGraph(g, le_, why);
+				if (dbg)
+					std::fprintf(stderr, "[vec] head n%zu pc=%04x graph=%zu nodes take<=%d need=%d: %s\n", i, h.pc, g.size(), maxTake, gneed,
+						k ? "planned" : why.c_str());
+				if (!k)
+					continue;
+				VecSetBudget(k, maxTake, gneed, env_.offCycles, h.pc);
+				v.k = k;
+				v.entry = std::make_unique<a64::Label>();
+				v.kernel = std::make_unique<a64::Label>();
+				vecs_.push_back(std::move(v));
 				continue;
+			}
 			// outside predecessors of the head (same map)
 			bool outside = false;
 			for (size_t q = 0; q < nodes_.size(); q++)
@@ -2020,15 +2390,32 @@ namespace vuaot
 				armAsm->Sub(W(kCyclesReg), W(kCyclesReg), np->paid);
 				armAsm->B(&np->head);
 			}
+		if (std::getenv("PCSX2_VU_VECDUMP"))
+			std::fprintf(stderr, "[vec] emitting %zu kernels\n", vecs_.size());
 		for (VecLoop& v : vecs_)
 		{
 			const Node& h = *nodes_[v.head];
+			if (std::getenv("PCSX2_VU_VECDUMP"))
+				std::fprintf(stderr, "[vec] emit n%d pc=%04x\n", v.head, h.pc);
 			armAsm->Bind(v.kernel.get());
 			std::string why;
 			// four scalar trips: the most a group may cost
 			int trip = 0;
-			for (int c : v.cyc)
-				trip += nodes_[nodes_[c]->alias ? nodes_[c]->rep : c]->codeInsns;
+			if (!v.dag.empty())
+			{
+				// a trip with branches: its longest way
+				std::vector<int> best(v.dag.size(), 0);
+				for (size_t a = 0; a < v.dag.size(); a++)
+				{
+					best[a] += nodes_[v.dag[a]]->codeInsns;
+					trip = std::max(trip, best[a]);
+					for (int b : v.dagSucc[a])
+						best[b] = std::max(best[b], best[a]);
+				}
+			}
+			else
+				for (int c : v.cyc)
+					trip += nodes_[nodes_[c]->alias ? nodes_[c]->rep : c]->codeInsns;
 			const bool ok = VecEmitKernel(v.k, le_, 4 * trip, why);
 			armAsm->Adr(a64::x8, &nodes_[v.head]->head);
 			armAsm->B(&loadAll[h.map]);

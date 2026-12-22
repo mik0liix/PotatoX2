@@ -172,6 +172,20 @@ namespace vuaot
 	// Loop vectorization across iterations (VuAotVec.inl, prototype).
 	struct VecKernel;
 	VecKernel* VecPlanLoop(const std::vector<const ir::Function*>& trip, const LowerEnv& env, std::string& why);
+	// A trip with branches: its nodes in an order where every link inside the trip goes forward,
+	// the head first. A successor: a node index, kVecBack (the next trip, at the head) or kVecExit
+	// (out of the loop). A link back into a copy of the head (the same code, flag instances in
+	// another order) names that copy's variables -> the head's (`ren`).
+	struct VecTripNode
+	{
+		const ir::Function* fn = nullptr;
+		int taken = -2, fall = -2;
+		bool cond = false;                          // ends in a conditional branch (else a jump to `taken`)
+		std::vector<std::pair<u16, u16>> renTaken, renFall;
+		s32 weight = 0;                             // cycles off the counter for running the node
+	};
+	constexpr int kVecBack = -1, kVecExit = -2;
+	VecKernel* VecPlanGraph(const std::vector<VecTripNode>& g, const LowerEnv& env, std::string& why);
 	void VecSetBudget(VecKernel* k, s32 tripTake, s32 maxNeed, s32 offCycles, u32 headPc);
 	bool VecEmitKernel(VecKernel* k, const LowerEnv& env, int maxBody, std::string& why);
 	// Inline, from the homes: branches to `reject` unless the budget and the loop's tests allow a
