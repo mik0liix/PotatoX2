@@ -82,6 +82,15 @@ add_subdirectory("${ARMSX2_ROOT}/common"   "${CMAKE_BINARY_DIR}/common")
 # raw linker flag, so a missing definition surfaces only as a compile error.
 add_subdirectory("${ARMSX2_ROOT}/3rdparty/libretro" "${CMAKE_BINARY_DIR}/3rdparty/libretro")
 add_subdirectory("${ARMSX2_ROOT}/pcsx2"    "${CMAKE_BINARY_DIR}/pcsx2")
+# Android Frame Pacing (Swappy): the static library and headers of androidx.games:games-frame-pacing 2.1.3, unpacked
+# from its AAR (prefab/modules/swappy_static) into ARMSX2_SWAPPY_DIR. Prefab itself refuses a static-STL app.
+set(ARMSX2_SWAPPY_DIR "C:/dev/deps/swappy-2.1.3" CACHE PATH "Unpacked Swappy (include/, lib/libswappy_static.a)")
+if(ANDROID_ABI STREQUAL "arm64-v8a" AND EXISTS "${ARMSX2_SWAPPY_DIR}/lib/libswappy_static.a")
+	target_include_directories(PCSX2_FLAGS INTERFACE "${ARMSX2_SWAPPY_DIR}/include")
+	target_compile_definitions(PCSX2_FLAGS INTERFACE ARMSX2_HAVE_SWAPPY=1)
+	target_link_libraries(PCSX2 PRIVATE "${ARMSX2_SWAPPY_DIR}/lib/libswappy_static.a")
+	message(STATUS "Swappy frame pacing: ON")
+endif()
 
 # Android-only 3rdparty: libadrenotools (custom Vulkan ICD loading for Adreno).
 # Provides the static `adrenotools` lib linked into emucore plus runtime hook

@@ -89,6 +89,8 @@ public class NativeApp {
 
 	/** Perf log text gathered since the last call (empty when none); appended to Documents/ARMSX2 by PerfLogWriter. */
 	public static native String takePerfLog();
+	// The activity the frame pacing library (Swappy) reads the display's refresh timing through.
+	public static native void setPacingActivity(Object activity);
 
 	/** The tweakable parameters a .slangp preset declares, as JSON, or null if it can't be
 	 *  read (no librashader in this build, or an unreadable preset). Pure file parsing — no

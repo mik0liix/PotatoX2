@@ -2744,6 +2744,7 @@ open class MainActivityRuntime : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         applyEdgeToEdge()
         super.onCreate(savedInstanceState)
+        runCatching { NativeApp.setPacingActivity(this) }
         com.armsx2.navigation.UiNavigator.drawerOpen.value = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             window.isStatusBarContrastEnforced = false

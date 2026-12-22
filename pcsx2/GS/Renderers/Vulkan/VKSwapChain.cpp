@@ -5,6 +5,7 @@
 #include "GS/Renderers/Vulkan/GSDeviceVK.h"
 #include "GS/Renderers/Vulkan/VKBuilders.h"
 #include "GS/Renderers/Vulkan/VKSwapChain.h"
+#include "GS/Renderers/Vulkan/VKPacing.h"
 #include "VMManager.h"
 
 #include "common/Assertions.h"
@@ -668,6 +669,13 @@ bool VKSwapChain::SelectPresentMode(VkSurfaceKHR surface, GSVSyncMode* vsync_mod
 	// Gated on the setting rather than GSLsfg::IsAvailable(), which cannot answer yet: the DLL
 	// path only reaches GSLsfg from the present path, which has not run when the swapchain is built.
 	// The user asking for frame generation is the intent worth honouring here.
+	// Frame pacing (VKPacing.h) presents FIFO: each finished frame is shown, none replaced unseen.
+	if (VKPacing::ForceFifo() && *vsync_mode != GSVSyncMode::FIFO)
+	{
+		Console.WriteLn("VK pacing: FIFO presentation for frame pacing.");
+		*vsync_mode = GSVSyncMode::FIFO;
+	}
+
 	if (GSConfig.LsfgEnabled && *vsync_mode != GSVSyncMode::FIFO)
 	{
 		WARNING_LOG("Frame generation is enabled; forcing FIFO presentation so interpolated "
@@ -749,6 +757,8 @@ bool VKSwapChain::SelectPresentMode(VkSurfaceKHR surface, GSVSyncMode* vsync_mod
 			value[1] = 0;
 			if (GSConfig.LsfgEnabled)
 				value[0] = '0'; // frame generation needs FIFO (above)
+			else if (VKPacing::ForceFifo())
+				value[0] = '2'; // frame pacing presents FIFO (above)
 		}
 		if (value[0] >= '1' && value[0] <= '3')
 		{
@@ -862,14 +872,15 @@ bool VKSwapChain::CreateSwapChain()
 	}
 
 #if defined(__ANDROID__)
-	// Bench switch: adb shell setprop debug.armsx2.vkimages <2-4> asks for that many images (still within the
+	// Bench switch: adb shell setprop debug.armsx2.vkimages <2-6> asks for that many images (still within the
 	// surface's limits). GSDeviceVK rebuilds the swap chain when the property changes.
 	{
 		// 3 by default (g_vk_auto_images); 0 = the app's own count.
 		char value[PROP_VALUE_MAX] = {};
 		if (__system_property_get("debug.armsx2.vkimages", value) <= 0)
-			value[0] = static_cast<char>('0' + g_vk_auto_images.load(std::memory_order_relaxed)), value[1] = 0;
-		if (value[0] >= '2' && value[0] <= '4')
+			value[0] = static_cast<char>('0' + (VKPacing::ForceFifo() ? VKPacing::kImages :
+				static_cast<u32>(g_vk_auto_images.load(std::memory_order_relaxed)))), value[1] = 0;
+		if (value[0] >= '2' && value[0] <= '6')
 			desired_image_count = static_cast<u32>(value[0] - '0');
 	}
 #endif
@@ -1010,6 +1021,7 @@ bool VKSwapChain::CreateSwapChain()
 	// Instead, pass null. This requires us to have freed the old image, which we already do with the swapchain maintenance extension.
 	if (GSDeviceVK::GetInstance()->IsDeviceAMD() && GSDeviceVK::GetInstance()->GetOptionalExtensions().vk_swapchain_maintenance1)
 	{
+		VKPacing::ChainDestroying(m_swap_chain);
 		vkDestroySwapchainKHR(GSDeviceVK::GetInstance()->GetDevice(), m_swap_chain, nullptr);
 		old_swap_chain = VK_NULL_HANDLE;
 	}
@@ -1087,7 +1099,11 @@ bool VKSwapChain::CreateSwapChain()
 	// Now destroy the old swap chain, since it's been recreated.
 	// We can do this immediately since all work should have been completed before calling resize.
 	if (old_swap_chain != VK_NULL_HANDLE)
+	{
+		VKPacing::ChainDestroying(old_swap_chain);
 		vkDestroySwapchainKHR(GSDeviceVK::GetInstance()->GetDevice(), old_swap_chain, nullptr);
+	}
+	VKPacing::ChainCreated(GSDeviceVK::GetInstance()->GetPhysicalDevice(), m_swap_chain, m_window_info.window_handle);
 
 	m_window_info.surface_width = std::max(1u, size.width);
 	m_window_info.surface_height = std::max(1u, size.height);
@@ -1190,6 +1206,7 @@ void VKSwapChain::DestroySwapChain()
 	if (m_swap_chain == VK_NULL_HANDLE)
 		return;
 
+	VKPacing::ChainDestroying(m_swap_chain);
 	vkDestroySwapchainKHR(GSDeviceVK::GetInstance()->GetDevice(), m_swap_chain, nullptr);
 	m_swap_chain = VK_NULL_HANDLE;
 	m_window_info.surface_width = 0;

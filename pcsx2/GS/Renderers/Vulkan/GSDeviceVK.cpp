@@ -16,6 +16,7 @@
 #include "GS/Renderers/Vulkan/VKRecLink.h"
 #include "GS/Renderers/Vulkan/VKShaderCache.h"
 #include "GS/Renderers/Vulkan/VKSwapChain.h"
+#include "GS/Renderers/Vulkan/VKPacing.h"
 #include "GS/Renderers/Vulkan/VKLibretro.h"
 #include "GS/Renderers/Common/GSHeadlessPresent.h"
 
@@ -620,6 +621,10 @@ bool GSDeviceVK::SelectDeviceExtensions(ExtensionList* extension_list)
 	// VK_EXT_descriptor_indexing: the run program's per-row textures (GSRunEmitterVK.h). Its features are probed in
 	// CreateDevice; without them the run program stays off and the extension is enabled but unused.
 	m_optional_extensions.vk_ext_descriptor_indexing = SupportsExtension(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME, false);
+	// VK_GOOGLE_display_timing: frame pacing (VKPacing.h) gives each present a target refresh with it.
+	VKPacing::NoteDeviceExtensions(m_physical_device, available_extension_list.data(), extension_count);
+	if (VKPacing::ForceFifo())
+		SupportsExtension(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME, false);
 
 	if (m_optional_extensions.vk_swapchain_maintenance1)
 	{
@@ -1111,6 +1116,8 @@ bool GSDeviceVK::CreateDevice(VkSurfaceKHR surface, bool enable_validation_layer
 	vkGetDeviceQueue(m_device, m_graphics_queue_family_index, 0, &m_graphics_queue);
 	if (m_window_system.type != WindowInfo::Type::Surfaceless)
 		vkGetDeviceQueue(m_device, m_present_queue_family_index, 0, &m_present_queue);
+	if (m_present_queue != VK_NULL_HANDLE)
+		VKPacing::DeviceCreated(m_instance, m_device, m_present_queue, m_present_queue_family_index);
 	m_spinning_supported = m_spin_queue_family_index != queue_family_count &&
 	                       queue_family_properties[m_graphics_queue_family_index].timestampValidBits > 0 &&
 	                       m_device_properties.limits.timestampPeriod > 0;
@@ -1942,6 +1949,9 @@ static void BenchRpTraceRead(const char* what, const GSTexture* src, const GSTex
 bool GSDeviceVK::UsePresentThread()
 {
 #if defined(__ANDROID__)
+	// Frame pacing (VKPacing.h) holds a present until its refresh: not on the GS thread.
+	if (VKPacing::Active() && !GSLsfg::IsActive())
+		return true;
 	// Bench switch: adb shell setprop debug.armsx2.vkpresent 1 (always) or 0 (never); empty is the automatic
 	// choice. Looked at every 30 presents.
 	if (m_present_thread_poll-- == 0)
@@ -2125,7 +2135,7 @@ void GSDeviceVK::PresentThreadMain()
 			VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1, &job.wait, 1, &job.handle, &job.image, nullptr};
 		const bool stats = VKSwapChain::IsPresentStatsEnabled();
 		const Common::Timer::Value t_present_start = Common::Timer::GetCurrentValue();
-		const VkResult res = vkQueuePresentKHR(m_present_queue, &present_info);
+		const VkResult res = VKPacing::Present(m_present_queue, &present_info);
 		// Where the driver holds the present until the GPU finishes (Mali-G52), this is how far the GPU trails
 		// the GS thread's submit: the nearest thing to a GPU frame time on a driver with no timestamps.
 		g_bench_present_thread_ns.fetch_add(static_cast<u64>(
@@ -2596,7 +2606,7 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 		const bool stats = VKSwapChain::IsPresentStatsEnabled();
 		const Common::Timer::Value t_present_start = stats ? Common::Timer::GetCurrentValue() : 0;
 		const Common::Timer::Value t_bench_start = Common::Timer::GetCurrentValue();
-		res = vkQueuePresentKHR(m_present_queue, &present_info);
+		res = VKPacing::Present(m_present_queue, &present_info);
 		const u64 present_ns = static_cast<u64>(
 			Common::Timer::ConvertValueToNanoseconds(Common::Timer::GetCurrentValue() - t_bench_start));
 		g_bench_gs_present_wait_ns.fetch_add(present_ns, std::memory_order_relaxed);

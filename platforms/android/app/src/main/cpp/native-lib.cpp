@@ -245,6 +245,18 @@ Java_kr_co_iefriends_pcsx2_NativeApp_dumpPgoProfile(JNIEnv*, jclass) {
 #endif
 }
 
+// The activity Swappy (Android Frame Pacing) reads display timing through; GSDeviceVK takes it with GetPacingActivity.
+static jobject s_pacing_activity = nullptr;
+extern "C"
+JNIEXPORT void JNICALL
+Java_kr_co_iefriends_pcsx2_NativeApp_setPacingActivity(JNIEnv* env, jclass, jobject activity) {
+    if (s_pacing_activity)
+        env->DeleteGlobalRef(s_pacing_activity);
+    s_pacing_activity = activity ? env->NewGlobalRef(activity) : nullptr;
+}
+JavaVM* ArmsxGetJavaVM() { return s_jvm; }
+jobject ArmsxGetPacingActivity() { return s_pacing_activity; }
+
 // Perf log text gathered since the last call (PerformanceMetrics::TakePerfFileText), for the app to append to
 // a file in Documents. Empty when no game has run since the last call.
 extern "C"
