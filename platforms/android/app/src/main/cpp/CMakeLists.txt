@@ -88,7 +88,7 @@ set(ARMSX2_SWAPPY_DIR "C:/dev/deps/swappy-2.1.3" CACHE PATH "Unpacked Swappy (in
 if(ANDROID_ABI STREQUAL "arm64-v8a" AND EXISTS "${ARMSX2_SWAPPY_DIR}/lib/libswappy_static.a")
 	target_include_directories(PCSX2_FLAGS INTERFACE "${ARMSX2_SWAPPY_DIR}/include")
 	target_compile_definitions(PCSX2_FLAGS INTERFACE ARMSX2_HAVE_SWAPPY=1)
-	target_link_libraries(PCSX2 PRIVATE "${ARMSX2_SWAPPY_DIR}/lib/libswappy_static.a")
+	set(ARMSX2_SWAPPY_LIB "${ARMSX2_SWAPPY_DIR}/lib/libswappy_static.a") # linked into emucore below, not the tools
 	message(STATUS "Swappy frame pacing: ON")
 endif()
 
@@ -439,6 +439,16 @@ if(ARMSX2_HAVE_DISCORD)
 	set_target_properties(armsx2_discord PROPERTIES OUTPUT_NAME "armsx2_discord")
 endif()
 
+if(ARMSX2_SWAPPY_LIB)
+	target_link_libraries(emucore PRIVATE "${ARMSX2_SWAPPY_LIB}")
+	# VKPacing.h refers to Swappy weakly (for the tools); a weak reference pulls nothing from an archive, so name
+	# what it uses here.
+	foreach(_sw SwappyVk_destroySwapchain SwappyVk_initAndGetRefreshCycleDuration SwappyVk_setWindow
+		SwappyVk_setAutoSwapInterval SwappyVk_setSwapIntervalNS SwappyVk_setFunctionProvider SwappyVk_setQueueFamilyIndex
+		SwappyVk_queuePresent)
+		target_link_options(emucore PRIVATE "-Wl,-u,${_sw}")
+	endforeach()
+endif()
 target_link_libraries(emucore PRIVATE
 	PCSX2
 	PCSX2_FLAGS

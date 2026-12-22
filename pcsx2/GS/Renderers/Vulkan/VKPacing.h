@@ -19,6 +19,15 @@
 #include <jni.h>
 #include <sys/system_properties.h>
 #include <swappy/swappyVk.h>
+// Weak: the app links Swappy (emucore); tools that link the core without it (eerunner) see null and pace nothing.
+#pragma weak SwappyVk_destroySwapchain
+#pragma weak SwappyVk_initAndGetRefreshCycleDuration
+#pragma weak SwappyVk_setWindow
+#pragma weak SwappyVk_setAutoSwapInterval
+#pragma weak SwappyVk_setSwapIntervalNS
+#pragma weak SwappyVk_setFunctionProvider
+#pragma weak SwappyVk_setQueueFamilyIndex
+#pragma weak SwappyVk_queuePresent
 #include "common/Console.h"
 #include <cstdlib>
 #include <cstring>
@@ -43,7 +52,7 @@ namespace VKPacing
 			__system_property_get("debug.armsx2.swappy", v);
 			return std::strcmp(v, "0") != 0;
 		}();
-		return on && ArmsxGetPacingActivity && ArmsxGetJavaVM && ArmsxGetPacingActivity() != nullptr;
+		return on && SwappyVk_queuePresent && ArmsxGetPacingActivity && ArmsxGetJavaVM && ArmsxGetPacingActivity() != nullptr;
 	}
 
 	inline void* GetProc(const char* name)

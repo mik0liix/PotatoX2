@@ -542,6 +542,9 @@ struct microProgram
 	// microVU::microMemWriteGen when every range last compared equal to live micro memory (mVUcmpProg);
 	// 0: unknown (new program, or its ranges re-cached since), compare everything.
 	u64           cmpGen;
+	// microVU::blkId of each block when this program last compared equal over it (0: none), valid in blkIdEpochSeen.
+	u32           blkIdSeen[0x4000 / 256];
+	u32           blkIdEpochSeen;
 
 	// Count of mVU.prog.prog[] deque slots holding a (non-owning) pointer
 	// to this microProgram. Bumped on each push_front, decremented at eviction.
@@ -1009,6 +1012,16 @@ struct microVU
 	// compared equal at generation g (microProgram::cmpGen) still matches in every block written at or
 	// before g, so mVUcmpProg compares only the blocks written since (microVU::blkWriteGen).
 	u64 blkWriteGen[0x4000 / 256];
+	// The content id of each 256-byte block (mVUblkId): equal ids, equal bytes. Taken again once the block is written
+	// (blkIdGen != blkWriteGen); ids are numbered per content, every new content checked byte for byte against the
+	// ones with its hash, so an id match is exact. A program keeps the ids of the blocks it last compared equal with
+	// (microProgram::blkIdSeen), and a block whose id it has seen needs no memcmp (mVUcmpProg).
+	u32 blkId[0x4000 / 256];
+	u64 blkIdGen[0x4000 / 256];
+	u32 blkIdEpoch; // a new epoch makes every program's blkIdSeen stale (the content table was emptied)
+	struct BlkContent { u64 key; u32 id; u8 bytes[256]; };
+	std::unordered_multimap<u64, u32> blkContentIndex; // hash -> index in blkContents
+	std::vector<BlkContent> blkContents;
 
 	microProgManager               prog;
 	microProfiler                  profiler;

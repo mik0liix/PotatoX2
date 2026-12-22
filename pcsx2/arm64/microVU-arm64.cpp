@@ -1423,12 +1423,42 @@ static __fi void mVUquickInstall(microVU& mVU, u32 slot, microProgram* prog)
 }
 
 // Clears Block Data in specified range
+// DEBUG_ARMSX2_MVUBLKID=0 / debug.armsx2.mvublkid 0: no block content ids in mVUcmpProg (bytes compared as before).
+static const bool g_mvuBlkIdOff = [] {
+	if (const char* e = std::getenv("DEBUG_ARMSX2_MVUBLKID"))
+		return std::strcmp(e, "0") == 0;
+#ifdef __ANDROID__
+	char v[PROP_VALUE_MAX] = {};
+	return __system_property_get("debug.armsx2.mvublkid", v) > 0 && v[0] == '0';
+#else
+	return false;
+#endif
+}();
+
+// DEBUG_ARMSX2_MVUSTAT: program search counts on stderr (searches, deque steps, compares, bytes, clears).
+struct MvuStat { u64 search, quick, walk, hitPos0, hitLater, miss, cmp, cmpFail, bytes, clears, clearBytes; };
+static MvuStat s_mvuStat{};
+static const bool s_mvuStatOn = std::getenv("DEBUG_ARMSX2_MVUSTAT") != nullptr;
+static void mVUstatPrint()
+{
+	const MvuStat& t = s_mvuStat;
+	std::fprintf(stderr, "MVUSTAT search=%llu quick=%llu walk=%llu hit0=%llu hitN=%llu miss=%llu cmp=%llu cmpFail=%llu bytes=%llu clears=%llu clearBytes=%llu\n",
+		(unsigned long long)t.search, (unsigned long long)t.quick, (unsigned long long)t.walk, (unsigned long long)t.hitPos0,
+		(unsigned long long)t.hitLater, (unsigned long long)t.miss, (unsigned long long)t.cmp, (unsigned long long)t.cmpFail,
+		(unsigned long long)t.bytes, (unsigned long long)t.clears, (unsigned long long)t.clearBytes);
+}
+
 __fi void mVUclear(mV, u32 addr, u32 size)
 {
 	// Every micro-mem write advances the generation; programs compare it
 	// against their writeGenAtAnchor so mVUcacheProg knows whether the live
 	// image can still match their anchored contentHash (drift check).
 	mVU.microMemWriteGen++;
+	if (s_mvuStatOn) [[unlikely]]
+	{
+		s_mvuStat.clears++;
+		s_mvuStat.clearBytes += size;
+	}
 	if (size)
 	{
 		const u32 last = std::min<u32>((addr + size - 1) >> 8, (mVU.microMemSize >> 8) - 1);
@@ -1610,6 +1640,8 @@ static __ri void mVUcontentMapEvict(microVU& mVU, microProgram& prog)
 __ri void mVUcacheProg(microVU& mVU, microProgram& prog)
 {
 	prog.cmpGen = 0; // (the ranges change: compare them all next time)
+	std::memset(prog.blkIdSeen, 0, sizeof(prog.blkIdSeen)); // (and their bytes: no block id holds)
+	prog.blkIdEpochSeen = mVU.blkIdEpoch;
 	if (!doWholeProgCompare)
 	{
 		auto cmpOffset = [&](void* x) { return (u8*)x + mVUrange.start; };
@@ -1707,8 +1739,53 @@ static bool mVUcmpKeptRange(microVU& mVU, microProgram& prog, const microRange& 
 	return true;
 }
 
+static __fi void MvuBlkContentFill(microVU::BlkContent& c, u64 key, u32 id, const u8* bytes)
+{
+	c.key = key;
+	c.id = id;
+	std::memcpy(c.bytes, bytes, 256);
+}
+
+// The content id of 256-byte block b of micro memory (microVU::blkId), taken again after a write.
+static u32 mVUblkId(microVU& mVU, u32 b)
+{
+	if (mVU.blkIdGen[b] == mVU.blkWriteGen[b] && mVU.blkId[b])
+		return mVU.blkId[b];
+	const u8* const live = mVU.regs().Micro + (b << 8);
+	const u64 key = XXH3_64bits(live, 256);
+	u32 id = 0;
+	const auto [first, last] = mVU.blkContentIndex.equal_range(key);
+	for (auto it = first; it != last; ++it)
+	{
+		if (!std::memcmp(mVU.blkContents[it->second].bytes, live, 256))
+		{
+			id = mVU.blkContents[it->second].id;
+			break;
+		}
+	}
+	if (!id)
+	{
+		if (mVU.blkContents.size() >= 16384) // 4 MiB of contents: start a new epoch
+		{
+			mVU.blkContents.clear();
+			mVU.blkContentIndex.clear();
+			mVU.blkIdEpoch++;
+			std::memset(mVU.blkId, 0, sizeof(mVU.blkId));
+		}
+		mVU.blkContents.emplace_back();
+		MvuBlkContentFill(mVU.blkContents.back(), key, static_cast<u32>(mVU.blkContents.size()), live);
+		mVU.blkContentIndex.emplace(key, static_cast<u32>(mVU.blkContents.size() - 1));
+		id = static_cast<u32>(mVU.blkContents.size());
+	}
+	mVU.blkId[b] = id;
+	mVU.blkIdGen[b] = mVU.blkWriteGen[b];
+	return id;
+}
+
 __fi bool mVUcmpProg(microVU& mVU, microProgram& prog)
 {
+	if (s_mvuStatOn) [[unlikely]]
+		s_mvuStat.cmp++;
 	if (doWholeProgCompare)
 	{
 		if (memcmp((u8*)prog.data, mVU.regs().Micro, mVU.microMemSize))
@@ -1728,6 +1805,15 @@ __fi bool mVUcmpProg(microVU& mVU, microProgram& prog)
 			return false;
 		}();
 		const u64 since = cmpAll ? 0 : prog.cmpGen;
+		// Block ids compared equal in this call, kept only if the whole program compares equal: a block can hold
+		// parts of two ranges, and the first part's match says nothing of the second's.
+		u32 newIds[0x4000 / 256][2];
+		u32 nNew = 0;
+		if (prog.blkIdEpochSeen != mVU.blkIdEpoch) // ids of an emptied content table: none holds
+		{
+			std::memset(prog.blkIdSeen, 0, sizeof(prog.blkIdSeen));
+			prog.blkIdEpochSeen = mVU.blkIdEpoch;
+		}
 		for (const auto& range : *prog.ranges)
 		{
 #if defined(PCSX2_DEVBUILD) || defined(_DEBUG)
@@ -1737,12 +1823,20 @@ __fi bool mVUcmpProg(microVU& mVU, microProgram& prog)
 			if (since && range.start >= 0 && range.end > range.start && static_cast<u32>(range.end) <= mVU.microMemSize)
 			{
 				bool same = true;
+				// (not with kept bits: mVUcmpKeptRange rewrites prog.data from live, which the seen ids do not follow)
+				const bool ids = !g_mvuBlkIdOff && !prog.keptBits;
 				for (u32 b = static_cast<u32>(range.start) >> 8; same && b <= (static_cast<u32>(range.end) - 1) >> 8; b++)
 				{
 					if (mVU.blkWriteGen[b] <= since)
 						continue;
+					// A block content this program has compared equal over before: equal again (exact, mVUblkId).
+					const u32 id = ids ? mVUblkId(mVU, b) : 0;
+					if (id && prog.blkIdSeen[b] == id)
+						continue;
 					const u32 lo = std::max<u32>(b << 8, range.start), hi = std::min<u32>((b + 1) << 8, range.end);
 					same = !memcmp((u8*)prog.data + lo, mVU.regs().Micro + lo, hi - lo);
+					if (same && id && nNew < 0x4000 / 256)
+						newIds[nNew][0] = b, newIds[nNew][1] = id, nNew++;
 				}
 				if (same)
 				{
@@ -1767,11 +1861,19 @@ __fi bool mVUcmpProg(microVU& mVU, microProgram& prog)
 				}
 			}
 			auto cmpOffset = [&](void* x) { return (u8*)x + range.start; };
+			if (s_mvuStatOn) [[unlikely]]
+				s_mvuStat.bytes += range.end - range.start;
 
 			if (memcmp(cmpOffset(prog.data), cmpOffset(mVU.regs().Micro), (range.end - range.start)) &&
 				(!prog.keptBits || !mVUcmpKeptRange(mVU, prog, range)))
+			{
+				if (s_mvuStatOn) [[unlikely]]
+					s_mvuStat.cmpFail++;
 				return false;
+			}
 		}
+		for (u32 i = 0; i < nNew; i++)
+			prog.blkIdSeen[newIds[i][0]] = newIds[i][1];
 	}
 	mVU.prog.cleared = 0;
 	mVU.prog.cur = &prog;
@@ -1788,6 +1890,13 @@ _mVUt __fi void* mVUsearchProg(u32 startPC, uptr pState)
 	microProgramQuick& quick = mVU.prog.quick[slot];
 	microProgramList*  list  = mVU.prog.prog [slot];
 
+	if (s_mvuStatOn) [[unlikely]]
+	{
+		if ((++s_mvuStat.search & 8191) == 0)
+			mVUstatPrint();
+		if (quick.prog)
+			s_mvuStat.quick++;
+	}
 	if (!quick.prog)
 	{
 		// Per-PC deque walk first. mVUcmpProg's range compare is the same
@@ -1805,9 +1914,13 @@ _mVUt __fi void* mVUsearchProg(u32 startPC, uptr pState)
 			++walkIters;
 #endif
 			bool b = mVUcmpProg(mVU, *it[0]);
+			if (s_mvuStatOn) [[unlikely]]
+				s_mvuStat.walk++;
 
 			if (b)
 			{
+				if (s_mvuStatOn) [[unlikely]]
+					(it == list->begin() ? s_mvuStat.hitPos0 : s_mvuStat.hitLater)++;
 #ifdef mVUcacheTrace
 				mVUCacheTraceObserveWalk(mVU.index, walkIters, /*matched=*/true, /*matchPos=*/walkIters - 1);
 #endif
@@ -1828,6 +1941,8 @@ _mVUt __fi void* mVUsearchProg(u32 startPC, uptr pState)
 #ifdef mVUcacheTrace
 		mVUCacheTraceObserveWalk(mVU.index, walkIters, /*matched=*/false, /*matchPos=*/0);
 #endif
+		if (s_mvuStatOn) [[unlikely]]
+			s_mvuStat.miss++;
 		// Deque miss — only now pay the whole-microMem hash. It keys the
 		// cross-PC contentMap (identical microMem dispatched from a different
 		// startPC shares one compiled program instead of recompiling) and the
