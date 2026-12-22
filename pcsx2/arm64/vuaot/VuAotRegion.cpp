@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <bitset>
 #include <cstring>
+#include <set>
 #include <unordered_map>
 
 namespace vuaot
@@ -2042,7 +2043,20 @@ namespace vuaot
 			else
 				armAsm->B(&nodes_[v.head]->head);
 			if (std::getenv("PCSX2_VU_VECDUMP"))
-				std::fprintf(stderr, "[vec] kernel at pc=%04x: %s\n", h.pc, ok ? "emitted" : why.c_str());
+			{
+				const HomeMap& hm = maps_[h.map];
+				int ng = 0, nc = 0;
+				std::set<int> vr;
+				for (u32 x = 0; x < ir::var::Count; x++)
+					if (hm.home[x].kind == HomeKind::VReg)
+						vr.insert(hm.home[x].reg);
+					else if (hm.home[x].kind == HomeKind::GReg)
+						ng++;
+				const int nv = static_cast<int>(vr.size());
+				for (u32 r = 1; r <= 32; r++)
+					nc += (hm.clampHome[r] >= 0) + (hm.clampSlot[r] >= 0);
+				std::fprintf(stderr, "[vec] kernel at pc=%04x: %s (homes: %d vector, %d general, %d clamped copies)\n", h.pc, ok ? "emitted" : why.c_str(), nv, ng, nc);
+			}
 		}
 		for (PaidExit& p : paidExits_)
 		{
