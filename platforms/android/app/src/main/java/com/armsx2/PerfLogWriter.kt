@@ -35,11 +35,19 @@ object PerfLogWriter {
 		var sink: Sink? = null
 		while (true) {
 			runCatching { Thread.sleep(2000) }
-			val text = runCatching { kr.co.iefriends.pcsx2.NativeApp.takePerfLog() }.getOrNull()
+			val r = runCatching { kr.co.iefriends.pcsx2.NativeApp.takePerfLog() }
+			r.exceptionOrNull()?.let { android.util.Log.w("PerfLogWriter", "takePerfLog failed", it) }
+			val text = r.getOrNull()
 			if (text.isNullOrEmpty()) continue
 			runCatching {
-				val s = sink ?: open(context)?.also { sink = it } ?: return@runCatching
+				val s = sink ?: open(context)?.also { sink = it } ?: run {
+					android.util.Log.w("PerfLogWriter", "could not open the log file")
+					return@runCatching
+				}
 				s.append(text)
+			}.exceptionOrNull()?.let {
+				android.util.Log.w("PerfLogWriter", "append failed", it)
+				sink = null // (opened again next time)
 			}
 		}
 	}
