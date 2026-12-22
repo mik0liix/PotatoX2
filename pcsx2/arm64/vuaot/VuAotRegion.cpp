@@ -11,6 +11,7 @@
 #include "arm64/AsmHelpers.h"
 #include "arm64/microVU_Misc-arm64.h"
 #include "arm64/VuOff-arm64.h"
+#include "common/Perf.h"
 #include "vixl/aarch64/disasm-aarch64.h"
 
 #include <algorithm>
@@ -237,6 +238,7 @@ namespace vuaot
 		bool hasMem_ = false;
 		// The homes did not fit some node: this region's maps use at most 14 / 6 homes.
 		int narrow_ = 0; // 0: the tier's home caps, 1: at most 16 / 8, 2: 14 / 6
+		const u8* vecStart_ = nullptr; // Emit(): where the NEON kernels start (the perf map names the two parts)
 
 		ir::BuildOptions BuildOpts() const
 		{
@@ -2019,6 +2021,7 @@ namespace vuaot
 				armAsm->Sub(W(kCyclesReg), W(kCyclesReg), np->paid);
 				armAsm->B(&np->head);
 			}
+		vecStart_ = armGetCurrentCodePointer();
 		for (VecLoop& v : vecs_)
 		{
 			const Node& h = *nodes_[v.head];
@@ -2406,7 +2409,20 @@ namespace vuaot
 		}
 		const u8* start = armGetCurrentCodePointer();
 		const u8* end = nullptr;
+		vecStart_ = nullptr;
 		Emit(end);
+		{
+			// the perf map (debug.armsx2.perfmap): the region's scalar code, then its NEON kernels and stubs
+			char sym[48];
+			const u8* mid = (vecStart_ && vecStart_ >= start && vecStart_ <= end) ? vecStart_ : end;
+			std::snprintf(sym, sizeof(sym), "vuaot.region pc%04x", env_.rootPC);
+			Perf::vu1.Register(start, static_cast<size_t>(mid - start), sym);
+			if (end > mid)
+			{
+				std::snprintf(sym, sizeof(sym), "vuaot.vec pc%04x", env_.rootPC);
+				Perf::vu1.Register(mid, static_cast<size_t>(end - mid), sym);
+			}
+		}
 		pxAssertRel(start == env_.blockEntry(env_.rootBlock), "vu-aot region: the root entry is not where microVU expects it");
 		for (size_t i = 1; i < nodes_.size(); i++)
 			env_.setBlockEntry(nodes_[i]->blk, nodes_[i]->entry);
