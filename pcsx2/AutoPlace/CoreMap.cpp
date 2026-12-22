@@ -133,6 +133,22 @@ namespace CoreMap
 			for (const Core& c : cores)
 				f += fmt::format(" {}:{}:{}", c.id, c.sysfs_capacity, c.max_khz);
 #if defined(__linux__)
+			// the cores online: a map measured with some cores switched off (a power or thermal service,
+			// hotplug) says nothing about them, so it is kept for that same set only
+			if (std::FILE* fo = std::fopen("/sys/devices/system/cpu/online", "r"))
+			{
+				char on[64] = {};
+				if (std::fgets(on, sizeof(on), fo))
+				{
+					std::string o(on);
+					while (!o.empty() && (o.back() == '\n' || o.back() == '\r'))
+						o.pop_back();
+					f += " on=" + o;
+				}
+				std::fclose(fo);
+			}
+#endif
+#if defined(__linux__)
 			utsname u;
 			if (uname(&u) == 0)
 				f += fmt::format(" rel={}", u.release);
@@ -210,7 +226,11 @@ namespace CoreMap
 				for (u32 i = 0; i < m.cores.size(); i++)
 					m.cores[i].speed = static_cast<u32>(rate[i] / best * 1024.0 + 0.5);
 				m.measure_ms = static_cast<u32>(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count());
-				s_unsaved = true;
+				// a core that could not be measured (offline): this map is used now but never saved
+				bool whole = true;
+				for (double r : rate)
+					whole &= r > 0.0;
+				s_unsaved = whole;
 			}
 			AssignTiers(m);
 			m.valid = m.tiers > 0;
