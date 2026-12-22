@@ -22,6 +22,40 @@ VU_Thread vu1Thread;
 // Rounds up a size in bytes for size in u32's
 static __fi u32 size_u32(u32 x) { return (x + 3) >> 2; }
 
+#define XXH_INLINE_ALL
+#include "xxhash.h"
+#include <cstdlib>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
+bool vtlb_ZcPin(const void* data, u32 bytes, u64 pin); // vtlb.cpp
+static u32 ZcRead(const char* env, const char* prop, u32 dflt)
+{
+	if (const char* e = std::getenv(env))
+		return static_cast<u32>(std::strtoul(e, nullptr, 0));
+#ifdef __ANDROID__
+	char v[PROP_VALUE_MAX] = {};
+	if (__system_property_get(prop, v) > 0)
+		return static_cast<u32>(std::strtoul(v, nullptr, 0));
+#endif
+	return dflt;
+}
+const bool g_zcOn = ZcRead("DEBUG_ARMSX2_ZC", "debug.armsx2.zc", 1) != 0;
+const u32 g_zcMin = ZcRead("DEBUG_ARMSX2_ZCMIN", "debug.armsx2.zcmin", 128); // smaller: copied
+// DEBUG_ARMSX2_ZCCHECK: the data's hash when queued, checked when the VU thread reads it.
+static const bool s_zcCheck = std::getenv("DEBUG_ARMSX2_ZCCHECK") != nullptr;
+static const bool s_zcStat = std::getenv("DEBUG_ARMSX2_ZCSTAT") != nullptr;
+const bool VU_Thread::s_zcCheckPublic = s_zcCheck || s_zcStat;
+static std::atomic<u64> s_zcChecked, s_zcBad;
+static __noinline void ZcCheck(const u32* tail, const void* data, u32 size)
+{
+	const u64 want = tail[2] | (static_cast<u64>(tail[3]) << 32);
+	const bool bad = XXH3_64bits(data, size) != want;
+	const u64 n = ++s_zcChecked, b = bad ? ++s_zcBad : s_zcBad.load();
+	if ((n & 0xffff) == 0 || (bad && b < 8))
+		std::fprintf(stderr, "ZCCHECK checked=%llu bad=%llu\n", (unsigned long long)n, (unsigned long long)b);
+}
+
 enum MTVU_EVENT
 {
 	MTVU_VU_EXECUTE,     // Execute VU program
@@ -31,8 +65,11 @@ enum MTVU_EVENT
 	MTVU_VIF_WRITE_ROW,  // Write to Vif row reg
 	MTVU_VIF_UNPACK,     // Execute Vif Unpack
 	MTVU_NULL_PACKET,    // Go back to beginning of buffer
-	MTVU_RESET
+	MTVU_RESET,
+	MTVU_VIF_UNPACK_PTR, // Vif Unpack whose data is in EE RAM (zero copy): [header][ptr lo][ptr hi][hash lo][hash hi]
 };
+static constexpr u32 kZcTailWords = 4;
+static_assert(MTVU_VIF_UNPACK_PTR == VU_Thread::kUnpackPtrPacket);
 static_assert(MTVU_VIF_UNPACK == VU_Thread::kUnpackPacket);
 
 // Calls the vif unpack functions from the MTVU thread
@@ -164,15 +201,20 @@ static __noinline bool RunUnpacks(const u32* ring, s32& rpos, s32 end, std::atom
 			miss.slot = nullptr;
 			break;
 		}
+		const bool zc = ring[pos - 1] == MTVU_VIF_UNPACK_PTR;
+		const u32* const tail = p + kUnpackHeaderWords;
+		const u32* const data = zc ? reinterpret_cast<const u32*>(tail[0] | (static_cast<uptr>(tail[1]) << 32)) : tail;
+		if (zc && s_zcCheck) [[unlikely]]
+			ZcCheck(tail, data, p[kUnpackHeaderWords - 1]);
 #ifdef PCSX2_RECOMPILER_TESTS
-		if (s_unpackCheck) [[unlikely]]
+		if (s_unpackCheck && !zc) [[unlikely]]
 			CheckUnpack(p, u, at);
 		else
 #endif
-			u.fn(reinterpret_cast<uptr>(VU1.Mem) + at, reinterpret_cast<uptr>(p + kUnpackHeaderWords));
-		pos += kUnpackHeaderWords + size_u32(p[kUnpackHeaderWords - 1]);
+			u.fn(reinterpret_cast<uptr>(VU1.Mem) + at, reinterpret_cast<uptr>(data));
+		pos += kUnpackHeaderWords + (zc ? kZcTailWords : size_u32(p[kUnpackHeaderWords - 1]));
 		done.store(pos, std::memory_order_release);
-		if (pos == end || ring[pos] != MTVU_VIF_UNPACK)
+		if (pos == end || (ring[pos] != MTVU_VIF_UNPACK && ring[pos] != MTVU_VIF_UNPACK_PTR))
 		{
 			rpos = pos;
 			return false;
@@ -274,6 +316,9 @@ void VU_Thread::Reset()
 	m_write_pos = 0;
 	m_ato_read_pos = 0;
 	m_read_pos = 0;
+	// (laps go on counting: a zero-copy pin from before the reset is passed already)
+	m_write_lap = std::max(m_write_lap, m_read_lap.load()) + 1;
+	m_read_lap.store(m_write_lap);
 	m_read_seen = 0;
 	m_defer = m_commit_pending = m_kick_pending = m_pending = false;
 	std::memset(&vif, 0, sizeof(vif));
@@ -363,6 +408,7 @@ void VU_Thread::ExecuteRingBuffer()
 					Read(&vif.MaskRow, sizeof(vif.MaskRow));
 					break;
 				case MTVU_VIF_UNPACK:
+				case MTVU_VIF_UNPACK_PTR:
 				{
 #if defined(__aarch64__) || defined(_M_ARM64)
 					UnpackMiss miss;
@@ -373,18 +419,33 @@ void VU_Thread::ExecuteRingBuffer()
 						continue; // the read position is committed
 					g_dVif1Last.startPtr = 0;
 #endif
+					// (RunUnpacks may have gone on to later packets: this one's own kind)
+					const bool zc_packet = buffer[m_read_pos - 1] == MTVU_VIF_UNPACK_PTR;
 					u32 vif_copy_size = static_cast<u32>((uptr)&vif.StructEnd - (uptr)&vif.tag);
 					Read(&vif.tag, vif_copy_size);
 					ReadRegs(&vifRegs);
 					u32 size = Read();
-					MTVU_Unpack(&buffer[m_read_pos], vifRegs);
-					m_read_pos += size_u32(size);
+					if (zc_packet)
+					{
+						const u32* const tail = &buffer[m_read_pos];
+						void* const data = reinterpret_cast<void*>(tail[0] | (static_cast<uptr>(tail[1]) << 32));
+						if (s_zcCheck) [[unlikely]]
+							ZcCheck(tail, data, size);
+						MTVU_Unpack(data, vifRegs);
+						m_read_pos += kZcTailWords;
+					}
+					else
+					{
+						MTVU_Unpack(&buffer[m_read_pos], vifRegs);
+						m_read_pos += size_u32(size);
+					}
 #if defined(__aarch64__) || defined(_M_ARM64)
 					NoteUnpackRoutine(miss);
 #endif
 					break;
 				}
 				case MTVU_NULL_PACKET:
+					m_read_lap.store(m_read_lap.load(std::memory_order_relaxed) + 1, std::memory_order_release);
 					m_read_pos = 0;
 					break;
 					jNO_DEFAULT;
@@ -475,6 +536,7 @@ void VU_Thread::ReserveSpace(s32 size)
 		Write(MTVU_NULL_PACKET);
 		// Reset local write pointer/position
 		m_write_pos = 0;
+		m_write_lap++;
 		CommitWritePos();
 	}
 
@@ -662,6 +724,88 @@ void VU_Thread::Apply_MTVUChanges(u32 interrupts)
 		//DevCon.Warning("T-Bit registered %x", VU0.VI[REG_VPU_STAT].UL);
 		hwIntcIrq(7);
 	}
+}
+
+bool VU_Thread::VifUnpackZcSlow(vifStruct& _vif, VIFregisters& _vifRegs, const u8* data, u32 size)
+{
+	const u32 vif_copy_size = (u32)((uptr)&_vif.StructEnd - (uptr)&_vif.tag);
+	const s32 total = 1 + size_u32(vif_copy_size) + size_u32(sizeof(VIFregistersMTVU)) + 1 + kZcTailWords;
+	if (!RoomSeen(total))
+		ReserveSpace(total);
+	const u64 pin = (static_cast<u64>(m_write_lap) << 32) | static_cast<u32>(m_write_pos + total);
+	const bool pinned = vtlb_ZcPin(data, size, pin);
+	if (s_zcStat) [[unlikely]]
+	{
+		static u64 taken, declined, takenBytes, declinedBytes;
+		(pinned ? taken : declined)++;
+		(pinned ? takenBytes : declinedBytes) += size;
+		if (((taken + declined) & 0x3ffff) == 0)
+		{
+			extern std::atomic<u64> g_zcFaults;
+			std::fprintf(stderr, "ZCSTAT taken=%llu declined=%llu takenBytes=%llu declinedBytes=%llu faults=%llu\n", (unsigned long long)taken,
+				(unsigned long long)declined, (unsigned long long)takenBytes, (unsigned long long)declinedBytes, (unsigned long long)g_zcFaults.load());
+		}
+	}
+	if (!pinned)
+		return false;
+	u32* p = GetWritePtr();
+	p[0] = MTVU_VIF_UNPACK_PTR;
+	std::memcpy(p + 1, &_vif.tag, vif_copy_size);
+	p += 1 + size_u32(vif_copy_size);
+	VIFregistersMTVU* r = reinterpret_cast<VIFregistersMTVU*>(p);
+	r->cycle = _vifRegs.cycle;
+	r->mode = _vifRegs.mode;
+	r->num = _vifRegs.num;
+	r->mask = _vifRegs.mask;
+	r->top = _vifRegs.top;
+	r->itop = _vifRegs.itop;
+	p += size_u32(sizeof(VIFregistersMTVU));
+	p[0] = size;
+	const uptr ptr = reinterpret_cast<uptr>(data);
+	p[1] = static_cast<u32>(ptr);
+	p[2] = static_cast<u32>(ptr >> 32);
+	const u64 h = s_zcCheck ? XXH3_64bits(data, size) : 0;
+	p[3] = static_cast<u32>(h);
+	p[4] = static_cast<u32>(h >> 32);
+	m_write_pos += total;
+	// Published at once (a writer on another thread may wait for this packet), woken as usual.
+	m_ato_write_pos.store(m_write_pos, std::memory_order_release);
+	if (m_defer)
+		m_kick_pending = m_pending = true;
+	else
+		KickStart();
+	return true;
+}
+
+void VU_Thread::ZcWait(u64 pin, bool ee_thread)
+{
+	if (!IsOpen())
+		return;
+	if (ee_thread)
+		FlushDeferred();
+	if (pin == ~0ull)
+	{
+		if (ee_thread)
+			WaitVU();
+		return;
+	}
+	for (;;)
+	{
+		const u32 l1 = m_read_lap.load(std::memory_order_acquire);
+		const u32 pos = static_cast<u32>(m_ato_read_pos.load(std::memory_order_acquire));
+		if (m_read_lap.load(std::memory_order_acquire) != l1)
+			continue;
+		if (((static_cast<u64>(l1) << 32) | pos) >= pin)
+			return;
+		semaEvent.NotifyOfWork();
+		std::this_thread::yield();
+	}
+}
+
+bool vtlb_ZcWaitPin(u64 pin, bool ee_thread)
+{
+	vu1Thread.ZcWait(pin, ee_thread);
+	return true;
 }
 
 void VU_Thread::KickStart()

@@ -23,6 +23,7 @@
 #include "IopMem.h"
 #include "Host.h"
 #include "VMManager.h"
+#include "MTVU.h"
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
@@ -41,6 +42,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <pthread.h>
+#include <thread>
 #include <bit>
 #include <map>
 #include <unordered_map>
@@ -922,6 +925,7 @@ static bool vtlb_IsHostCoalesced(u32 page)
 	}
 }
 
+static bool vtlb_ZcIsStatic(u32 page);
 static bool vtlb_GetMainMemoryOffsetFromPtr(uptr ptr, u32* mainmem_offset, u32* mainmem_size, PageProtectionMode* prot)
 {
 	const uptr page_end = ptr + VTLB_PAGE_SIZE;
@@ -930,7 +934,8 @@ static bool vtlb_GetMainMemoryOffsetFromPtr(uptr ptr, u32* mainmem_offset, u32* 
 	if (ptr >= (uptr)eeMem->Main && page_end <= (uptr)eeMem->ZeroRead)
 	{
 		const u32 eemem_offset = static_cast<u32>(ptr - (uptr)eeMem->Main);
-		const bool writeable = ((eemem_offset < Ps2MemSize::ExposedRam) ? (mmap_GetRamPageInfo(eemem_offset) != ProtMode_Write) : true);
+		const bool writeable = ((eemem_offset < Ps2MemSize::ExposedRam) ?
+			(mmap_GetRamPageInfo(eemem_offset) != ProtMode_Write && !vtlb_ZcIsStatic(eemem_offset >> __pageshift)) : true);
 		*mainmem_offset = (eemem_offset + HostMemoryMap::EEmemOffset);
 		*mainmem_size = (offsetof(EEVM_MemoryAllocMess, ZeroRead) - eemem_offset);
 		*prot = PageProtectionMode().Read().Write(writeable);
@@ -1571,6 +1576,122 @@ alignas(16) static vtlb_PageProtectionInfo m_PageProtectInfo[Ps2MemSize::TotalRa
 alignas(16) static vtlb_PageProtectionInfo m_PageProtectInfo[Ps2MemSize::TotalRam >> __pageshift];
 #endif
 
+// ------------------------------------------------------------------------------------------------
+// Zero copy (2026-12-22): EE RAM pages the VU thread reads UNPACK data from in place instead of a copy in its
+// queue. Such a page is read-only to every writer while the VU thread may still read it ("static"): the first
+// write faults, waits until the VU thread is past every packet that points into the page (its pin), and makes the
+// page writable ("dynamic", copied again); a dynamic page is tried as static again after a back-off. The VU thread
+// thus reads exactly what was in RAM when the EE queued the packet, as with a copy.
+std::atomic<u8> g_zc_state[kZcPages];
+std::atomic<u64> g_zc_pin[kZcPages];
+namespace
+{
+	enum : u8 { ZcNone, ZcStatic = kZcStatic, ZcDynamic, ZcBusy };
+	u32 s_zc_retry[kZcPages]; // g_FrameCount from which a dynamic page is tried again (EE thread)
+	u16 s_zc_backoff[kZcPages];
+	std::atomic<bool> s_zc_any{false};
+	pthread_t s_zc_ee_thread;
+} // namespace
+
+extern uint g_FrameCount;
+std::atomic<u64> g_zcFaults{0};
+bool vtlb_ZcWaitPin(u64 pin, bool ee_thread); // MTVU.cpp
+
+static void vtlb_ZcSetWritable(u32 page, bool writable)
+{
+	const PageProtectionMode mode = writable ? PageAccess_ReadWrite() : PageAccess_ReadOnly();
+	HostSys::MemProtect(&eeMem->Main[page << __pageshift], __pagesize, mode);
+	vtlb_UpdateFastmemProtection(page << __pageshift, __pagesize, mode);
+}
+
+// EE thread: true when every page of [data, data + bytes) is static and pinned until the VU thread's queue
+// position `pin`; false: copy it.
+bool vtlb_ZcPin(const void* data, u32 bytes, u64 pin)
+{
+	const uptr off = reinterpret_cast<uptr>(data) - reinterpret_cast<uptr>(eeMem->Main);
+	if (off >= Ps2MemSize::ExposedRam || off + bytes > Ps2MemSize::ExposedRam || !bytes)
+		return false;
+	const u32 first = static_cast<u32>(off >> __pageshift), last = static_cast<u32>((off + bytes - 1) >> __pageshift);
+	for (u32 a = first; a <= last; a++)
+	{
+		const u8 st = g_zc_state[a].load(std::memory_order_relaxed);
+		if (st == ZcStatic)
+			continue;
+		if (st == ZcBusy || (st == ZcDynamic && g_FrameCount < s_zc_retry[a]))
+			return false;
+		if (!s_zc_any.load(std::memory_order_relaxed))
+		{
+			s_zc_ee_thread = pthread_self();
+			s_zc_any.store(true, std::memory_order_relaxed);
+		}
+		// Read-only from here on (a page holding recompiled code already is).
+		if (m_PageProtectInfo[a].Mode != ProtMode_Write)
+			vtlb_ZcSetWritable(a, false);
+		g_zc_state[a].store(ZcStatic, std::memory_order_seq_cst);
+	}
+	for (u32 a = first; a <= last; a++)
+		g_zc_pin[a].store(pin, std::memory_order_seq_cst);
+	// A writer that took a page meanwhile may have read the pin before this store: copy instead (its wait is then
+	// for a queue position the copy also passes).
+	for (u32 a = first; a <= last; a++)
+		if (g_zc_state[a].load(std::memory_order_seq_cst) != ZcStatic)
+			return false;
+	return true;
+}
+
+// A write fault on main RAM page `page`. True: it was a static page, now writable (the write can go again);
+// false: not one (or it still holds recompiled code, which the caller unprotects as before).
+static bool vtlb_ZcOnWrite(u32 page)
+{
+	if (page >= kZcPages)
+		return false;
+	bool waited = false;
+	for (;;)
+	{
+		u8 st = g_zc_state[page].load(std::memory_order_acquire);
+		if (st == ZcBusy)
+		{
+			waited = true;
+			std::this_thread::yield();
+			continue;
+		}
+		if (st != ZcStatic) // (after another thread freed it: writable now, unless it holds code)
+			return waited && m_PageProtectInfo[page].Mode != ProtMode_Write;
+		if (!g_zc_state[page].compare_exchange_weak(st, ZcBusy, std::memory_order_seq_cst))
+			continue;
+		break;
+	}
+	g_zcFaults.fetch_add(1, std::memory_order_relaxed);
+	vtlb_ZcWaitPin(g_zc_pin[page].load(std::memory_order_seq_cst), pthread_equal(pthread_self(), s_zc_ee_thread));
+	const u16 b = s_zc_backoff[page];
+	s_zc_backoff[page] = b ? std::min<u16>(b * 2, 1024) : 8;
+	s_zc_retry[page] = g_FrameCount + s_zc_backoff[page];
+	const bool code = m_PageProtectInfo[page].Mode == ProtMode_Write;
+	if (!code)
+		vtlb_ZcSetWritable(page, true);
+	g_zc_state[page].store(ZcDynamic, std::memory_order_release);
+	return !code;
+}
+
+static bool vtlb_ZcIsStatic(u32 page)
+{
+	return page < kZcPages && g_zc_state[page].load(std::memory_order_relaxed) == ZcStatic;
+}
+
+// Every page writable again and no pin outstanding (the VU thread is idle: the caller made sure).
+static void vtlb_ZcReset()
+{
+	for (u32 a = 0; a < kZcPages; a++)
+	{
+		g_zc_state[a].store(ZcNone, std::memory_order_relaxed);
+		g_zc_pin[a].store(0, std::memory_order_relaxed);
+		s_zc_retry[a] = 0;
+		s_zc_backoff[a] = 0;
+	}
+	s_zc_any.store(false, std::memory_order_relaxed);
+}
+
+
 
 // returns:
 //  ProtMode_NotRequired - unchecked block (resides in ROM, thus is integrity is constant)
@@ -1671,6 +1792,8 @@ PageFaultHandler::HandlerResult PageFaultHandler::HandlePageFault(void* exceptio
 		// had this check; this one never did.
 		uptr ptr = (uptr)PSM(vaddr);
 		uptr offset = (ptr - (uptr)eeMem->Main);
+		if (ptr && offset < Ps2MemSize::ExposedRam && vtlb_ZcOnWrite(static_cast<u32>(offset >> __pageshift)))
+			return HandlerResult::ContinueExecution; // a zero-copy page, writable again
 		if (ptr && offset < Ps2MemSize::ExposedRam &&
 			m_PageProtectInfo[offset >> __pageshift].Mode == ProtMode_Write)
 		{
@@ -1704,6 +1827,8 @@ PageFaultHandler::HandlerResult PageFaultHandler::HandlePageFault(void* exceptio
 		if (offset >= Ps2MemSize::ExposedRam)
 			return HandlerResult::ExecuteNextHandler;
 
+		if (vtlb_ZcOnWrite(static_cast<u32>(offset >> __pageshift)))
+			return HandlerResult::ContinueExecution; // a zero-copy page, writable again
 		mmap_ClearCpuBlock(offset);
 		return HandlerResult::ContinueExecution;
 	}
@@ -1717,6 +1842,9 @@ void mmap_ResetBlockTracking()
 {
 	//DbgCon.WriteLn( "vtlb/mmap: Block Tracking reset..." );
 	std::memset(m_PageProtectInfo, 0, sizeof(m_PageProtectInfo));
+	if (s_zc_any.load(std::memory_order_relaxed))
+		vtlb_ZcWaitPin(~0ull, true); // the VU thread past every pinned packet (all of its queue)
+	vtlb_ZcReset();
 	if (eeMem)
 		HostSys::MemProtect(eeMem->Main, Ps2MemSize::ExposedRam, PageAccess_ReadWrite());
 	vtlb_UpdateFastmemProtection(0, Ps2MemSize::ExposedRam, PageAccess_ReadWrite());

@@ -6,6 +6,7 @@
 #include "Vif.h"
 #include "Vif_Dma.h"
 #include "VUmicro.h"
+#include "Memory.h"
 
 #include <cstring>
 #include <thread>
@@ -17,6 +18,14 @@
 // - This class should only be accessed from the EE thread...
 // - buffer_size must be power of 2
 // - ring-buffer has no complete pending packets when read_pos==write_pos
+// Zero copy page state (vtlb.cpp): indexed by EE RAM offset >> __pageshift.
+constexpr u32 kZcPages = Ps2MemSize::TotalRam / 4096; // (host pages are this size or larger)
+constexpr u8 kZcStatic = 1;
+extern std::atomic<u8> g_zc_state[kZcPages];
+extern std::atomic<u64> g_zc_pin[kZcPages];
+extern const bool g_zcOn;
+extern const u32 g_zcMin;
+
 class VU_Thread final {
 	static const s32 buffer_size = (_1mb * 16) / sizeof(s32);
 
@@ -31,6 +40,8 @@ class VU_Thread final {
 	// a safe answer to "is there room"), and inside a VIF1 transfer the commit
 	// and the wake held back to its end.
 	int  m_read_seen = 0;
+	u32  m_write_lap = 1; // laps of the ring by the EE thread (zero copy pins: lap << 32 | position)
+	alignas(__cachelinesize) std::atomic<u32> m_read_lap{1}; // and by the VU thread
 	bool m_defer = false;
 	bool m_commit_pending = false;
 	bool m_kick_pending = false;
@@ -150,6 +161,55 @@ public:
 	}
 
 	// Writes to VU's Micro Memory (size in bytes)
+	// Zero copy (debug.armsx2.zc 0: off): an UNPACK whose data lies in static EE RAM pages goes as a pointer to it
+	// (vtlb_ZcPin). False: not taken, nothing written; send it the usual way.
+	bool VifUnpackZcSlow(vifStruct& _vif, VIFregisters& _vifRegs, const u8* data, u32 size);
+	// The usual case in line (one page, static already, room in the queue as last seen; deferred).
+	__fi bool VifUnpackZc(vifStruct& _vif, VIFregisters& _vifRegs, const u8* data, u32 size)
+	{
+		if (!g_zcOn || size < g_zcMin)
+			return false;
+		const uptr off = reinterpret_cast<uptr>(data) - reinterpret_cast<uptr>(eeMem->Main);
+		const uptr page = off >> __pageshift;
+		const u32 vif_copy_size = (u32)((uptr)&_vif.StructEnd - (uptr)&_vif.tag);
+		constexpr s32 tail = 4;
+		const s32 total = 1 + ((vif_copy_size + 3) >> 2) + ((sizeof(VIFregistersMTVU) + 3) >> 2) + 1 + tail;
+		if (off >= Ps2MemSize::MainRam || page != ((off + size - 1) >> __pageshift) ||
+			g_zc_state[page].load(std::memory_order_relaxed) != kZcStatic || !m_defer || (g_vifoff & (16 | 2048)) ||
+			m_write_pos + total > (buffer_size - 1) ||
+			!(m_read_seen <= m_write_pos || m_read_seen > m_write_pos + total + _4kb) || s_zcCheckPublic)
+			return VifUnpackZcSlow(_vif, _vifRegs, data, size);
+		// The pin, then the state again (a writer on another thread sets it busy, then reads the pin).
+		g_zc_pin[page].store((static_cast<u64>(m_write_lap) << 32) | static_cast<u32>(m_write_pos + total), std::memory_order_seq_cst);
+		if (g_zc_state[page].load(std::memory_order_seq_cst) != kZcStatic) [[unlikely]]
+			return false;
+		u32* p = &buffer[m_write_pos];
+		p[0] = kUnpackPtrPacket;
+		std::memcpy(p + 1, &_vif.tag, vif_copy_size);
+		p += 1 + ((vif_copy_size + 3) >> 2);
+		VIFregistersMTVU* r = reinterpret_cast<VIFregistersMTVU*>(p);
+		r->cycle = _vifRegs.cycle;
+		r->mode = _vifRegs.mode;
+		r->num = _vifRegs.num;
+		r->mask = _vifRegs.mask;
+		r->top = _vifRegs.top;
+		r->itop = _vifRegs.itop;
+		p += (sizeof(VIFregistersMTVU) + 3) >> 2;
+		p[0] = size;
+		const uptr ptr = reinterpret_cast<uptr>(data);
+		p[1] = static_cast<u32>(ptr);
+		p[2] = static_cast<u32>(ptr >> 32);
+		m_write_pos += total;
+		// Published at once (a writer on another thread may wait for this packet); woken at the transfer's end.
+		m_ato_write_pos.store(m_write_pos, std::memory_order_release);
+		m_kick_pending = m_pending = true;
+		return true;
+	}
+	static constexpr u32 kUnpackPtrPacket = 8; // MTVU_VIF_UNPACK_PTR (MTVU.cpp checks)
+	static const bool s_zcCheckPublic;
+	// Until the VU thread is past queue position `pin` (lap << 32 | position); ~0: until it is idle.
+	void ZcWait(u64 pin, bool ee_thread);
+
 	void WriteMicroMem(u32 vu_micro_addr, const void* data, u32 size);
 
 	// Writes to VU's Data Memory (size in bytes)

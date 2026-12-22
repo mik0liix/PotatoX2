@@ -317,7 +317,8 @@ static __ri bool vif1Express(u32*& data_ref, u32& size_ref)
 				vif.tag.cmd = vif.cmd;
 				vif.pass = 1;
 				vif.start_aligned = 4 - ((n - 1) & 0x3);
-				vu1Thread.VifUnpackHeld(vif, regs, reinterpret_cast<const u8*>(p + 1), size * 4);
+				if (!vu1Thread.VifUnpackZc(vif, regs, reinterpret_cast<const u8*>(p + 1), size * 4))
+					vu1Thread.VifUnpackHeld(vif, regs, reinterpret_cast<const u8*>(p + 1), size * 4);
 				vif.pass = 0;
 				vif.tag.size = 0;
 				vif.cmd = 0;
