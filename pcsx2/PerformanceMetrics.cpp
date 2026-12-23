@@ -598,6 +598,8 @@ void PerformanceMetrics::Update(bool gs_register_write, bool fb_blit, bool is_sk
 		load.busy[IopThread::kPrimeGSFront] = s_gs_thread_usage;
 		load.present[IopThread::kPrimeGSBack] = HasGSBackThread();
 		load.busy[IopThread::kPrimeGSBack] = s_gs_back_thread_usage;
+		load.vps = s_fps;
+		load.target_vps = GetVerticalFrequency();
 		VMManager::Internal::UpdatePrimeCorePlacement(load);
 	}
 

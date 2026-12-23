@@ -84,6 +84,7 @@ static u32 s_bench_state_frame = 0;
 #include "common/Console.h"
 #include "common/Error.h"
 #include "common/FileSystem.h"
+#include "common/Path.h"
 #include "common/FPControl.h"
 #include "common/HostSys.h"
 #include "common/Perf.h"
@@ -5579,8 +5580,8 @@ void VMManager::Internal::DisablePrimeCorePlacement()
 // at half the speed: on a friend's G80 the EE spent 22% of its time there, VU1 30%, the GS front 49%.
 //
 // Here the thread the frame waits on is confined to the fast tier, so it never lands on a slow core, while the other
-// heavy threads stay unpinned and the kernel still gives them fast-core time the owner leaves. Which one it is comes
-// from the same measured load as the prime core arbiter (busiest, with a margin and a streak), so it follows the game
+// heavy threads stay unpinned and the kernel still gives them fast-core time the owner leaves. Which one it is is
+// judged by the frames it gives, while the game plays (UpdateNarrowTierLocked), so it follows the game
 // rather than a table. debug.armsx2.narrowtier: 0 off (all unpinned, as before), 1 one fast core to the owner alone and
 // everything else to the others, 2 the fast tier to the owner, the others unpinned (default). RG405M GoW2, 3 cold
 // rounds each: off 50.6 vps, 1 47.2 (-6.8%), 2 55.1 (+8.8%, every round).
@@ -5592,6 +5593,16 @@ static struct
 	int mode = 0;
 	int owner = -1;
 	IopThread::PrimeArbiter arbiter;
+	// The result judge (UpdateNarrowTierLocked): a trial of two owners, A B B A, or a hold.
+	bool trial = false;
+	int cand[2] = {-1, -1};
+	int slot = 0, in_slot = 0;
+	double sum[2] = {};
+	int count[2] = {};
+	int hold = 0, tries = 0, confirms = 0;
+	bool decided = false; // this game's owner is known (kept from before, or just decided)
+	std::string serial;
+	double evidence = 0.0, smooth = 0.0, gap = 0.0;
 } s_narrow;
 
 static int NarrowTierMode()
@@ -5621,9 +5632,27 @@ static void BeginNarrowTierLocked(u64 fast)
 		mode == 1 ? "one fast core to itself" : "the fast tier", mode);
 }
 
+// The GS front thread on the garland too (debug.armsx2.narrowfront): 0 it stays unpinned beside the owner, 1 it runs on
+// the slow cores only, 2 the same and the EE and VU1 both keep to the fast tier. It spends much of its time spinning on
+// VU1's packets, which a fast core is too good for.
+static int NarrowFrontMode()
+{
+	static const int mode = [] {
+		char value[PROP_VALUE_MAX] = {};
+		return (__system_property_get("debug.armsx2.narrowfront", value) > 0 && value[0] >= '0' && value[0] <= '2') ?
+				   value[0] - '0' : 0;
+	}();
+	return mode;
+}
+
 static void ApplyNarrowOwnerLocked(int owner)
 {
+	const int front = (owner != IopThread::kPrimeGSFront && s_narrow.mode == 2) ? NarrowFrontMode() : 0;
 	const auto mask_for = [&](int who) -> u64 {
+		if (front != 0 && who == IopThread::kPrimeGSFront)
+			return s_narrow.all & ~s_narrow.fast;
+		if (front == 2)
+			return s_narrow.fast;
 		if (s_narrow.mode == 1)
 			return who == owner ? s_narrow.own : (s_narrow.all & ~s_narrow.own);
 		return who == owner ? s_narrow.fast : 0;
@@ -5638,14 +5667,218 @@ static void ApplyNarrowOwnerLocked(int owner)
 		s_narrow.mode == 1 ? s_narrow.own : s_narrow.fast);
 }
 
-static void UpdateNarrowTierLocked(const IopThread::PrimeLoad& load)
+// Who owns the fast tier is judged by the result, not by who looks busiest: on the RG405M in GoW2 the EE as owner cost
+// 9% against VU1 (51.0 against 56.1 vps) although the EE is as busy, and on a friend's G80 the EE is the busier one by
+// ten points. So the two likeliest owners take turns, A B B A (a scene getting heavier or the phone getting hotter
+// counts the same against both), each for a slot of kNarrowSlot windows of which the first kNarrowSettle are not
+// counted (a move costs a moment of cold caches).
+//
+// A trial costs frames (half of it runs with the wrong owner), so it is not repeated by the clock. One clear answer
+// (kNarrowClear), or two that agree, or three in all decide; the decision is kept on this device for this game and a
+// later session starts with it, untried. It is a measurement of this device, not a table shipped with the app. Tried
+// again only when the bottleneck has moved: another heavy thread stays busier than the owner by kNarrowGap points
+// (with the right owner the gap was 5-10 points and never held above 20), and each time that only confirms the owner,
+// the next one waits twice as long. While the frames keep up with the game's own rate nothing is tried.
+static constexpr int kNarrowSlot = 6; // windows of ~0.5 s
+static constexpr int kNarrowSettle = 2;
+static constexpr int kNarrowBetween = 20; // between the trials of one decision
+static constexpr int kNarrowRest = 240; // after a decision, doubled by each trial that confirms it
+static constexpr double kNarrowGain = 0.02;
+static constexpr double kNarrowClear = 0.08;
+static constexpr double kNarrowGap = 20.0;
+static const char* const s_narrow_names[] = {"EE", "VU1", "GS front", "GS back"};
+
+static std::string NarrowOwnerFile()
+{
+	return Path::Combine(EmuFolders::Cache, "autoplace/owner.txt");
+}
+
+// Lines "<serial>\t<owner>".
+static int LoadNarrowOwner(const std::string& serial)
+{
+	const std::optional<std::string> text = FileSystem::ReadFileToString(NarrowOwnerFile().c_str());
+	if (!text.has_value() || serial.empty())
+		return -1;
+	for (const std::string_view line : StringUtil::SplitString(*text, '\n', true))
+	{
+		if (line.size() == serial.size() + 2 && line.starts_with(serial) && line[serial.size()] == '\t')
+		{
+			const int owner = line.back() - '0';
+			return (owner >= 0 && owner < IopThread::kPrimeGSBack) ? owner : -1;
+		}
+	}
+	return -1;
+}
+
+static void SaveNarrowOwner(const std::string& serial, int owner)
+{
+	if (serial.empty())
+		return;
+	std::string out;
+	if (const std::optional<std::string> text = FileSystem::ReadFileToString(NarrowOwnerFile().c_str()))
+	{
+		for (const std::string_view line : StringUtil::SplitString(*text, '\n', true))
+		{
+			if (!(line.starts_with(serial) && line.size() > serial.size() && line[serial.size()] == '\t'))
+				out.append(line).append("\n");
+		}
+	}
+	out += fmt::format("{}\t{}\n", serial, owner);
+	FileSystem::EnsureDirectoryExists(Path::Combine(EmuFolders::Cache, "autoplace").c_str(), true);
+	FileSystem::WriteStringToFile(NarrowOwnerFile().c_str(), out);
+}
+
+// The busiest heavy thread that is not the owner, -1 if none does enough to matter.
+static int NarrowChallenger(const IopThread::PrimeLoad& heavy)
+{
+	int other = -1;
+	for (int i = 0; i < IopThread::kPrimeGSBack; i++)
+		if (heavy.present[i] && i != s_narrow.owner && (other < 0 || heavy.busy[i] > heavy.busy[other]))
+			other = i;
+	return (other >= 0 && heavy.busy[other] >= 25.0) ? other : -1;
+}
+
+static void StartNarrowTrialLocked(const IopThread::PrimeLoad& heavy)
+{
+	// The trials of one decision compare the same two threads.
+	if (s_narrow.tries == 0)
+	{
+		const int other = NarrowChallenger(heavy);
+		if (other < 0)
+			return;
+		s_narrow.cand[0] = s_narrow.owner;
+		s_narrow.cand[1] = other;
+		s_narrow.evidence = 0.0;
+	}
+	s_narrow.slot = 0;
+	s_narrow.in_slot = 0;
+	s_narrow.sum[0] = s_narrow.sum[1] = 0.0;
+	s_narrow.count[0] = s_narrow.count[1] = 0;
+	s_narrow.trial = true;
+	if (s_narrow.owner != s_narrow.cand[0])
+		ApplyNarrowOwnerLocked(s_narrow.cand[0]);
+}
+
+static void EndNarrowTrialLocked(const std::string& serial)
+{
+	s_narrow.trial = false;
+	const double a = s_narrow.sum[0] / std::max(s_narrow.count[0], 1);
+	const double b = s_narrow.sum[1] / std::max(s_narrow.count[1], 1);
+	const double d = a > 0.0 ? b / a - 1.0 : 0.0; // above 0: the challenger is faster
+	const bool agrees = s_narrow.tries > 0 && d * s_narrow.evidence > 0.0 && std::abs(d) >= kNarrowGain &&
+						std::abs(s_narrow.evidence) >= kNarrowGain * s_narrow.tries;
+	s_narrow.evidence += d;
+	s_narrow.tries++;
+	const bool decided = std::abs(d) >= kNarrowClear || agrees || s_narrow.tries >= 3;
+	const double mean = std::abs(d) >= kNarrowClear ? d : s_narrow.evidence / s_narrow.tries;
+	const int leader = s_narrow.cand[mean > kNarrowGain ? 1 : 0];
+	INFO_LOG("Narrow fast tier trial {}: {} {:.2f} vps, {} {:.2f} vps -> {}{}", s_narrow.tries,
+		s_narrow_names[s_narrow.cand[0]], a, s_narrow_names[s_narrow.cand[1]], b, s_narrow_names[leader],
+		decided ? ", decided" : "");
+	if (leader != s_narrow.owner)
+		ApplyNarrowOwnerLocked(leader);
+	if (!decided)
+	{
+		s_narrow.hold = kNarrowBetween;
+		return;
+	}
+	const bool confirmed = s_narrow.decided && leader == s_narrow.cand[0];
+	s_narrow.confirms = confirmed ? std::min(s_narrow.confirms + 1, 4) : 0;
+	s_narrow.hold = kNarrowRest << s_narrow.confirms;
+	s_narrow.decided = true;
+	s_narrow.tries = 0;
+	s_narrow.gap = 0.0;
+	if (!confirmed)
+		SaveNarrowOwner(serial, leader);
+}
+
+static void UpdateNarrowTierLocked(const IopThread::PrimeLoad& load, const std::string& serial)
 {
 	// The GS back thread stays on the slow tier (its own placement); only the EE, VU1 and GS front contend.
 	IopThread::PrimeLoad heavy = load;
 	heavy.present[IopThread::kPrimeGSBack] = false;
-	const int owner = IopThread::PrimeArbiterUpdate(s_narrow.arbiter, heavy);
-	if (owner >= 0 && owner != s_narrow.owner)
-		ApplyNarrowOwnerLocked(owner);
+	// debug.armsx2.narrowowner: 0/1/2 a fixed owner (EE, VU1, GS front), b the busiest (the arbiter), for measuring.
+	static const int fixed = [] {
+		char value[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.narrowowner", value) > 0)
+		{
+			if (value[0] >= '0' && value[0] <= '2')
+				return value[0] - '0';
+			if (value[0] == 'b')
+				return 3;
+		}
+		return -1;
+	}();
+	if (fixed >= 0)
+	{
+		const int owner = (fixed < 3 && heavy.present[fixed]) ? fixed : IopThread::PrimeArbiterUpdate(s_narrow.arbiter, heavy);
+		if (owner >= 0 && owner != s_narrow.owner)
+			ApplyNarrowOwnerLocked(owner);
+		return;
+	}
+
+	if (s_narrow.owner < 0 || !heavy.present[s_narrow.owner] || serial != s_narrow.serial)
+	{
+		// A new game: what this device decided for it before, else the busiest until the first trial, which follows
+		// once the game has settled.
+		s_narrow.serial = serial;
+		const int kept = LoadNarrowOwner(serial);
+		s_narrow.decided = kept >= 0 && heavy.present[kept];
+		s_narrow.arbiter = {};
+		const int owner = s_narrow.decided ? kept : IopThread::PrimeArbiterUpdate(s_narrow.arbiter, heavy);
+		if (owner >= 0 && owner != s_narrow.owner)
+			ApplyNarrowOwnerLocked(owner);
+		if (s_narrow.decided)
+			INFO_LOG("Narrow fast tier: {} was decided for {} before", s_narrow_names[owner], serial);
+		s_narrow.hold = s_narrow.decided ? kNarrowRest : 10;
+		s_narrow.trial = false;
+		s_narrow.tries = s_narrow.confirms = 0;
+		s_narrow.gap = s_narrow.smooth = 0.0;
+		return;
+	}
+
+	// Smoothed: single windows jump by several frames either way, and one window at the full rate must not count as the
+	// game keeping up.
+	s_narrow.smooth = s_narrow.smooth > 0.0 ? s_narrow.smooth * 0.8 + load.vps * 0.2 : load.vps;
+	const double full = load.target_vps * 0.98;
+	const bool keeping = load.target_vps > 0.0 && s_narrow.smooth >= full;
+	if (s_narrow.trial)
+	{
+		static constexpr int order[4] = {0, 1, 1, 0};
+		const int who = order[s_narrow.slot];
+		if (s_narrow.in_slot >= kNarrowSettle)
+		{
+			s_narrow.sum[who] += load.vps;
+			s_narrow.count[who]++;
+		}
+		if (++s_narrow.in_slot < kNarrowSlot)
+			return;
+		s_narrow.in_slot = 0;
+		// The owner alone keeps up over a whole slot: there is nothing to win here. (The challenger keeping up is its win.)
+		if (s_narrow.slot == 0 && load.target_vps > 0.0 && s_narrow.sum[0] >= full * s_narrow.count[0])
+		{
+			s_narrow.trial = false;
+			s_narrow.hold = kNarrowSlot;
+			return;
+		}
+		if (++s_narrow.slot < 4)
+		{
+			const int next = s_narrow.cand[order[s_narrow.slot]];
+			if (next != s_narrow.owner && heavy.present[next])
+				ApplyNarrowOwnerLocked(next);
+			return;
+		}
+		EndNarrowTrialLocked(serial);
+		return;
+	}
+
+	const int other = NarrowChallenger(heavy);
+	const double gap = other >= 0 ? heavy.busy[other] - heavy.busy[s_narrow.owner] : 0.0;
+	s_narrow.gap = s_narrow.gap * 0.9 + gap * 0.1;
+	if (s_narrow.hold > 0)
+		s_narrow.hold--;
+	else if (!keeping && (!s_narrow.decided || s_narrow.tries > 0 || s_narrow.gap >= kNarrowGap))
+		StartNarrowTrialLocked(heavy);
 }
 
 int VMManager::Internal::GetNarrowTierOwner()
@@ -5660,11 +5893,14 @@ int VMManager::Internal::GetNarrowTierOwner() { return -2; }
 
 void VMManager::Internal::UpdatePrimeCorePlacement(const IopThread::PrimeLoad& load)
 {
+#if defined(__ANDROID__)
+	const std::string serial = VMManager::GetDiscSerial(); // before the lock: it takes one of its own
+#endif
 	std::unique_lock lock(s_prime_mutex);
 #if defined(__ANDROID__)
 	if (s_narrow.fast != 0 && !s_prime_disabled_by_host)
 	{
-		UpdateNarrowTierLocked(load);
+		UpdateNarrowTierLocked(load, serial);
 		return;
 	}
 #endif
