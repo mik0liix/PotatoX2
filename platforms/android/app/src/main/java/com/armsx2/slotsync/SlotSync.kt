@@ -77,34 +77,99 @@ object SlotSync {
     /** The app is in view: listen for paired devices (only when there are any, or pairing is open). */
     fun onAppVisible(context: Context) {
         appContext = context.applicationContext
+        visible = true
         refreshListener()
     }
 
+    /** The app left view: its own listener closes (the background receiver, if on, stays). */
     fun onAppHidden() {
+        visible = false
+        refreshListener()
+    }
+
+    /**
+     * Background receiving runs in its own small process (":slotsync", [SlotSyncService]): the
+     * emulator's process, with the core and its memory, can close while slots still arrive. While it
+     * is on, the receiver owns the sockets and the app does not listen, except while pairing is open
+     * (the code has to show in the app), when the receiver is stopped for that time.
+     *
+     * The receiver holds no multicast lock: blocked sockets cost no CPU, while the lock keeps the
+     * Wi-Fi radio waking for every multicast packet on the network. The app holds one while it is in
+     * view. Otherwise discovery rests on plain broadcasts, DNS-SD (answered by the system daemon) and
+     * the sender's remembered address.
+     */
+    internal fun onReceiverStarted(context: Context) {
+        SlotSyncStore.inReceiverProcess = true
+        SlotSyncStore.receiverContext = context.applicationContext
+        appContext = context.applicationContext
+        SlotSyncPeers.snapshotLanguage(context)?.let { I18n.useLanguage(context, it) }
+        refreshListener()
+    }
+
+    internal fun onReceiverStopped() {
         stopListener()
     }
 
+    fun backgroundEnabled(context: Context): Boolean = SlotSyncPeers.background(context)
+
+    fun setBackgroundEnabled(context: Context, on: Boolean) {
+        appContext = context.applicationContext
+        SlotSyncPeers.setBackground(context, on)
+        refreshListener()
+    }
+
+    @Volatile private var visible = false
+    private var portRetries = 0
+
     private fun refreshListener() {
         val ctx = appContext ?: return
-        val wanted = pairingOpen || SlotSyncPeers.all(ctx).isNotEmpty()
-        if (!wanted || !RemotePlayLocalNetwork.granted(ctx)) {
+        val paired = SlotSyncPeers.all(ctx).isNotEmpty()
+        val granted = RemotePlayLocalNetwork.granted(ctx)
+        val background = paired && granted && SlotSyncPeers.background(ctx)
+        val wanted: Boolean
+        if (SlotSyncStore.inReceiverProcess) {
+            wanted = background
+        } else {
+            val receiver = background && !pairingOpen
+            if (receiver) {
+                SlotSyncPeers.saveReceiverSnapshot(
+                    ctx,
+                    SlotSyncStore.roots(ctx).map { it.absolutePath },
+                    runCatching { com.armsx2.runtime.MainActivityRuntime.assetCopyRoot(ctx) }.getOrDefault(""),
+                    SlotSyncStore.ownVersion(ctx) ?: -1,
+                    I18n.current,
+                )
+            }
+            wanted = visible && (pairingOpen || (paired && !receiver))
+            // The app's own sockets close first, so the receiver finds the fixed port free. The
+            // receiver is started only from a visible app (Android refuses a background start).
+            if (!wanted || !granted) stopListener()
+            if (receiver) {
+                if (visible) SlotSyncService.start(ctx)
+            } else {
+                SlotSyncService.stop(ctx)
+            }
+            holdAppLock(ctx, visible && granted && (wanted || receiver))
+        }
+        if (!wanted || !granted) {
             stopListener()
             return
         }
         // The same port each time where it is free, so the address remembered for a peer still holds.
-        val socket = server ?: (runCatching { ServerSocket(SlotSyncProtocol.PREFERRED_TCP_PORT) }.getOrNull()
-            ?: runCatching { ServerSocket(0) }.getOrNull())?.also { s ->
+        // Just after the background receiver was told to stop it may still hold the port for a
+        // moment: wait for it a little (on the main looper, never blocking) before taking any port.
+        val preferred = if (server == null) runCatching { ServerSocket(SlotSyncProtocol.PREFERRED_TCP_PORT) }.getOrNull() else null
+        if (server == null && preferred == null && !SlotSyncStore.inReceiverProcess && portRetries < 10) {
+            portRetries++
+            main.postDelayed({ refreshListener() }, 150)
+            return
+        }
+        portRetries = 0
+        val socket = server ?: (preferred ?: runCatching { ServerSocket(0) }.getOrNull())?.also { s ->
             server = s
             thread(name = "slotsync-listen", isDaemon = true) { acceptLoop(ctx, s) }
         } ?: return
         if (responder == null) {
-            // Some Wi-Fi drivers drop broadcast datagrams unless an app asks for them.
-            listenLock = runCatching {
-                ctx.getSystemService(WifiManager::class.java)?.createMulticastLock("armsx2-slotsync-listen")?.apply {
-                    setReferenceCounted(false)
-                    acquire()
-                }
-            }.getOrNull()
             responder = runCatching {
                 java.net.DatagramSocket(null).apply {
                     reuseAddress = true
@@ -117,6 +182,21 @@ object SlotSync {
         advertiser = Advertiser(ctx).also { it.register(socket.localPort, pairingOpen) }
     }
 
+    /** The app's multicast lock while it is in view: some Wi-Fi drivers drop broadcasts without one. */
+    private fun holdAppLock(ctx: Context, on: Boolean) {
+        if (on) {
+            if (listenLock == null) listenLock = runCatching {
+                ctx.getSystemService(WifiManager::class.java)?.createMulticastLock("armsx2-slotsync-listen")?.apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }.getOrNull()
+        } else {
+            runCatching { listenLock?.release() }
+            listenLock = null
+        }
+    }
+
     private fun stopListener() {
         advertiser?.unregister()
         advertiser = null
@@ -124,8 +204,6 @@ object SlotSync {
         server = null
         runCatching { responder?.close() }
         responder = null
-        runCatching { listenLock?.release() }
-        listenLock = null
     }
 
     private var responder: java.net.DatagramSocket? = null
@@ -253,7 +331,19 @@ object SlotSync {
         if (!magic.contentEquals(SlotSyncProtocol.MAGIC) || input.readUnsignedByte() != SlotSyncProtocol.VERSION) return
         when (input.readUnsignedByte()) {
             SlotSyncProtocol.TYPE_PAIR -> pairAsServer(ctx, socket, input, output)
-            SlotSyncProtocol.TYPE_SYNC -> receive(ctx, input, output)
+            SlotSyncProtocol.TYPE_SYNC -> {
+                // The screen may be off: hold the CPU awake only for the length of one transfer.
+                val wake = if (visible) null else runCatching {
+                    ctx.getSystemService(android.os.PowerManager::class.java)
+                        ?.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "armsx2:slotsync-receive")
+                        ?.apply { acquire(10 * 60_000L) }
+                }.getOrNull()
+                try {
+                    receive(ctx, input, output)
+                } finally {
+                    runCatching { wake?.release() }
+                }
+            }
         }
     }
 
@@ -658,7 +748,9 @@ object SlotSync {
         val ok = placed.count { it.second >= 0 }
         if (ok > 0) main.post {
             runCatching {
-                com.armsx2.ui.ps2.ps2Toast(ctx, I18n.get("slotsync.received").format(ok, peer.name), long = true)
+                val text = I18n.get("slotsync.received").format(ok, peer.name)
+                if (SlotSyncStore.inReceiverProcess) SlotSyncService.showReceived(ctx, text)
+                com.armsx2.ui.ps2.ps2Toast(ctx, text, long = true)
             }
         }
     }

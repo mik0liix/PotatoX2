@@ -88,6 +88,11 @@ object I18n {
         runCatching { MainActivityRuntime.prefs.edit { putString(PREF_KEY, code) } }
     }
 
+    /** Use language [code] in a process without the app's settings (the background slot receiver); not saved. */
+    fun useLanguage(context: Context, code: String) {
+        if (languages.any { it.code == code }) applySelection(context, code)
+    }
+
     /** Re-resolve only when the picker is following the device language. */
     fun refreshSystemLanguage(context: Context) {
         if (selected == SYSTEM_CODE) applySelection(context, SYSTEM_CODE)

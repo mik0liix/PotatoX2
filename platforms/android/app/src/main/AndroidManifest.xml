@@ -58,7 +58,10 @@
          hardware its permissions imply unless that hardware is declared optional. A game just hears
          nothing on a device with no microphone. -->
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" tools:node="remove" />
+    <!-- Slot sync: optional background receiving keeps a quiet foreground service while the switch
+         is on (SlotSyncService); off by default. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" tools:node="remove" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" tools:node="remove" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" tools:node="remove" />
@@ -245,6 +248,14 @@
         <!-- Voice-only; we never start a call, and a declared foreground service we never use is
              just Play-review surface. -->
         <service android:name="com.discord.socialsdk.ForegroundService" tools:node="remove" />
+
+        <!-- Background slot receiving (switch in Pair device, off by default), in its own small
+             process so the emulator can close while slots still arrive. Not exported. -->
+        <service
+            android:name="com.armsx2.slotsync.SlotSyncService"
+            android:process=":slotsync"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
 
         <!--
             The Discord helper, in its own process.

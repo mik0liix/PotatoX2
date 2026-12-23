@@ -36,9 +36,28 @@ internal object SlotSyncStore {
 
     // ---------------------------------------------------------------- live slots
 
+    /** True in the background receiver's process, which runs without the core and the app's runtime. */
+    @Volatile var inReceiverProcess = false
+
+    /** The save folders: the app's own lookup, or in the receiver process the app's last snapshot of it. */
+    fun roots(context: Context): List<File> =
+        if (inReceiverProcess) SlotSyncPeers.snapshotRoots(context).map(::File).filter { it.isDirectory }
+        else SaveCatalog.roots(context)
+
+    /** The core's save-state version, or null when it cannot be known here. */
+    fun ownVersion(context: Context?): Int? {
+        if (inReceiverProcess) {
+            val ctx = context ?: receiverContext ?: return null
+            return SlotSyncPeers.snapshotVersion(ctx).takeIf { it != -1 }
+        }
+        return runCatching { kr.co.iefriends.pcsx2.NativeApp.getSaveStateVersion() }.getOrNull()
+    }
+
+    @Volatile var receiverContext: Context? = null
+
     /** Every live numbered slot, of every game or of the games in [stems]. */
     fun liveSlots(context: Context, stems: Set<String>? = null): List<Slot> =
-        SaveCatalog.scan(context)
+        SaveCatalog.scan(roots(context))
             .filter { !it.isBackup && it.id.kind == SaveKind.Slot && it.id.slot != null }
             .mapNotNull { e ->
                 val stem = "${e.id.serial} (${e.id.crc})"
@@ -56,14 +75,16 @@ internal object SlotSyncStore {
     private fun slotDir(context: Context, stem: String): File {
         liveSlots(context, setOf(stem)).firstOrNull()?.let { return it.file.parentFile!! }
         // The running game's own slot path is where the core writes; use it when it is this game.
-        runCatching {
+        if (!inReceiverProcess) runCatching {
             val path = kr.co.iefriends.pcsx2.NativeApp.getGamePathSlot(0)
             if (!path.isNullOrBlank() && stemOf(File(path).name).equals(stem, ignoreCase = true)) {
                 return File(path).parentFile!!
             }
         }
-        SaveCatalog.roots(context).firstOrNull()?.let { return it }
-        return File(MainActivityRuntime.assetCopyRoot(context), "sstates").apply { mkdirs() }
+        roots(context).firstOrNull()?.let { return it }
+        val base = if (inReceiverProcess) SlotSyncPeers.snapshotDataRoot(context) ?: context.getExternalFilesDir(null)!!.absolutePath
+        else MainActivityRuntime.assetCopyRoot(context)
+        return File(base, "sstates").apply { mkdirs() }
     }
 
     // ---------------------------------------------------------------- hashes
@@ -122,7 +143,7 @@ internal object SlotSyncStore {
     /** Whether this build loads a slot of save-state version [version] (the core's own rule). */
     fun loadable(version: Int): Boolean {
         if (version == -1) return true // unreadable here: the core decides on load
-        val own = runCatching { kr.co.iefriends.pcsx2.NativeApp.getSaveStateVersion() }.getOrDefault(version)
+        val own = ownVersion(null) ?: return true
         return (version ushr 16) == (own ushr 16) && version.toUInt() <= own.toUInt()
     }
 
@@ -185,7 +206,7 @@ internal object SlotSyncStore {
 
     /** [stem]'s batches, newest first: every backups/<time>/ folder holding slots of the game. */
     fun batches(context: Context, stem: String): List<Batch> =
-        SaveCatalog.roots(context).flatMap { root ->
+        roots(context).flatMap { root ->
             File(root, "backups").listFiles()?.filter { it.isDirectory }.orEmpty().mapNotNull { d ->
                 val files = d.listFiles()?.filter { f ->
                     f.isFile && stemOf(f.name).equals(stem, ignoreCase = true) &&

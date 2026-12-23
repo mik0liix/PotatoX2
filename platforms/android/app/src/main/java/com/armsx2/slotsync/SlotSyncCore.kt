@@ -72,7 +72,10 @@ internal data class SlotSyncPeer(
 internal object SlotSyncPeers {
     private const val PREFS = "slotsync"
 
-    private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    // Read by two processes (the app and the background receiver): MULTI_PROCESS makes each lookup
+    // reload the file when the other process changed it.
+    @Suppress("DEPRECATION")
+    private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE or Context.MODE_MULTI_PROCESS)
 
     fun selfId(context: Context): String {
         val p = prefs(context)
@@ -101,6 +104,36 @@ internal object SlotSyncPeers {
                 )
             }
         }.getOrDefault(emptyList())
+    }
+
+    /**
+     * What the receiver process needs from the emulator's process, written by the latter whenever it
+     * turns background receiving on: the save folders, the core's save-state version and the UI
+     * language. The receiver runs without the core (its library is never loaded there).
+     */
+    fun saveReceiverSnapshot(context: Context, roots: List<String>, dataRoot: String, version: Int, language: String) {
+        prefs(context).edit()
+            .putString("rx.roots", roots.joinToString("\n"))
+            .putString("rx.dataRoot", dataRoot)
+            .putInt("rx.version", version)
+            .putString("rx.lang", language)
+            .commit()
+    }
+
+    fun snapshotRoots(context: Context): List<String> =
+        prefs(context).getString("rx.roots", null)?.split('\n')?.filter { it.isNotBlank() }.orEmpty()
+
+    fun snapshotDataRoot(context: Context): String? = prefs(context).getString("rx.dataRoot", null)
+
+    fun snapshotVersion(context: Context): Int = prefs(context).getInt("rx.version", -1)
+
+    fun snapshotLanguage(context: Context): String? = prefs(context).getString("rx.lang", null)
+
+    /** Whether this device keeps receiving slots while ARMSX2 is in the background (off unless asked for). */
+    fun background(context: Context): Boolean = prefs(context).getBoolean("background", false)
+
+    fun setBackground(context: Context, on: Boolean) {
+        prefs(context).edit().putBoolean("background", on).commit()
     }
 
     fun find(context: Context, id: String): SlotSyncPeer? = all(context).firstOrNull { it.id == id }

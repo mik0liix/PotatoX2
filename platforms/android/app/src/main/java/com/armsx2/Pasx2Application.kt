@@ -31,6 +31,9 @@ class Pasx2Application : Application(), ImageLoaderFactory {
 
 	override fun onCreate() {
 		super.onCreate()
+		// The background slot receiver's own process (SlotSyncService) needs none of the app's
+		// start-up work: keeping it bare is what makes it cheap to leave running.
+		if (getProcessName().endsWith(":slotsync")) return
 		com.armsx2.bugreport.BugReport.init(this)
 		installCrashLogging()
 		PerfLogWriter.start(this)

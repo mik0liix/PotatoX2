@@ -52,4 +52,9 @@ internal val SLOTSYNC_EN: Map<String, String> = mapOf(
     "slotsync.batches.failed" to "Could not switch the batch.",
     "slotsync.send.noneTicked" to "No device is ticked for sending. Tick one in Pair device.",
     "slotsync.pair.tickHint" to "Ticked devices get the slots when you press Send.",
+    "slotsync.bg.label" to "Receive in the background",
+    "slotsync.bg.hint" to "Slots arrive even when ARMSX2 is closed or the screen is off. It only waits on the network, so it costs almost no battery; a small notification shows while it is on.",
+    "slotsync.bg.channel" to "Slot receiving",
+    "slotsync.bg.title" to "Ready to receive slots",
+    "slotsync.bg.text" to "Paired devices can send save slots here.",
 )

@@ -185,6 +185,26 @@ fun SlotSyncPairingOverlay(onClose: () -> Unit) {
                         }
                     }
                     Text(str("slotsync.pair.tickHint"), fontSize = 12.sp, color = Color(0xFF9AA0A6))
+                    Spacer(Modifier.height(10.dp))
+                    // Background receiving: off unless the player turns it on.
+                    var background by remember { mutableStateOf(SlotSync.backgroundEnabled(context)) }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        ConfirmButton(
+                            label = if (background) "☑" else "☐",
+                            id = "$layer.background",
+                            onClick = {
+                                background = !background
+                                SlotSync.setBackgroundEnabled(context, background)
+                            },
+                            container = if (background) MaterialTheme.colorScheme.primaryContainer
+                            else MaterialTheme.colorScheme.surfaceVariant,
+                            content = if (background) MaterialTheme.colorScheme.onPrimaryContainer
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(str("slotsync.bg.label"), fontSize = 14.sp)
+                    }
+                    Text(str("slotsync.bg.hint"), fontSize = 12.sp, color = Color(0xFF9AA0A6))
                 }
                 Spacer(Modifier.height(14.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
