@@ -24,6 +24,7 @@
 #include "fmt/format.h"
 
 #include <cctype>
+#include <cstdio>
 #include <cstring>
 #include <set>
 #include <algorithm>
@@ -168,6 +169,7 @@ namespace
 	{
 		std::string type, name;
 		u32 offset;
+		std::string prec; // "mediump " when the block declares it so: the step's copy is read at the same precision
 	};
 
 	// std140 layout of the cb1 block.
@@ -190,6 +192,14 @@ namespace
 			if (a == std::string::npos)
 				continue;
 			f = f.substr(a);
+			std::string prec;
+			for (const char* q : {"mediump ", "highp ", "lowp "})
+				if (f.rfind(q, 0) == 0)
+				{
+					prec = q;
+					f = f.substr(f.find_first_not_of(" \t", std::strlen(q)));
+					break;
+				}
 			const size_t sp = f.find_first_of(" \t");
 			std::string type = f.substr(0, sp), name = f.substr(f.find_first_not_of(" \t", sp));
 			while (!name.empty() && std::isspace(static_cast<unsigned char>(name.back())))
@@ -210,7 +220,7 @@ namespace
 			else
 				return false;
 			off = (off + align - 1) & ~(align - 1);
-			fields.push_back({type, name, off});
+			fields.push_back({type, name, off, prec});
 			off += size;
 		}
 		return !fields.empty();
@@ -359,7 +369,7 @@ std::string GSDeviceVK::GenerateFusedSource(const FuseProgram& prog, const FuseG
 		}
 		sec += "struct VSO" + sfx + " {" + vso + "};\nVSO" + sfx + " vsIn" + sfx + ";\nvec4 o" + sfx + ";\n";
 		for (const Field& f : fields)
-			sec += f.type + " " + f.name + sfx + " = " +
+			sec += f.prec + f.type + " " + f.name + sfx + " = " +
 				   ConstOf(f, reinterpret_cast<const u8*>(&st.cb), sizeof(st.cb)) + ";\n";
 
 		for (const Item& it : items)
@@ -589,6 +599,14 @@ bool GSDeviceVK::ProveSourceDead(const FuseProgram& prog)
 					drop |= 1u << sl;
 			Console.WriteLn("Fused proof: step %zu depends on slots %02x%s, S memory slots among them %02x", k, dom,
 				(groups & 0x100) ? " and the pixel position" : "", drop);
+#ifdef __ANDROID__
+			if (char v[PROP_VALUE_MAX] = {}; __system_property_get("debug.armsx2.fusedump", v) > 0 && v[0] == '1')
+				if (FILE* f = std::fopen(fmt::format("/sdcard/Android/data/com.armsx2/files/fuseprobe{}.frag", k).c_str(), "w"))
+				{
+					std::fwrite(frag.data(), 1, frag.size(), f);
+					std::fclose(f);
+				}
+#endif
 			if (drop)
 			{
 				opt.compute = true;
@@ -814,8 +832,12 @@ static bool FuseAsyncOn()
 	return on;
 }
 
-u8 GSDeviceVK::CreateFusedShader(const FuseProgram& prog)
+u8 GSDeviceVK::CreateFusedShader(const FuseProgram& prog_in)
 {
+	FuseProgram prog = prog_in;
+	for (FuseStep& s : prog.steps)
+		s.cb = CompletePSConstants(s.cb);
+
 	std::string key;
 	auto put = [&](const void* p, size_t n) { key.append(static_cast<const char*>(p), n); };
 	put(&prog.base, sizeof(prog.base));

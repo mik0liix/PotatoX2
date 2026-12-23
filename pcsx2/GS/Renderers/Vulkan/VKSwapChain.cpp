@@ -24,6 +24,8 @@
 
 // Bench telemetry: the image count of the last swap chain made (PerformanceMetrics, ARMSX2PERF).
 std::atomic<int> g_bench_vk_images{0};
+std::mutex g_vk_driver_text_mutex; // the Vulkan device and driver in use, for the perf log
+std::string g_vk_driver_text;
 // Bench telemetry: the present mode of the last swap chain made (VkPresentModeKHR; ARMSX2PERF pmode).
 std::atomic<int> g_bench_vk_pmode{-1};
 // Mailbox with 3 images unless the menu's FIFO switch (EmuCore/GS/DisableMailboxPresentation) or debug.armsx2.vkpmode /

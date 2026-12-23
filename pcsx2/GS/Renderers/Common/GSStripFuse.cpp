@@ -26,6 +26,7 @@
 
 #include "common/Console.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -33,6 +34,10 @@
 #ifdef __ANDROID__
 #include <sys/system_properties.h>
 #endif
+
+// Runs drawn fused and runs that fell back to their own order, for the perf log ("fuse="): the fallback keeps the picture
+// right, so without a count a fusion that stopped working does not show (2026-12-21 to 23 it was off unnoticed).
+std::atomic<u64> g_strip_fuse_runs[2];
 
 namespace
 {
@@ -280,6 +285,7 @@ void GSDevice::StripFuseEmit()
 	if (!fuse)
 	{
 		m_strip_fuse_fallback++;
+		g_strip_fuse_runs[1].fetch_add(1, std::memory_order_relaxed);
 		StripFuseEmitInOrder(0);
 		m_strip_fuse.clear();
 		return;
@@ -295,6 +301,7 @@ void GSDevice::StripFuseEmit()
 	if (!T)
 	{
 		m_strip_fuse_fallback++;
+		g_strip_fuse_runs[1].fetch_add(1, std::memory_order_relaxed);
 		StripFuseEmitInOrder(0);
 		m_strip_fuse.clear();
 		return;
@@ -359,6 +366,7 @@ void GSDevice::StripFuseEmit()
 	StripFuseEmitInOrder(strips * 3);
 	m_strip_fuse.clear();
 	m_strip_fuse_fused++;
+	g_strip_fuse_runs[0].fetch_add(1, std::memory_order_relaxed);
 
 	if (((m_strip_fuse_fused + m_strip_fuse_fallback) % 600) == 1)
 		Console.WriteLn("GS: strip fusion %u fused, %u in order (X %dx%d, %zu strips)", m_strip_fuse_fused,
@@ -375,6 +383,7 @@ void GSDevice::StripFuseEmitShader(size_t strips)
 {
 	auto in_order = [&]() {
 		m_strip_fuse_fallback++;
+		g_strip_fuse_runs[1].fetch_add(1, std::memory_order_relaxed);
 		StripFuseEmitInOrder(0);
 		m_strip_fuse.clear();
 	};
@@ -486,6 +495,7 @@ void GSDevice::StripFuseEmitShader(size_t strips)
 	StripFuseEmitInOrder(strips * 3);
 	m_strip_fuse.clear();
 	m_strip_fuse_fused++;
+	g_strip_fuse_runs[0].fetch_add(1, std::memory_order_relaxed);
 	if (((m_strip_fuse_fused + m_strip_fuse_fallback) % 600) == 1)
 		Console.WriteLn("GS: fused shader %u runs, %u in order (%zu strips, shader %u)", m_strip_fuse_fused,
 			m_strip_fuse_fallback, strips, id);

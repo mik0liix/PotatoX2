@@ -1390,6 +1390,9 @@ bool GSDeviceVK::ProcessDeviceExtensions()
 	return true;
 }
 
+extern std::mutex g_vk_driver_text_mutex; // VKSwapChain.cpp
+extern std::string g_vk_driver_text;
+
 void GSDeviceVK::ResolveDeviceIdentity(u32 max_push_descriptors)
 {
 	// The driver context feeds the driver-bug database, ported from sashkinbro/EmuCoreX with his
@@ -1415,6 +1418,12 @@ void GSDeviceVK::ResolveDeviceIdentity(u32 max_push_descriptors)
 		driver_context.driver_id = static_cast<u32>(m_device_driver_properties.driverID);
 		driver_context.driver_name = m_device_driver_properties.driverName;
 		driver_context.driver_info = m_device_driver_properties.driverInfo;
+	}
+	{
+		// For the perf log's header: which driver a log from someone else's phone ran on.
+		std::lock_guard<std::mutex> lock(g_vk_driver_text_mutex);
+		g_vk_driver_text = std::string(m_device_properties.deviceName) + " | " + m_device_driver_properties.driverName + " " +
+			m_device_driver_properties.driverInfo;
 	}
 	m_gpu_profile = GpuProfileDetector::Resolve(
 		GSConfig.AndroidGpuProfileOverride, std::string_view(), m_device_properties.deviceName,
@@ -2287,8 +2296,13 @@ void GSDeviceVK::ReadGPUTiming(u32 index)
 			// if we didn't write the timestamp at the start of the cmdbuffer (just enabled timing), the first TS will be zero
 			if (timestamps[0] > 0 && m_gpu_timing_enabled)
 			{
-				const double ns_diff =
-					(timestamps[1] - timestamps[0]) * static_cast<double>(m_device_properties.limits.timestampPeriod);
+				// The frames in flight overlap: a command buffer's first timestamp can be written while the one before it is
+				// still running, so its span holds its wait in the queue too (a log from a G80 had 26.8 ms of "GPU time" in 20.5
+				// ms frames). Only what lies past the end of the previous span is counted: the time the GPU was busy.
+				const u64 begin = std::max(timestamps[0], m_last_gpu_end);
+				const double ns_diff = (timestamps[1] > begin) ?
+					(timestamps[1] - begin) * static_cast<double>(m_device_properties.limits.timestampPeriod) : 0.0;
+				m_last_gpu_end = timestamps[1];
 				m_accumulated_gpu_time += ns_diff / 1000000.0;
 			}
 			if (resources.spin_id >= 0)
@@ -10872,7 +10886,9 @@ void GSDeviceVK::SetVSConstantBuffer(const GSHWDrawConfig::VSConstantBuffer& cb)
 		m_dirty_flags |= DIRTY_FLAG_VS_CONSTANT_BUFFER;
 }
 
-void GSDeviceVK::SetPSConstantBuffer(const GSHWDrawConfig::PSConstantBuffer& cb_in)
+// The constants worked out from the others once per draw. Also run on the steps of a fused shader, which carries them as
+// literals (CreateFusedShader): anything the shaders read must be filled in here, not at the upload.
+GSHWDrawConfig::PSConstantBuffer GSDeviceVK::CompletePSConstants(const GSHWDrawConfig::PSConstantBuffer& cb_in)
 {
 	// The GS coordinate's per-draw constants (tfx.glsl GS_COORD16), from values already in the buffer, so they
 	// never make it dirty on their own.
@@ -10923,7 +10939,12 @@ void GSDeviceVK::SetPSConstantBuffer(const GSHWDrawConfig::PSConstantBuffer& cb_
 		// NativeTexelGrid.w (unused): the one-read filter's row step / 16 (GsCoord1.x / 16, exact: a power of two).
 		cb.NativeTexelGrid.w = cb.GsCoord1.x * (1.0f / 16.0f);
 	}
-	if (m_ps_cb_cache.Update(cb))
+	return cb;
+}
+
+void GSDeviceVK::SetPSConstantBuffer(const GSHWDrawConfig::PSConstantBuffer& cb)
+{
+	if (m_ps_cb_cache.Update(CompletePSConstants(cb)))
 		m_dirty_flags |= DIRTY_FLAG_PS_CONSTANT_BUFFER;
 }
 

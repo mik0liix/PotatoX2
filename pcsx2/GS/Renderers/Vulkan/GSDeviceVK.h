@@ -515,6 +515,7 @@ private:
 
 	VkQueryPool m_timestamp_query_pool = VK_NULL_HANDLE;
 	float m_accumulated_gpu_time = 0.0f;
+	u64 m_last_gpu_end = 0; // the last timed command buffer's end, in timestamp ticks
 	bool m_gpu_timing_enabled = false;
 	bool m_gpu_timing_supported = false;
 
@@ -1178,6 +1179,7 @@ public:
 
 	void SetVSConstantBuffer(const GSHWDrawConfig::VSConstantBuffer& cb);
 	void SetPSConstantBuffer(const GSHWDrawConfig::PSConstantBuffer& cb);
+	static GSHWDrawConfig::PSConstantBuffer CompletePSConstants(const GSHWDrawConfig::PSConstantBuffer& cb_in);
 	void SetVSPushConstants(u32 base_vertex, u32 base_index = 0, bool force_update = false);
 	bool BindDrawPipeline(const PipelineSelector& p);
 

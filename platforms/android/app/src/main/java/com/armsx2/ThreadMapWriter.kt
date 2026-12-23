@@ -158,6 +158,7 @@ object ThreadMapWriter {
                 if (c > 0) out.append(',')
                 out.append(readInt("/sys/devices/system/cpu/cpu$c/cpufreq/scaling_cur_freq")?.div(1000) ?: 0)
             }
+            gpuClock?.let { out.append(" gpu=").append((File(it).runCatching { readText().trim().toLong() }.getOrNull() ?: 0L) / 1_000_000L) }
             out.append('\n')
             for ((tid, a) in threads) {
                 if (a.run >= 1_000_000L) {
@@ -190,6 +191,13 @@ object ThreadMapWriter {
                 sink = null
             }
         }
+    }
+
+    /** The GPU's clock (devfreq), where this phone lets an app read it. */
+    private val gpuClock: String? by lazy {
+        File("/sys/class/devfreq").list()?.firstOrNull { it.contains("mali", true) || it.contains("gpu", true) }
+            ?.let { "/sys/class/devfreq/$it/cur_freq" }
+            ?.takeIf { p -> runCatching { File(p).readText().trim().toLong() }.isSuccess }
     }
 
     private fun allowed(tid: Int): String = runCatching {

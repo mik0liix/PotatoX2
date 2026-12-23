@@ -323,6 +323,9 @@ extern int g_android_affinity_mode;
 extern std::atomic<u64> g_bench_gs_present_wait_ns;
 extern std::atomic<int> g_bench_vk_present_thread;
 extern std::atomic<int> g_bench_vk_images;
+extern std::mutex g_vk_driver_text_mutex;
+extern std::string g_vk_driver_text;
+extern std::atomic<u64> g_strip_fuse_runs[2]; // GSStripFuse.cpp
 extern std::atomic<int> g_bench_vk_pmode;
 extern std::atomic<u64> g_bench_gsb_spin_ns;
 extern std::atomic<u64> g_bench_present_thread_ns;
@@ -369,6 +372,10 @@ static void PerfFileAppendWindow(const char* line)
 		s_perffile_serial = serial;
 		s_perffile_last_cfg.clear();
 		s_perffile_pending += "# game serial=" + serial + " title=" + VMManager::GetTitle(true) + "\n";
+		{
+			std::lock_guard<std::mutex> driver_lock(g_vk_driver_text_mutex);
+			s_perffile_pending += "# gpu " + g_vk_driver_text + "\n";
+		}
 		for (u32 i = 0; i < cpus; i++)
 		{
 			char path[96], row[160];
@@ -404,6 +411,16 @@ static void PerfFileAppendWindow(const char* line)
 		char narrow[24]; // the narrow-tier placement: -2 not in force, else the owner (0 EE, 1 VU1, 2 GS front)
 		std::snprintf(narrow, sizeof(narrow), " narrow=%d", VMManager::Internal::GetNarrowTierOwner());
 		s_perffile_pending += narrow;
+		// Render pass fusion this window: runs drawn fused / runs that fell back to their own order.
+		static u64 s_last_fuse[2] = {};
+		u64 fuse[2];
+		for (int i = 0; i < 2; i++)
+		{
+			const u64 now = g_strip_fuse_runs[i].load(std::memory_order_relaxed);
+			fuse[i] = now - s_last_fuse[i];
+			s_last_fuse[i] = now;
+		}
+		s_perffile_pending += fmt::format(" fuse={}/{}", fuse[0], fuse[1]);
 	}
 	s_perffile_pending += "\n";
 	if (s_perffile_pending.size() > (1u << 20)) // nobody is collecting it: keep the newest part
