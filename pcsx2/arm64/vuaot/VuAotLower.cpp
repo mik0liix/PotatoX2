@@ -2427,6 +2427,10 @@ namespace vuaot
 				const Inst& in = I(v);
 				if (!emit_[v] || !(in.op == Op::LoadQ || in.op == Op::LoadI || in.op == Op::StoreQ || in.op == Op::StoreI))
 					continue;
+				// A load that repeats another one is that one's value and emits nothing (One). Scheduling can put it ahead
+				// of the load it repeats: as a group's first access it would leave the pointer unmade.
+				if (canon_[v] != v || folded_[v])
+					continue;
 				ValueId root = C(in.args[1]);
 				u32 cv;
 				if (ConstOf(root, cv))
