@@ -62,7 +62,8 @@ namespace vuaot
 		struct MemRef
 		{
 			bool store;
-			Aff addr; // includes the offset immediate
+			Aff addr;      // includes the offset immediate
+			u8 mask = 0xf; // the fields it touches (accesses with no common field never overlap)
 		};
 		struct CondRef
 		{
@@ -78,6 +79,13 @@ namespace vuaot
 			u8 q[15];
 			s16 k[15];
 			s32 c = 0;
+		};
+
+		struct HazGroup
+		{
+			Lin diff, stride;                       // base difference (no constant) and stride, forms in the VI
+			std::vector<std::pair<s32, u8>> cs;     // distinct constant parts, each with its first dt
+			s32 cmin = 0, cmax = 0;
 		};
 
 		struct Desc
@@ -97,6 +105,20 @@ namespace vuaot
 			Lin condA0[8], condAd[8], condB0[8], condBd[8];
 			Lin mem0[16], memd[16];
 			Lin indStep[16];
+			std::vector<std::pair<u8, u8>> hazPairs; // (store, access) with unequal strides: checked one by one
+			std::vector<HazGroup> hazGroups;         // equal-stride pairs by base difference
+			std::vector<Lin> memForms;               // distinct address forms without constants (at most 32)
+			u8 mem0Form[16] = {}, memdForm[16] = {};
+			bool hazNever = false;                   // a pair that always overlaps: never enter
+			// the VI the overlap verdict depends on, and the last two verdicts by their values
+			// (VU1 code fills two buffers in turn: the same few values come back)
+			std::vector<Lin> hazKey; // distinct forms (base differences, strides) the verdict depends on
+			struct HazMemo
+			{
+				s32 v[24];
+				bool valid = false, hit = false;
+			} hazMemo[2];
+			u8 hazNext = 0;
 		};
 
 		static s32 Eval(const Aff& a, const s32* vi)
@@ -156,6 +178,35 @@ namespace vuaot
 			ld = ToLin(kd, cd);
 		}
 
+		// Does store i at some trip of a group hit access k at the same or a later trip of it
+		// (k later in the trip: the same trip counts)? Addresses wrap at VU memory's 1024 qwords.
+		static bool Hazard(size_t i, size_t k, s32 m0i, s32 mdi, s32 m0k, s32 mdk)
+		{
+			for (int dt = (k > i ? 0 : 1); dt < 4; dt++)
+			{
+				if (mdi == mdk)
+				{
+					if (((m0i - m0k - dt * mdk) & 0x3ff) == 0)
+						return true;
+					continue;
+				}
+				for (int t = 0; t + dt < 4; t++)
+					if (((m0i + t * mdi - m0k - (t + dt) * mdk) & 0x3ff) == 0)
+						return true;
+			}
+			return false;
+		}
+
+		static bool SameVars(const Lin& a, const Lin& b)
+		{
+			if (a.n != b.n)
+				return false;
+			for (int j = 0; j < a.n; j++)
+				if (a.q[j] != b.q[j] || a.k[j] != b.k[j])
+					return false;
+			return true;
+		}
+
 		static void Prepare(Desc* d)
 		{
 			for (size_t i = 0; i < d->conds.size(); i++)
@@ -165,6 +216,147 @@ namespace vuaot
 			}
 			for (size_t i = 0; i < d->mems.size(); i++)
 				Forms(d, d->mems[i].addr, d->mem0[i], d->memd[i]);
+			d->memForms.clear();
+			const auto formOf = [&](Lin l) {
+				l.c = 0;
+				for (size_t j = 0; j < d->memForms.size(); j++)
+					if (SameVars(d->memForms[j], l))
+						return static_cast<u8>(j);
+				d->memForms.push_back(l);
+				return static_cast<u8>(d->memForms.size() - 1);
+			};
+			for (size_t i = 0; i < d->mems.size(); i++)
+			{
+				d->mem0Form[i] = formOf(d->mem0[i]);
+				d->memdForm[i] = formOf(d->memd[i]);
+			}
+			// store/access pairs. Equal strides (the same linear form): the pair overlaps when
+			// (base difference + c - dt * stride) is a multiple of 1024 for a dt of the group, its
+			// base difference a form in the VI and c a constant. Pairs with the same base
+			// difference and stride share a group, which takes that form and the stride once per
+			// entry and tests only its distinct c; a group whose whole range holds no multiple
+			// of 1024 is passed at once. Other pairs are checked one by one.
+			d->hazPairs.clear();
+			d->hazGroups.clear();
+			d->hazNever = false;
+			const auto toArr = [](const Lin& l, s32* a) {
+				for (int q = 0; q < 16; q++)
+					a[q] = 0;
+				for (int j = 0; j < l.n; j++)
+					a[l.q[j]] = l.k[j];
+			};
+			for (size_t i = 0; i < d->mems.size(); i++)
+			{
+				if (!d->mems[i].store)
+					continue;
+				for (size_t k = 0; k < d->mems.size(); k++)
+				{
+					if (!(d->mems[i].mask & d->mems[k].mask))
+						continue; // no common field
+					const Lin &a0 = d->mem0[i], &b0 = d->mem0[k], &ad = d->memd[i], &bd = d->memd[k];
+					if (!(SameVars(ad, bd) && ad.c == bd.c))
+					{
+						d->hazPairs.push_back({static_cast<u8>(i), static_cast<u8>(k)});
+						continue;
+					}
+					s32 x[16], y[16];
+					toArr(a0, x);
+					toArr(b0, y);
+					for (int q = 0; q < 16; q++)
+						x[q] -= y[q];
+					const Lin diff = ToLin(x, 0);
+					const s32 c = a0.c - b0.c;
+					const u8 dt0 = k > i ? 0 : 1;
+					HazGroup* g = nullptr;
+					for (HazGroup& h : d->hazGroups)
+						if (SameVars(h.diff, diff) && SameVars(h.stride, ad) && h.stride.c == ad.c)
+							g = &h;
+					if (!g)
+					{
+						d->hazGroups.push_back({diff, ad, {}, 0, 0});
+						g = &d->hazGroups.back();
+					}
+					bool found = false;
+					for (auto& [cc, dd] : g->cs)
+						if (cc == c)
+						{
+							dd = std::min(dd, dt0);
+							found = true;
+						}
+					if (!found)
+						g->cs.push_back({c, dt0});
+				}
+			}
+			for (HazGroup& g : d->hazGroups)
+			{
+				g.cmin = g.cs[0].first, g.cmax = g.cs[0].first;
+				for (auto [c, dt] : g.cs)
+					g.cmin = std::min(g.cmin, c), g.cmax = std::max(g.cmax, c);
+				// both forms constants: settled now
+				if (!g.diff.n && !g.stride.n)
+					for (auto [c, dt] : g.cs)
+						for (int t = dt; t < 4; t++)
+							if (((c - t * g.stride.c) & 0x3ff) == 0)
+								d->hazNever = true;
+			}
+			{
+				// the verdict is a function of these forms' values: base differences and strides
+				// (not the bases themselves, which move with the buffer in use)
+				d->hazKey.clear();
+				const auto take = [&](const Lin& l) {
+					if (!l.n)
+						return;
+					for (const Lin& o : d->hazKey)
+						if (SameVars(o, l) && o.c == l.c)
+							return;
+					d->hazKey.push_back(l);
+				};
+				for (const HazGroup& g : d->hazGroups)
+				{
+					Lin dv = g.diff;
+					dv.c = 0;
+					take(dv), take(g.stride);
+				}
+				for (auto [i, k] : d->hazPairs)
+					take(d->mem0[i]), take(d->memd[i]), take(d->mem0[k]), take(d->memd[k]);
+				// only linearly independent forms: the others are combinations of them, their
+				// values fixed by these (Gaussian elimination over the VI coefficients)
+				{
+					std::vector<Lin> basis;
+					std::vector<std::array<double, 16>> rows;
+					for (const Lin& l : d->hazKey)
+					{
+						std::array<double, 16> v{};
+						for (int j = 0; j < l.n; j++)
+							v[l.q[j]] = l.k[j];
+						for (const auto& r : rows)
+						{
+							int piv = 0;
+							while (piv < 16 && std::fabs(r[piv]) < 1e-9)
+								piv++;
+							const double f = v[piv] / r[piv];
+							for (int q = 0; q < 16; q++)
+								v[q] -= f * r[q];
+						}
+						bool indep = false;
+						for (int q = 0; q < 16; q++)
+							indep |= std::fabs(v[q]) > 1e-9;
+						if (indep)
+						{
+							rows.push_back(v);
+							Lin b = l;
+							b.c = 0;
+							basis.push_back(b);
+						}
+					}
+					d->hazKey = basis;
+				}
+				d->hazMemo[0].valid = d->hazMemo[1].valid = false;
+			}
+			d->hazGroups.erase(std::remove_if(d->hazGroups.begin(), d->hazGroups.end(), [](const HazGroup& g) { return !g.diff.n && !g.stride.n; }),
+				d->hazGroups.end());
+			if (std::getenv("PCSX2_VU_VECDUMP"))
+				std::fprintf(stderr, "[vec] hazard pc=%04x groups %zu pairs %zu never %d\n", d->headPc, d->hazGroups.size(), d->hazPairs.size(), d->hazNever);
 			for (int i = 0; i < d->nInd; i++)
 			{
 				Aff self;
@@ -175,10 +367,47 @@ namespace vuaot
 			d->ready = true;
 		}
 
+		// The overlap verdict from scratch (the helper keeps it by the VI values it depends on).
+		static bool HazardScan(const Desc* d, const VURegs* regs, const s32* m0, const s32* md)
+		{
+			const auto ev = [&](const Lin& l) {
+				s32 v = l.c;
+				for (int i = 0; i < l.n; i++)
+					v += l.k[i] * static_cast<s32>(static_cast<u16>(regs->VI[l.q[i]].UL));
+				return v;
+			};
+			if (d->hazNever)
+				return true;
+			for (const HazGroup& g : d->hazGroups)
+			{
+				const s32 D = ev(g.diff), s = ev(g.stride);
+				// every value D + c - dt * s (dt 0..3) lies in [lo, hi]: no multiple of 1024, no overlap
+				const s32 lo = D + g.cmin - std::max(0, 3 * s), hi = D + g.cmax - std::min(0, 3 * s);
+				if ((hi >> 10) == ((lo - 1) >> 10))
+					continue;
+				for (auto [c, dt] : g.cs)
+					for (int t = dt; t < 4; t++)
+						if (((D + c - t * s) & 0x3ff) == 0)
+							return true;
+			}
+			for (const auto& [i, k] : d->hazPairs)
+				if (Hazard(i, k, m0[i], md[i], m0[k], md[k]))
+					return true;
+			return false;
+		}
+
+		// Whole trips always left to the scalar code after the kernel (PCSX2_VU_VECLEAVE; 1 measured
+		// only -0.2% on the GoW2 captures, not worth the flag pipeline's margin).
+		static int LeaveTrips()
+		{
+			static const int l = std::getenv("PCSX2_VU_VECLEAVE") ? std::atoi(std::getenv("PCSX2_VU_VECLEAVE")) : 2;
+			return l;
+		}
+
 		// The fewest groups worth the kernel's entry and exit.
 		static int MinGroups()
 		{
-			static const int g = std::getenv("PCSX2_VU_VECMING") ? std::atoi(std::getenv("PCSX2_VU_VECMING")) : 8; // measured on the GoW2 captures: 4 -> -2.0%, 6 -> -4.2%, 8 -> -4.3%, 12/16 less
+			static const int g = std::getenv("PCSX2_VU_VECMING") ? std::atoi(std::getenv("PCSX2_VU_VECMING")) : 5; // measured on the GoW2 captures (cheap entry, 2026-12-22): 4/6/7/8 cost more than 5
 			return g;
 		}
 
@@ -212,6 +441,8 @@ namespace vuaot
 			static const bool dump = std::getenv("PCSX2_VU_VECDUMP") != nullptr;
 			static const int maxG = std::getenv("PCSX2_VU_VECMAXG") ? std::atoi(std::getenv("PCSX2_VU_VECMAXG")) : 256; // 1024 trips: VU memory's size
 			d->calls++;
+			if (dump)
+				std::fprintf(stderr, "[vec] call pc=%04x\n", d->headPc);
 			// the budget first: it bounds everything else
 			s32& cycles = *reinterpret_cast<s32*>(flagBase + d->offCycles);
 			const s32 room = cycles - d->maxNeed;
@@ -231,12 +462,12 @@ namespace vuaot
 				return v;
 			};
 			// whole trips before the loop leaves (only as many as G could use)
-			int R = 4 * G + 2;
+			int R = 4 * G + LeaveTrips();
 			for (size_t i = 0; i < d->conds.size(); i++)
 			{
 				R = HoldTrips(d->conds[i].op, ev(d->condA0[i]), ev(d->condAd[i]), ev(d->condB0[i]), ev(d->condBd[i]), R);
 			}
-			G = std::min(G, (R - 2) / 4);
+			G = std::min(G, (R - LeaveTrips()) / 4);
 			if (G < MinGroups())
 			{
 				if (dump)
@@ -245,33 +476,66 @@ namespace vuaot
 			}
 			const size_t nm = d->mems.size();
 			s32 m0[16], md[16];
-			for (size_t i = 0; i < nm; i++)
 			{
-				m0[i] = ev(d->mem0[i]);
-				md[i] = ev(d->memd[i]);
+				// each distinct form (no constant) once, then its accesses' constants
+				s32 fv[32];
+				for (size_t j = 0; j < d->memForms.size(); j++)
+					fv[j] = ev(d->memForms[j]);
+				for (size_t i = 0; i < nm; i++)
+				{
+					m0[i] = fv[d->mem0Form[i]] + d->mem0[i].c;
+					md[i] = fv[d->memdForm[i]] + d->memd[i].c;
+				}
 			}
-			// memory order: within a group every load runs before every store
-			for (size_t i = 0; i < nm; i++)
+			// memory order: within a group every load runs before every store (the pairs Prepare
+			// could not settle from the code alone)
+			if (d->hazNever)
+				return 0;
+			static const bool noMemo = std::getenv("PCSX2_VU_VECNOHAZMEMO") != nullptr;
+			const int nKey = static_cast<int>(d->hazKey.size());
+			s32 key[24];
+			bool useMemo = !noMemo && nKey <= 24;
+			for (int j = 0; j < nKey && useMemo; j++)
+				key[j] = ev(d->hazKey[j]);
+			const auto same = [&](const Desc::HazMemo& m) {
+				if (!m.valid)
+					return false;
+				for (int j = 0; j < nKey; j++)
+					if (m.v[j] != key[j])
+						return false;
+				return true;
+			};
+			if (dump)
 			{
-				if (!d->mems[i].store)
-					continue;
-				for (size_t k = 0; k < nm; k++)
-					for (int dt = (k > i ? 0 : 1); dt < 4; dt++)
-					{
-						if (md[i] == md[k])
-						{
-							if (((m0[i] - m0[k] - dt * md[k]) & 0x3ff) == 0)
-							{
-								if (dump)
-									std::fprintf(stderr, "[vec] reject pc=%04x hazard\n", d->headPc);
-								return 0;
-							}
-							continue;
-						}
-						for (int t = 0; t + dt < 4; t++)
-							if (((m0[i] + t * md[i] - m0[k] - (t + dt) * md[k]) & 0x3ff) == 0)
-								return 0;
-					}
+				std::fprintf(stderr, "[vec] key pc=%04x", d->headPc);
+				for (int j = 0; j < nKey && useMemo; j++)
+					std::fprintf(stderr, " %d", key[j]);
+				std::fprintf(stderr, "\n");
+			}
+			int memo = -1;
+			if (useMemo)
+				memo = same(d->hazMemo[0]) ? 0 : same(d->hazMemo[1]) ? 1 : -1;
+			bool hit = false;
+			if (memo >= 0)
+				hit = d->hazMemo[memo].hit;
+			else
+			{
+				hit = HazardScan(d, regs, m0, md);
+				if (useMemo)
+				{
+					Desc::HazMemo& m = d->hazMemo[d->hazNext];
+					d->hazNext ^= 1;
+					for (int j = 0; j < nKey; j++)
+						m.v[j] = key[j];
+					m.hit = hit;
+					m.valid = true;
+				}
+			}
+			if (hit)
+			{
+				if (dump)
+					std::fprintf(stderr, "[vec] reject pc=%04x hazard\n", d->headPc);
+				return 0;
 			}
 			// the kernel walks each address with a pointer: no access may wrap VU memory in the run
 			for (size_t i = 0; i < nm; i++)
@@ -339,6 +603,10 @@ namespace vuaot
 			LoadI, // ILW: one integer lane of four trips
 			IAluV, // integer op on per-trip values
 			Mfir,  // MFIR of a per-trip value
+			MacF,  // the MAC word of an FMAC result, per trip (only where a flag read needs it)
+			FlagRd, // FMAND / FMEQ / FMOR of a MAC word and a VI
+			Mtir,  // MTIR: a VF lane's bits as a per-trip VI
+			StoreI, // ISW: a VI into fields of four trips' quadwords
 		};
 		struct Step
 		{
@@ -366,11 +634,16 @@ namespace vuaot
 			std::set<std::pair<int, ValueId>> vint;      // per-trip integer values (in vector lanes)
 			std::map<std::pair<int, ValueId>, std::pair<Aff, Aff>> ivOps; // IAluV: affine operands (bad = a per-trip one)
 			mutable std::set<int> readStart;            // VI whose trip-start value something reads
+			std::set<int> carVI;                        // VI carried from trip to trip as a per-trip value (lane variables)
+			std::map<std::pair<int, ValueId>, Aff> viOp;  // FlagRd / StoreI: its VI operand (bad = a per-trip one)
+			std::set<int> needVI;                       // (planning) per-trip VI found read at trip start
 			u8* slots = nullptr;                        // carry slots, 16 bytes each
 			int nSlots = 0;
 		};
 
 		static bool IsLaneVar(u32 v) { return v < 132 || (v >= var::QL0 && v <= var::PL1) || v == var::I || v == var::R; }
+		static bool IsMacVar(u32 v) { return v >= var::M(0) && v <= var::M(3); }
+		static bool IsViVar(u32 v) { return v >= var::VI(1) && v <= var::VI(15); }
 		static bool IsFlagVar(u32 v) { return (v >= var::S(0) && v <= var::C(3)) || v == var::DIVFLAG; }
 
 		static bool IsFlagOp(Op op)
@@ -452,7 +725,7 @@ namespace vuaot
 		template <class F>
 		static void ForEachUse(const Plan& p, const Step& s, F&& fn);
 
-		static Plan* Build(const std::vector<const Function*>& fns, const LowerEnv& env, std::string& why)
+		static Plan* Build(const std::vector<const Function*>& fns, const LowerEnv& env, std::string& why, const std::set<int>& carVI, std::set<int>& needVI)
 		{
 			if (env.clampExtra || env.clampSign || env.softwareFlush || env.stickyAcc)
 			{
@@ -461,6 +734,7 @@ namespace vuaot
 			}
 			auto p = std::make_unique<Plan>();
 			p->fns = fns;
+			p->carVI = carVI;
 			const int N = static_cast<int>(fns.size());
 			p->envIn.resize(N);
 			p->viIn.resize(N);
@@ -469,14 +743,14 @@ namespace vuaot
 			std::map<u16, Aff> vi0;
 			for (u32 v = 0; v < var::Count; v++)
 			{
-				if (IsLaneVar(v))
+				if (IsLaneVar(v) || IsMacVar(v) || (IsViVar(v) && carVI.count(v - var::VI(0))))
 				{
 					Ref r;
 					r.k = RK::In;
 					r.var = static_cast<u16>(v);
 					env0[static_cast<u16>(v)] = r;
 				}
-				else if (v >= var::VI(1) && v <= var::VI(15))
+				if (v >= var::VI(1) && v <= var::VI(15))
 				{
 					Aff a;
 					a.coef[v - var::VI(0)] = 1;
@@ -486,6 +760,16 @@ namespace vuaot
 			std::map<u16, Ref> envCur = env0;
 			std::map<u16, Aff> viCur = vi0;
 			std::set<u16> written;
+			// a per-trip integer value: one computed in the trip (an ILW, an op on such values, a flag
+			// read, an MTIR) or a carried VI's value at node entry
+			const auto perTrip = [&](int n, ValueId x) {
+				if (!x)
+					return false;
+				if (p->vint.count({n, x}))
+					return true;
+				const Inst& in = p->fns[n]->insts[x];
+				return in.op == Op::LiveIn && IsViVar(in.var) && p->envIn[n].count(static_cast<u16>(in.var));
+			};
 			for (int n = 0; n < N; n++)
 			{
 				p->envIn[n] = envCur;
@@ -556,7 +840,7 @@ namespace vuaot
 								return nullptr;
 							}
 							p->memIdx[{n, v}] = static_cast<int>(p->desc->mems.size());
-							p->desc->mems.push_back({in.op == Op::StoreQ, a});
+							p->desc->mems.push_back({in.op == Op::StoreQ, a, in.mask});
 							p->aff[{n, v}] = a; // the address (for the emitter)
 							p->steps.push_back({in.op == Op::StoreQ ? SK::Store : SK::Load, static_cast<u8>(n), v});
 							break;
@@ -565,14 +849,14 @@ namespace vuaot
 						{
 							const LOp op = static_cast<LOp>(in.sub);
 							Aff a, b, r;
-							const bool perTrip = p->vint.count({n, in.args[0]}) || (in.args.size() > 1 && in.args[1] && p->vint.count({n, in.args[1]}));
-							if (!perTrip && !AffOf(*p, n, in.args[0], a))
+							const bool anyPerTrip = perTrip(n, in.args[0]) || (in.args.size() > 1 && perTrip(n, in.args[1]));
+							if (!anyPerTrip && !AffOf(*p, n, in.args[0], a))
 							{
 								why = "ialu operand";
 								return nullptr;
 							}
 							bool ok = false;
-							if (!perTrip && (op == LOp::IADD || op == LOp::ISUB))
+							if (!anyPerTrip && (op == LOp::IADD || op == LOp::ISUB))
 							{
 								if (AffOf(*p, n, in.args[1], b))
 								{
@@ -580,7 +864,7 @@ namespace vuaot
 									ok = true;
 								}
 							}
-							else if (!perTrip && (op == LOp::IADDIU || op == LOp::IADDI || op == LOp::ISUBIU))
+							else if (!anyPerTrip && (op == LOp::IADDIU || op == LOp::IADDI || op == LOp::ISUBIU))
 							{
 								r = a;
 								r.c += (op == LOp::ISUBIU) ? -in.imm : in.imm;
@@ -591,7 +875,7 @@ namespace vuaot
 								// per-trip operands (from ILW): the op on vector lanes; any affine operand
 								// must not change from trip to trip
 								const auto vOrInv = [&](ValueId x, Aff& af) {
-									if (p->vint.count({n, x}))
+									if (perTrip(n, x))
 									{
 										af = Aff();
 										af.bad = true;
@@ -608,6 +892,13 @@ namespace vuaot
 									p->ivOps[{n, v}] = {va, vb};
 									p->steps.push_back({SK::IAluV, static_cast<u8>(n), v});
 									break;
+								}
+								for (int k = 0; k < 2 && k < static_cast<int>(in.args.size()); k++)
+								{
+									const ValueId x = in.args[k];
+									if (x && f.insts[x].op == Op::LiveIn && IsViVar(f.insts[x].var) && !carVI.count(f.insts[x].var - var::VI(0)) &&
+										p->viIn[n].at(static_cast<u16>(f.insts[x].var)).Identity(f.insts[x].var - var::VI(0)))
+										needVI.insert(f.insts[x].var - var::VI(0));
 								}
 								why = "ialu kind";
 								return nullptr;
@@ -635,14 +926,14 @@ namespace vuaot
 								return nullptr;
 							}
 							p->memIdx[{n, v}] = static_cast<int>(p->desc->mems.size());
-							p->desc->mems.push_back({false, a});
+							p->desc->mems.push_back({false, a, in.mask});
 							p->vint.insert({n, v}); // (its value is data: never an affine one)
 							p->steps.push_back({SK::LoadI, static_cast<u8>(n), v});
 							break;
 						}
 						case Op::Mfir:
 						{
-							if (!p->vint.count({n, in.args[0]}))
+							if (!perTrip(n, in.args[0]))
 							{
 								why = "mfir source";
 								return nullptr;
@@ -693,6 +984,49 @@ namespace vuaot
 									else
 										envCur[static_cast<u16>(x)] = r;
 								}
+								else if (IsViVar(x) && carVI.count(x - var::VI(0)))
+								{
+									// a carried per-trip VI: its value as a lane variable
+									const Inst& ai = f.insts[a];
+									Ref r;
+									if (ai.op == Op::LiveIn && ai.var == x)
+										r = p->envIn[n].at(static_cast<u16>(x));
+									else if (perTrip(n, a))
+										r = RefOf(*p, n, a, 0);
+									else
+									{
+										// made from other VI: carry those too (a retry)
+									Aff af;
+									if (AffOf(*p, n, a, af))
+										for (int q = 1; q < 16; q++)
+											if (af.coef[q] && !carVI.count(q))
+												needVI.insert(q);
+									why = "carried vi not per-trip: " + ir::var::Name(x) + " op " + OpName(ai.op);
+										return nullptr;
+									}
+									if (r.k == RK::None)
+									{
+										why = "carried vi value";
+										return nullptr;
+									}
+									if (!(r.k == RK::In && r.var == x))
+										written.insert(static_cast<u16>(x));
+									envCur[static_cast<u16>(x)] = r;
+									Aff bad;
+									bad.bad = true;
+									viCur[static_cast<u16>(x)] = bad;
+								}
+								else if (IsMacVar(x))
+								{
+									const Ref r = RefOf(*p, n, a, 0);
+									const bool ok = (r.k == RK::In && IsMacVar(r.var)) || (r.k == RK::Op && p->fns[r.node]->insts[r.id].op == Op::MacFlags);
+									Ref none;
+									envCur[static_cast<u16>(x)] = ok ? r : none; // none: a value the kernel cannot make (a read of it is refused)
+									if (ok && !(r.k == RK::In && r.var == x))
+										written.insert(static_cast<u16>(x));
+									else
+										written.erase(static_cast<u16>(x));
+								}
 								else if (x >= var::VI(1) && x <= var::VI(15))
 								{
 									Aff a2;
@@ -727,11 +1061,84 @@ namespace vuaot
 							}
 							break;
 						}
+						case Op::FlagRead:
+						{
+							const LOp op = static_cast<LOp>(in.sub);
+							if (op != LOp::FMAND && op != LOp::FMEQ && op != LOp::FMOR)
+							{
+								why = "flagread kind";
+								return nullptr;
+							}
+							const Ref fr = RefOf(*p, n, in.args[0], 0);
+							const bool macOp = fr.k == RK::Op && p->fns[fr.node]->insts[fr.id].op == Op::MacFlags;
+							if (!macOp && !(fr.k == RK::In && IsMacVar(fr.var)))
+							{
+								why = "flagread source";
+								return nullptr;
+							}
+							Aff b;
+							if (perTrip(n, in.args[1]))
+								b.bad = true;
+							else if (!AffOf(*p, n, in.args[1], b))
+							{
+								why = "flagread vi";
+								return nullptr;
+							}
+							p->viOp[{n, v}] = b;
+							p->vint.insert({n, v});
+							p->steps.push_back({SK::FlagRd, static_cast<u8>(n), v});
+							break;
+						}
+						case Op::Mtir:
+						{
+							const Ref r = RefOf(*p, n, in.args[0], DecodeLower(in.word).fsf);
+							if (r.k == RK::None)
+							{
+								why = "mtir source";
+								return nullptr;
+							}
+							p->vint.insert({n, v});
+							p->steps.push_back({SK::Mtir, static_cast<u8>(n), v});
+							break;
+						}
+						case Op::StoreI:
+						{
+							Aff a, b;
+							if (!AffOf(*p, n, in.args[1], a))
+							{
+								why = "isw address not affine";
+								return nullptr;
+							}
+							a.c += in.imm;
+							if (perTrip(n, in.args[2]))
+								b.bad = true;
+							else if (!AffOf(*p, n, in.args[2], b))
+							{
+								why = "isw value";
+								return nullptr;
+							}
+							if (!p->desc)
+								p->desc = new Desc();
+							if (p->desc->mems.size() >= 16)
+							{
+								why = "too many memory accesses";
+								return nullptr;
+							}
+							p->memIdx[{n, v}] = static_cast<int>(p->desc->mems.size());
+							p->desc->mems.push_back({true, a, in.mask});
+							p->viOp[{n, v}] = b;
+							p->steps.push_back({SK::StoreI, static_cast<u8>(n), v});
+							break;
+						}
 						case Op::Move: // its lanes are its source's (RefOf)
 							break;
 						default:
 							if (IsFlagOp(in.op))
+							{
+								if (in.op == Op::ClipUpd && std::getenv("PCSX2_VU_VECDUMP"))
+									std::fprintf(stderr, "[vec] clip in loop\n");
 								break;
+							}
 							why = std::string("op ") + OpName(in.op);
 							return nullptr;
 					}
@@ -758,6 +1165,8 @@ namespace vuaot
 					// VI): the scalar trips after the kernel write it again
 					if (p->readStart.count(r))
 					{
+						if (!carVI.count(r))
+							needVI.insert(r); // a retry may carry it as a lane variable
 						why = "per-trip vi carried";
 						return nullptr;
 					}
@@ -857,7 +1266,7 @@ namespace vuaot
 					for (ValueId v : b.insts)
 					{
 						const Inst& in = f.insts[v];
-						if (in.dead || IsFlagOp(in.op) || in.op == Op::Leave)
+						if (in.dead || IsFlagOp(in.op) || in.op == Op::Leave || in.op == Op::FlagRead) // (a flag read: checked above)
 							continue;
 						for (ValueId a : in.args)
 							if (a && IsFlagOp(f.insts[a].op))
@@ -872,6 +1281,52 @@ namespace vuaot
 								return nullptr;
 							}
 					}
+			}
+			// MAC words: only those a flag read needs (itself, or through a carried MAC instance)
+			{
+				std::set<std::pair<int, ValueId>> need;
+				std::set<u16> seenVar;
+				std::vector<Ref> work;
+				for (const Step& s : p->steps)
+					if (s.k == SK::FlagRd)
+						work.push_back(RefOf(*p, s.node, p->fns[s.node]->insts[s.id].args[0], 0));
+				while (!work.empty())
+				{
+					const Ref r = work.back();
+					work.pop_back();
+					if (r.k == RK::Op)
+						need.insert({r.node, r.id});
+					else if (r.k == RK::In && IsMacVar(r.var))
+					{
+						if (std::find(p->carVars.begin(), p->carVars.end(), r.var) == p->carVars.end())
+						{
+							why = "mac start value not carried";
+							return nullptr;
+						}
+						if (seenVar.insert(r.var).second)
+							work.push_back(p->finalOf[r.var]);
+					}
+					else
+					{
+						why = "mac value";
+						return nullptr;
+					}
+				}
+				for (const auto& [n, id] : need)
+				{
+					const Inst& mi = p->fns[n]->insts[id];
+					const ValueId src = mi.args[0];
+					size_t at = p->steps.size();
+					for (size_t i = 0; i < p->steps.size(); i++)
+						if (p->steps[i].k == SK::Fmac && p->steps[i].node == n && p->steps[i].id == src)
+							at = i;
+					if (at == p->steps.size())
+					{
+						why = "mac source";
+						return nullptr;
+					}
+					p->steps.insert(p->steps.begin() + at + 1, Step{SK::MacF, static_cast<u8>(n), id});
+				}
 			}
 			// stages
 			std::map<std::pair<int, ValueId>, int> stOf;
@@ -941,7 +1396,16 @@ namespace vuaot
 			for (u16 x : readIn)
 			{
 				if (std::find(p->carVars.begin(), p->carVars.end(), x) == p->carVars.end())
+				{
+					if (IsViVar(x) || IsMacVar(x))
+					{
+						if (IsViVar(x))
+							needVI.insert(-static_cast<int>(x - var::VI(0))); // never written: not a carried one (a retry)
+						why = "integer lane read, never written";
+						return nullptr;
+					}
 					p->invVars.push_back(x);
+				}
 			}
 			u32 order = 0;
 			for (Step& s : p->steps)
@@ -972,7 +1436,7 @@ namespace vuaot
 			bool seenStore = false;
 			for (const Step& s : p->steps)
 			{
-				if (s.k == SK::Store)
+				if (s.k == SK::Store || s.k == SK::StoreI)
 					seenStore = true;
 				if ((s.k == SK::Load || s.k == SK::LoadI) && seenStore)
 				{
@@ -1063,6 +1527,26 @@ namespace vuaot
 				}
 				case SK::Mfir:
 					fn(RefOf(p, s.node, in.args[0], 0));
+					break;
+				case SK::MacF:
+				{
+					const Inst& src = f.insts[in.args[0]];
+					for (int k = 0; k < 4; k++)
+						if (MaskLane(in.mask, k) && MaskLane(src.mask, k))
+							fn(RefOf(p, s.node, in.args[0], k));
+					break;
+				}
+				case SK::FlagRd:
+					fn(RefOf(p, s.node, in.args[0], 0));
+					if (p.viOp.at({s.node, s.id}).bad)
+						fn(RefOf(p, s.node, in.args[1], 0));
+					break;
+				case SK::Mtir:
+					fn(RefOf(p, s.node, in.args[0], DecodeLower(in.word).fsf));
+					break;
+				case SK::StoreI:
+					if (p.viOp.at({s.node, s.id}).bad)
+						fn(RefOf(p, s.node, in.args[2], 0));
 					break;
 				default:
 					break;
@@ -1292,6 +1776,23 @@ namespace vuaot
 			int Get(const Ref& r, bool& tmp, bool clamp = false);
 			void Release(const Ref& r);
 			void Def(int node, ValueId id, int comp, int reg) { regOf_[{node, {id, comp}}] = reg; }
+			// An invariant VI form, broadcast into a new register (the caller frees it).
+			int InvInt(const Aff& af)
+			{
+				armAsm->Mov(a64::w16, af.c);
+				for (int q = 1; q < 16; q++)
+					for (int m = 0; m < std::abs(static_cast<int>(af.coef[q])); m++)
+					{
+						armAsm->Ldrh(a64::w17, a64::MemOperand(xState, kOffVI + q * kViStride));
+						if (af.coef[q] > 0)
+							armAsm->Add(a64::w16, a64::w16, a64::w17);
+						else
+							armAsm->Sub(a64::w16, a64::w16, a64::w17);
+					}
+				const int t = Alloc();
+				armAsm->Dup(V(t).V4S(), a64::w16);
+				return t;
+			}
 			void CountUses();
 		};
 
@@ -1446,7 +1947,7 @@ namespace vuaot
 			std::map<s32, int> strideRegOf;
 			armMoveAddressToReg(a64::x17, &d);
 			for (const Step& s : p.steps)
-				if (s.k == SK::Load || s.k == SK::Store || s.k == SK::LoadI)
+				if (s.k == SK::Load || s.k == SK::Store || s.k == SK::LoadI || s.k == SK::StoreI)
 				{
 					const int i = p.memIdx[{s.node, s.id}];
 					const Aff& a = d.mems[i].addr;
@@ -1603,7 +2104,11 @@ namespace vuaot
 				else
 				{
 					const MemLoc m = BoundaryLoc(x, env_);
-					armAsm->Ldr(a64::w16, a64::MemOperand(*m.base, (x < 132) ? m.off + static_cast<s32>(x & 3) * 4 : m.off));
+					const a64::MemOperand mo(*m.base, (x < 132) ? m.off + static_cast<s32>(x & 3) * 4 : m.off);
+					if (m.size == 2)
+						armAsm->Ldrh(a64::w16, mo); // a VI
+					else
+						armAsm->Ldr(a64::w16, mo);
 				}
 				armAsm->Str(a64::w16, a64::MemOperand(xSlots, sl * 16 + 12));
 			}
@@ -2121,6 +2626,125 @@ namespace vuaot
 							Free(src);
 						break;
 					}
+					case SK::MacF:
+					{
+						// mVUupdateFlags' MAC word (Lowerer::PackFlags): per field of the mask, the
+						// zero bit (x 8, y 4, z 2, w 1) and the sign bit four above
+						const Inst& in = p.fns[s.node]->insts[s.id];
+						const Inst& src = p.fns[s.node]->insts[in.args[0]];
+						const int acc = Alloc(), t = Alloc(), w = Alloc();
+						bool first = true;
+						for (int k = 0; k < 4; k++)
+						{
+							if (!MaskLane(in.mask, k) || !MaskLane(src.mask, k))
+								continue;
+							bool tmp;
+							const int v = Get(RefOf(p, s.node, in.args[0], k), tmp);
+							const int zb = 8 >> k;
+							// zero: FCMEQ against 0 (the unit's FPCR flushes a denormal the same way)
+							armAsm->Fcmeq(V(t).V4S(), V(v).V4S(), 0.0);
+							armAsm->Movi(V(w).V4S(), zb);
+							armAsm->And(V(t).V16B(), V(t).V16B(), V(w).V16B());
+							if (first)
+								armAsm->Mov(V(acc).V16B(), V(t).V16B());
+							else
+								armAsm->Orr(V(acc).V16B(), V(acc).V16B(), V(t).V16B());
+							first = false;
+							// sign: the sign bit, as CMLT #0 on the bits
+							armAsm->Cmlt(V(t).V4S(), V(v).V4S(), 0);
+							armAsm->Movi(V(w).V4S(), zb << 4);
+							armAsm->And(V(t).V16B(), V(t).V16B(), V(w).V16B());
+							armAsm->Orr(V(acc).V16B(), V(acc).V16B(), V(t).V16B());
+							if (tmp)
+								Free(v);
+						}
+						if (first)
+							armAsm->Movi(V(acc).V4S(), 0);
+						Free(t);
+						Free(w);
+						Def(s.node, s.id, 0, acc);
+						break;
+					}
+					case SK::FlagRd:
+					{
+						const Inst& in = p.fns[s.node]->insts[s.id];
+						const LOp op = static_cast<LOp>(in.sub);
+						bool tm, tv;
+						const int mac = Get(RefOf(p, s.node, in.args[0], 0), tm);
+						const Aff& af = p.viOp.at({s.node, s.id});
+						int vi;
+						if (af.bad)
+							vi = Get(RefOf(p, s.node, in.args[1], 0), tv);
+						else
+						{
+							vi = InvInt(af);
+							tv = true;
+						}
+						const int dst = Alloc();
+						if (op == LOp::FMAND)
+							armAsm->And(V(dst).V16B(), V(mac).V16B(), V(vi).V16B());
+						else if (op == LOp::FMOR)
+							armAsm->Orr(V(dst).V16B(), V(mac).V16B(), V(vi).V16B());
+						else
+						{
+							// FMEQ: 1 when the low 16 bits match
+							armAsm->Eor(V(dst).V16B(), V(mac).V16B(), V(vi).V16B());
+							armAsm->Shl(V(dst).V4S(), V(dst).V4S(), 16);
+							armAsm->Cmeq(V(dst).V4S(), V(dst).V4S(), 0);
+							armAsm->Ushr(V(dst).V4S(), V(dst).V4S(), 31);
+						}
+						if (tm)
+							Free(mac);
+						if (tv)
+							Free(vi);
+						Def(s.node, s.id, 0, dst);
+						break;
+					}
+					case SK::Mtir:
+					{
+						const Inst& in = p.fns[s.node]->insts[s.id];
+						bool t;
+						const int src = Get(RefOf(p, s.node, in.args[0], DecodeLower(in.word).fsf), t);
+						const int dst = Alloc();
+						armAsm->Mov(V(dst).V16B(), V(src).V16B()); // the lane's bits (users read the low 16)
+						if (t)
+							Free(src);
+						Def(s.node, s.id, 0, dst);
+						break;
+					}
+					case SK::StoreI:
+					{
+						const Inst& in = p.fns[s.node]->insts[s.id];
+						const Aff& af = p.viOp.at({s.node, s.id});
+						bool t = false;
+						int src;
+						if (af.bad)
+							src = Get(RefOf(p, s.node, in.args[2], 0), t);
+						else
+						{
+							src = InvInt(af);
+							t = true;
+						}
+						// ISW stores the VI zero-extended
+						const int v = Alloc();
+						armAsm->Shl(V(v).V4S(), V(src).V4S(), 16);
+						armAsm->Ushr(V(v).V4S(), V(v).V4S(), 16);
+						if (t)
+							Free(src);
+						int last = -1;
+						for (int k = 0; k < 4; k++)
+							if (MaskLane(in.mask, k))
+								last = k;
+						for (int k = 0; k < 4; k++)
+						{
+							if (!MaskLane(in.mask, k))
+								continue;
+							for (int j = 0; j < 4; j++)
+								armAsm->St1(V(v).V4S(), j, lanePtr(s, k * 4, k == last, j));
+						}
+						Free(v);
+						break;
+					}
 					case SK::Store:
 					{
 						const Function& f = *p.fns[s.node];
@@ -2208,7 +2832,11 @@ namespace vuaot
 				else
 				{
 					const MemLoc m = BoundaryLoc(x, env_);
-					armAsm->Str(a64::w16, a64::MemOperand(*m.base, (x < 132) ? m.off + static_cast<s32>(x & 3) * 4 : m.off));
+					const a64::MemOperand mo(*m.base, (x < 132) ? m.off + static_cast<s32>(x & 3) * 4 : m.off);
+					if (m.size == 2)
+						armAsm->Strh(a64::w16, mo); // a VI: its low 16 bits
+					else
+						armAsm->Str(a64::w16, mo);
 				}
 			}
 			if (fail_)
@@ -2222,8 +2850,32 @@ namespace vuaot
 
 	VecKernel* VecPlanLoop(const std::vector<const ir::Function*>& trip, const LowerEnv& env, std::string& why)
 	{
-		vec::Plan* p = vec::Build(trip, env, why);
-		return reinterpret_cast<VecKernel*>(p);
+		// VI a trip reads at its start and writes as a per-trip value: carried as lane variables,
+		// found by planning again (each round adds the ones it met)
+		// (a negative entry: a VI found never written, so not carried after all)
+		std::set<int> carVI, banned;
+		static const bool noCarVI = std::getenv("PCSX2_VU_VECNOCARVI") != nullptr;
+		for (int round = 0; round < 12; round++)
+		{
+			std::set<int> needVI;
+			vec::Plan* p = vec::Build(trip, env, why, carVI, needVI);
+			if (p || noCarVI || needVI.empty())
+				return reinterpret_cast<VecKernel*>(p);
+			const std::set<int> before = carVI;
+			for (int r : needVI)
+			{
+				if (r < 0)
+				{
+					carVI.erase(-r);
+					banned.insert(-r);
+				}
+				else if (!banned.count(r))
+					carVI.insert(r);
+			}
+			if (carVI == before)
+				break;
+		}
+		return nullptr;
 	}
 
 	void VecSetBudget(VecKernel* k, s32 tripTake, s32 maxNeed, s32 offCycles, u32 headPc)
@@ -2280,7 +2932,7 @@ namespace vuaot
 		const vec::Desc& d = *p->desc;
 		// budget: room for one group
 		const int gmin = std::max(1, vec::MinGroups());
-		const int T = 4 * gmin + 1; // the last trip that must still pass every test
+		const int T = 4 * gmin + vec::LeaveTrips() - 1; // the last trip that must still pass every test
 		armAsm->Mov(a64::w16, d.maxNeed + 4 * d.tripTake * gmin);
 		armAsm->Cmp(W(cyclesReg), a64::w16);
 		armAsm->B(reject, a64::lt);

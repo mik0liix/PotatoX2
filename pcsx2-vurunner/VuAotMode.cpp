@@ -880,6 +880,8 @@ int RunVuAotRun(const std::vector<vu_capture::CaptureRecord>& records,
 				bctx.region->jumpTargets = jumpTargets;
 			bctx.Install();
 			const auto runSamples = recompiler_tests::BenchJitSteady(rec, opts.benchIters);
+			if (bctx.region && opts.profile && std::getenv("VURUNNER_PROFADDR"))
+				bctx.region->PrintProfile(stdout); // (the benched copy's addresses, for a native sampling profile)
 			insRun = MinCounter(runSamples, PmuCounters::InstructionsRetired);
 			cycRun = MinCounter(runSamples, PmuCounters::CpuCycles);
 			if (insRun)
