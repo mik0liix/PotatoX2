@@ -57,6 +57,9 @@ public:
 	/// eager_read_pending: moved to the read layout early, and nothing has sampled it since.
 	bool m_read_after_rt = false;
 	bool m_eager_read_pending = false;
+	// A pass on this target had to end only because a draw came that reads the target in the pass (OMSetRenderTargets):
+	// its next passes open able to (GSDeviceVK::DoRenderHW).
+	bool m_loop_follows = false;
 
 	bool IsShaderWriteMode() const override { return GetLayout() == Layout::ReadWriteImage; }
 

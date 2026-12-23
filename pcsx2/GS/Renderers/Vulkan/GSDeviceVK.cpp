@@ -1914,6 +1914,20 @@ static bool g_bench_rpcensus = false;
 #endif
 // Eager read transition, see OMSetRenderTargets. On by default; Android: debug.armsx2.eagerread=0 turns it off (A/B).
 static bool g_eager_read = true;
+// Passes open ready for a later draw's read of their own target, see GSTextureVK::m_loop_follows. Android:
+// debug.armsx2.loopahead=0 turns it off (A/B).
+static bool LoopAhead()
+{
+#ifdef __ANDROID__
+	static const bool on = [] {
+		char v[PROP_VALUE_MAX] = {};
+		return !(__system_property_get("debug.armsx2.loopahead", v) > 0 && v[0] == '0');
+	}();
+	return on;
+#else
+	return true;
+#endif
+}
 // Ceiling measurement only (debug.armsx2.skipstrip=1, wrong picture): drop the strip channel-shuffle chain.
 static int g_bench_skip_strip = 0; // 1 drop the chain; 2 all channels; 3 plain copy shader; 4 both
 // Marginal-cost test (debug.armsx2.dupstrip=<role><how>, role A/B/C, how 1 = again in the same pass, 2 = again in a
@@ -6651,6 +6665,10 @@ void GSDeviceVK::OMSetRenderTargets(
 			e.first++;
 		}
 #endif
+		// The open pass ends for nothing but its missing right to read the target: learnt for the target's next passes.
+		if (InRenderPass() && vkRt && m_current_render_target == vkRt && (vkDs == m_current_depth_target || !vkDs) &&
+			(feedback_loop & FeedbackLoopFlag_ReadAndWriteRT) && !(m_current_framebuffer_feedback_loop & FeedbackLoopFlag_ReadAndWriteRT))
+			vkRt->m_loop_follows = true;
 		GSTextureVK* const old_rt = m_current_render_target;
 		EndRenderPass();
 
@@ -11989,6 +12007,13 @@ void GSDeviceVK::DoRenderHW(GSHWDrawConfig& config)
 			pipe.feedback_loop_flags |= (m_current_framebuffer_feedback_loop &
 				(FeedbackLoopFlag_ReadAndWriteDepth | FeedbackLoopFlag_ReadDepth));
 		}
+	}
+	if (LoopAhead() && config.road.carry_rt && m_features.texture_barrier && draw_rt && draw_rt->m_loop_follows && !draw_rt_rov &&
+		config.tex != draw_rt && (!InRenderPass() || m_current_render_target != draw_rt || (draw_ds && m_current_depth_target != draw_ds)))
+	{
+		// A new pass on a target whose passes were cut short by a reader before: open it able to read, so that the reader
+		// joins it. Each cut is the whole target stored and loaded back.
+		pipe.feedback_loop_flags |= FeedbackLoopFlag_ReadAndWriteRT;
 	}
 
 	if (draw_rt && config.road.clone_rt)
