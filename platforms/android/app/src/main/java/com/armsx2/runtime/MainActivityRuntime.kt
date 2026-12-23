@@ -6393,6 +6393,8 @@ open class MainActivityRuntime : ComponentActivity() {
         com.armsx2.DiscordPresence.setForeground(true)
         // Keeps the core's microphone list current while microphones are plugged in and out (MicDevices).
         com.armsx2.input.MicDevices.watch(applicationContext)
+        // Paired devices can send save slots while the app is in view (com.armsx2.slotsync).
+        runCatching { com.armsx2.slotsync.SlotSync.onAppVisible(applicationContext) }
     }
 
     // Stopped, not paused: a split-screen or picture-in-picture app is paused but still in sight.
@@ -6405,6 +6407,7 @@ open class MainActivityRuntime : ComponentActivity() {
         runCatching { com.armsx2.bugreport.BugReport.onActivityStopped() }
         runCatching { NativeApp.setAppBackgrounded(true) }
         com.armsx2.DiscordPresence.setForeground(false)
+        runCatching { com.armsx2.slotsync.SlotSync.onAppHidden() }
         super.onStop()
     }
 

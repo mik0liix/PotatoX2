@@ -370,6 +370,8 @@ public class NativeApp {
 
 	public static native String getGameTitle(String path);
 	public static native String getGameSerial();
+	/** The save-state format version this build writes (g_SaveVersion). */
+	public static native int getSaveStateVersion();
 	public static native String getGameCRC();
 	public static native float getFPS();
 	public static native float getInternalFPS();

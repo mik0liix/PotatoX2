@@ -116,6 +116,12 @@ fun SaveManagerScreen(
     var pendingDelete by remember { mutableStateOf<Pair<SaveGameGroup, SaveEntry>?>(null) }
     var openBackups by remember { mutableStateOf(setOf<String>()) }
     var importFor by remember { mutableStateOf<SaveGameGroup?>(null) }
+    // Slot transfer between paired devices (com.armsx2.slotsync).
+    var pairingOpen by remember { mutableStateOf(false) }
+    var batchesFor by remember { mutableStateOf<SaveGameGroup?>(null) }
+    val sendSlots = com.armsx2.slotsync.rememberSlotSend()
+    val syncStatus = com.armsx2.slotsync.SlotSync.status.value
+    LaunchedEffect(syncStatus) { if (syncStatus is com.armsx2.slotsync.SlotSyncStatus.Done) viewModel.refresh() }
     // OpenDocument with "*/*" because save states have no single MIME type and the formats vary;
     // the native loader detects the format by content.
     val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -145,6 +151,8 @@ fun SaveManagerScreen(
                 title = str("savestate.title.loadManage"),
                 leading = { RoundAction("←", str("action.back"), onBack, controllerId = "saves.back") },
                 actions = {
+                    RoundAction("🔗", str("slotsync.pair.button"), onClick = { pairingOpen = true }, controllerId = "slotsync.pair.button")
+                    RoundAction("⇪", str("slotsync.sendAll"), onClick = { sendSlots(null) }, controllerId = "slotsync.sendAll")
                     RoundAction(
                         "🗑",
                         str("savestate.delete.mode"),
@@ -177,6 +185,7 @@ fun SaveManagerScreen(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
                 )
             }
+            com.armsx2.slotsync.SlotSyncStatusLine(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp))
 
             when {
                 state.loading && state.groups.isEmpty() -> Box(
@@ -207,6 +216,8 @@ fun SaveManagerScreen(
                                     importLauncher.launch(arrayOf("*/*"))
                                 },
                                 onBackup = { viewModel.backup(cell.group) },
+                                onSend = { slotStem(cell.group)?.let { sendSlots(setOf(it)) } },
+                                onBatches = { batchesFor = cell.group },
                             )
 
                             is Cell.Tile -> SaveTile(
@@ -236,6 +247,18 @@ fun SaveManagerScreen(
         }
     }
 
+    if (pairingOpen) com.armsx2.slotsync.SlotSyncPairingOverlay(onClose = { pairingOpen = false })
+    batchesFor?.let { group ->
+        val stem = slotStem(group)
+        if (stem == null) batchesFor = null
+        else com.armsx2.slotsync.SlotSyncBatchesOverlay(
+            stem = stem,
+            title = group.title,
+            onClose = { batchesFor = null },
+            onChanged = viewModel::refresh,
+        )
+    }
+
     // ConfirmOverlay rather than a dialog so a controller can reach it. Deleting is the one
     // action here that needs a confirmation; loading and the rest do not.
     pendingDelete?.let { (group, entry) ->
@@ -254,8 +277,19 @@ fun SaveManagerScreen(
     }
 }
 
+/** `<serial> (<CRC>)`, the name part slot files of [group] share; null when it has no file to read it from. */
+private fun slotStem(group: SaveGameGroup): String? =
+    (group.set.slots + group.set.autosaves + group.set.backups).firstOrNull()
+        ?.file?.name?.substringBefore(").")?.let { "$it)" }
+
 @Composable
-private fun GroupHeader(group: SaveGameGroup, onImport: () -> Unit, onBackup: () -> Unit) {
+private fun GroupHeader(
+    group: SaveGameGroup,
+    onImport: () -> Unit,
+    onBackup: () -> Unit,
+    onSend: () -> Unit,
+    onBatches: () -> Unit,
+) {
     Column(Modifier.fillMaxWidth().padding(top = 10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
@@ -280,6 +314,16 @@ private fun GroupHeader(group: SaveGameGroup, onImport: () -> Unit, onBackup: ()
                 onClick = onBackup,
                 modifier = Modifier.controllerFocusable("saves.backup.${group.serial}", onConfirm = onBackup),
             ) { Text(str("savestate.backup")) }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(
+                onClick = onSend,
+                modifier = Modifier.controllerFocusable("slotsync.send.${group.serial}", onConfirm = onSend, ps2Label = str("slotsync.send")),
+            ) { Text(str("slotsync.send")) }
+            TextButton(
+                onClick = onBatches,
+                modifier = Modifier.controllerFocusable("slotsync.batches.${group.serial}", onConfirm = onBatches, ps2Label = str("slotsync.batches.button")),
+            ) { Text(str("slotsync.batches.button")) }
         }
         if (group.game == null) {
             Text(

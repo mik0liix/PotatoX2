@@ -17,6 +17,7 @@
 #include "pcsx2/IopThread/IopThreadVm.h"
 #include "pcsx2/IopThread/OwnerAsserts.h"
 #include "pcsx2/VMManager.h"
+#include "pcsx2/SaveState.h"
 #include "pcsx2/AutoTune/AutoTuneApplier.h" // per-game auto-tune record: read, reset, write back
 #include "pcsx2/CDVD/CDVDcommon.h"
 #include "pcsx2/CDVD/IsoReader.h" // ISO extraction for host: quick-loading setups
@@ -759,6 +760,14 @@ Java_kr_co_iefriends_pcsx2_NativeApp_getGameTitle(JNIEnv *env, jclass clazz,
     ret.append(StringUtil::StdStringFromFormat("%s (%08X)", entry->serial.c_str(), entry->crc));
 
     return env->NewStringUTF(ret.c_str());
+}
+
+// The save-state format version this build writes (and the newest it loads), for slot transfer
+// between devices: a slot is sent only to a build that can load it.
+extern "C"
+JNIEXPORT jint JNICALL
+Java_kr_co_iefriends_pcsx2_NativeApp_getSaveStateVersion(JNIEnv*, jclass) {
+    return static_cast<jint>(g_SaveVersion);
 }
 
 extern "C"

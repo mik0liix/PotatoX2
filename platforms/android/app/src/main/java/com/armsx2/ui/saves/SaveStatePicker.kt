@@ -135,6 +135,11 @@ fun SaveStatePickerScreen(mode: SaveMode, onBack: () -> Unit) {
         }
     }
 
+    val sendSlots = com.armsx2.slotsync.rememberSlotSend()
+    // A received slot lands while this screen is open: show the tiles again when a send finishes.
+    val syncStatus = com.armsx2.slotsync.SlotSync.status.value
+    androidx.compose.runtime.LaunchedEffect(syncStatus) { if (syncStatus is com.armsx2.slotsync.SlotSyncStatus.Done) refreshKey++ }
+
     ArmsBackdrop {
         Column(Modifier.fillMaxSize()) {
             ArmsTopBar(
@@ -142,6 +147,15 @@ fun SaveStatePickerScreen(mode: SaveMode, onBack: () -> Unit) {
                 else str("savestate.title.loadManage"),
                 leading = { RoundAction("←", str("action.back"), onBack, controllerId = "save.back") },
                 actions = {
+                    RoundAction(
+                        "⇪",
+                        str("slotsync.send"),
+                        onClick = {
+                            val stem = com.armsx2.slotsync.SlotSync.runningStem()
+                            if (stem == null) failure = "slotsync.send.noGame" else sendSlots(setOf(stem))
+                        },
+                        controllerId = "slotsync.send",
+                    )
                     RoundAction("⤓", str("savestate.import"), onClick = { importLauncher.launch(arrayOf("*/*")) }, controllerId = "save.import")
                     RoundAction(
                         "🗑",
@@ -176,6 +190,7 @@ fun SaveStatePickerScreen(mode: SaveMode, onBack: () -> Unit) {
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                 )
             }
+            com.armsx2.slotsync.SlotSyncStatusLine(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp))
             // Scrollable body: the Load screen stacks the auto-save options ABOVE the
             // slot grid, and the interval-autosave row made that block tall enough to
             // squeeze a weight(1f) grid — the two rows of tiles shrank to fit and looked

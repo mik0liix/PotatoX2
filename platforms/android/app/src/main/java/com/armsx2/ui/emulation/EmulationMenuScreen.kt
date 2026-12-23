@@ -1168,6 +1168,21 @@ private fun SaveSlotsCard(state: EmulationMenuUiState, viewModel: EmulationMenuV
             CompactAction(str("touch.stateAction.load"), "↧", Modifier.weight(1f)) {
                 com.armsx2.ui.WindowImpl.openInGameScreen(com.armsx2.ui.InGameScreen.LoadState)
             }
+            // This game's slots to the paired devices on the Wi-Fi (com.armsx2.slotsync): only on
+            // this press, so nothing of it runs while playing otherwise.
+            val sendSlots = com.armsx2.slotsync.rememberSlotSend()
+            CompactAction(str("slotsync.send"), "⇪", Modifier.weight(1f)) {
+                val stem = com.armsx2.slotsync.SlotSync.runningStem()
+                if (stem == null) {
+                    com.armsx2.slotsync.SlotSync.status.value =
+                        com.armsx2.slotsync.SlotSyncStatus.Failed(com.armsx2.i18n.I18n.get("slotsync.send.noGame"))
+                } else {
+                    sendSlots(setOf(stem))
+                }
+            }
+        }
+        if (com.armsx2.ui.ps2.LocalPs2Collector.current == null) {
+            com.armsx2.slotsync.SlotSyncStatusLine(Modifier.fillMaxWidth().padding(top = 8.dp))
         }
     }
 }

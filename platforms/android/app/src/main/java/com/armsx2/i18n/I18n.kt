@@ -2631,4 +2631,4 @@ private val BASE_EN: Map<String, String> = mapOf(
  *
  * See I18nLsfg.kt in the github and play source sets.
  */
-val EN: Map<String, String> = BASE_EN + LSFG_EN
+val EN: Map<String, String> = BASE_EN + LSFG_EN + SLOTSYNC_EN
