@@ -51,6 +51,8 @@ val armsx2ApplicationId = providers.gradleProperty("armsx2.applicationId").orEls
 // label (see ci-nightly.sh) so they install alongside the stable app instead of replacing
 // it; the updater reads CHANNEL to decide whether to follow nightly or stable releases.
 val armsx2Channel = providers.gradleProperty("armsx2.channel").orElse("stable")
+// A build for planner work on other people's devices: writes a thread map (ThreadMapWriter.kt).
+val armsx2ThreadMap = providers.gradleProperty("armsx2.threadMap").orElse("false")
 // The commit this APK is built from, baked into BuildConfig.GIT_COMMIT so a problem report can name
 // it without depending on the native driver report (which is empty when the core was built outside
 // a git checkout). -Parmsx2.commit wins: a build from a copied source tree with no .git
@@ -160,6 +162,7 @@ android {
         // updater instead of inferring it from versionCode magnitude.
         buildConfigField("String", "CHANNEL", "\"${armsx2Channel.get()}\"")
         buildConfigField("String", "GIT_COMMIT", "\"${armsx2GitCommit.get()}\"")
+        buildConfigField("boolean", "THREAD_MAP", armsx2ThreadMap.get())
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
