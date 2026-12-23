@@ -5572,9 +5572,102 @@ void VMManager::Internal::DisablePrimeCorePlacement()
 	s_prime_disabled_by_host = true;
 }
 
+#if defined(__ANDROID__)
+// A narrow fast tier: fewer fast cores than heavy threads (the G80 and the T618 have two A75s for the EE, VU1 and GS
+// front threads, each busy 70-95% of a core). Performance Cores mode cannot confine three threads to two cores, so it
+// leaves them unpinned, and the kernel then puts whichever thread wakes when both fast cores are busy on a little core
+// at half the speed: on a friend's G80 the EE spent 22% of its time there, VU1 30%, the GS front 49%.
+//
+// Here the thread the frame waits on is confined to the fast tier, so it never lands on a slow core, while the other
+// heavy threads stay unpinned and the kernel still gives them fast-core time the owner leaves. Which one it is comes
+// from the same measured load as the prime core arbiter (busiest, with a margin and a streak), so it follows the game
+// rather than a table. debug.armsx2.narrowtier: 0 off (all unpinned, as before), 1 one fast core to the owner alone and
+// everything else to the others, 2 the fast tier to the owner, the others unpinned (default). RG405M GoW2, 3 cold
+// rounds each: off 50.6 vps, 1 47.2 (-6.8%), 2 55.1 (+8.8%, every round).
+static struct
+{
+	u64 fast = 0; // the fast tier; 0 while the narrow-tier placement is not in force
+	u64 all = 0;
+	u64 own = 0; // one fast core: the owner's alone in mode 1
+	int mode = 0;
+	int owner = -1;
+	IopThread::PrimeArbiter arbiter;
+} s_narrow;
+
+static int NarrowTierMode()
+{
+	char value[PROP_VALUE_MAX] = {};
+	if (__system_property_get("debug.armsx2.narrowtier", value) > 0 && value[0] >= '0' && value[0] <= '2')
+		return value[0] - '0';
+	return 2;
+}
+
+static void BeginNarrowTierLocked(u64 fast)
+{
+	s_narrow = {};
+	const int mode = NarrowTierMode();
+	u64 all = 0;
+	for (const IopThread::CpuCapacity& c : ReadCpuCapacities())
+		if (c.processor_id < 64)
+			all |= u64{1} << c.processor_id;
+	// Only a real split: at least two fast cores (one to give away, one to share) and a slow tier beside them.
+	if (mode == 0 || std::popcount(fast) < 2 || (fast & ~all) != 0 || fast == all)
+		return;
+	s_narrow.fast = fast;
+	s_narrow.all = all;
+	s_narrow.own = u64{1} << (63 - std::countl_zero(fast)); // the highest-numbered fast core (the last cluster's)
+	s_narrow.mode = mode;
+	INFO_LOG("Narrow fast tier 0x{:x} of 0x{:x}: the busiest heavy thread gets {} (mode {})", fast, all,
+		mode == 1 ? "one fast core to itself" : "the fast tier", mode);
+}
+
+static void ApplyNarrowOwnerLocked(int owner)
+{
+	const auto mask_for = [&](int who) -> u64 {
+		if (s_narrow.mode == 1)
+			return who == owner ? s_narrow.own : (s_narrow.all & ~s_narrow.own);
+		return who == owner ? s_narrow.fast : 0;
+	};
+	s_vm_thread_handle.SetAffinity(mask_for(IopThread::kPrimeEE));
+	if (EmuConfig.Speedhacks.vuThread)
+		vu1Thread.GetThreadHandle().SetAffinity(mask_for(IopThread::kPrimeVU));
+	MTGS::GetThreadHandle().SetAffinity(mask_for(IopThread::kPrimeGSFront));
+	s_narrow.owner = owner;
+	static const char* const names[] = {"EE", "VU1", "GS front", "GS back"};
+	INFO_LOG("Narrow fast tier: {} owns 0x{:x}", owner >= 0 && owner < 4 ? names[owner] : "?",
+		s_narrow.mode == 1 ? s_narrow.own : s_narrow.fast);
+}
+
+static void UpdateNarrowTierLocked(const IopThread::PrimeLoad& load)
+{
+	// The GS back thread stays on the slow tier (its own placement); only the EE, VU1 and GS front contend.
+	IopThread::PrimeLoad heavy = load;
+	heavy.present[IopThread::kPrimeGSBack] = false;
+	const int owner = IopThread::PrimeArbiterUpdate(s_narrow.arbiter, heavy);
+	if (owner >= 0 && owner != s_narrow.owner)
+		ApplyNarrowOwnerLocked(owner);
+}
+
+int VMManager::Internal::GetNarrowTierOwner()
+{
+	std::unique_lock lock(s_prime_mutex);
+	return s_narrow.fast ? s_narrow.owner : -2;
+}
+#else
+static void BeginNarrowTierLocked(u64) {}
+int VMManager::Internal::GetNarrowTierOwner() { return -2; }
+#endif
+
 void VMManager::Internal::UpdatePrimeCorePlacement(const IopThread::PrimeLoad& load)
 {
 	std::unique_lock lock(s_prime_mutex);
+#if defined(__ANDROID__)
+	if (s_narrow.fast != 0 && !s_prime_disabled_by_host)
+	{
+		UpdateNarrowTierLocked(load);
+		return;
+	}
+#endif
 	if (s_prime_disabled_by_host || s_prime_split.prime == 0)
 		return;
 
@@ -5613,6 +5706,9 @@ void VMManager::SetEmuThreadAffinities()
 	std::unique_lock prime_lock(s_prime_mutex);
 	DisengagePrimeLocked(); // back to the placement that was in force before the arbiter took over
 	s_prime_split = {};
+#if defined(__ANDROID__)
+	s_narrow = {}; // the narrow-tier placement, if any, is made again below
+#endif
 
 	// The IOP thread runs beside the EE, so it is one more busy thread that wants a processor of its own. In
 	// Lockstep the two take strict turns and it does not. Remembered before anything below can return, so that
@@ -5728,6 +5824,7 @@ void VMManager::SetEmuThreadAffinities()
 		s_software_renderer_processor_list = {};
 		s_thread_affinities_set = false;
 		s_perf_cluster_mask.store(0, std::memory_order_relaxed);
+		BeginNarrowTierLocked(perf_mask);
 		return;
 	}
 

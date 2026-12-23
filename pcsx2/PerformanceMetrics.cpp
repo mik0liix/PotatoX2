@@ -400,6 +400,11 @@ static void PerfFileAppendWindow(const char* line)
 	std::snprintf(stamp, sizeof(stamp), "t=%.1f ", Common::Timer::ConvertValueToSeconds(Common::Timer::GetCurrentValue()));
 	s_perffile_pending += stamp;
 	s_perffile_pending += line;
+	{
+		char narrow[24]; // the narrow-tier placement: -2 not in force, else the owner (0 EE, 1 VU1, 2 GS front)
+		std::snprintf(narrow, sizeof(narrow), " narrow=%d", VMManager::Internal::GetNarrowTierOwner());
+		s_perffile_pending += narrow;
+	}
 	s_perffile_pending += "\n";
 	if (s_perffile_pending.size() > (1u << 20)) // nobody is collecting it: keep the newest part
 		s_perffile_pending.erase(0, s_perffile_pending.size() - (1u << 19));
