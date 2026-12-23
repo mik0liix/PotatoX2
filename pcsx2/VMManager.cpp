@@ -5632,15 +5632,18 @@ static void BeginNarrowTierLocked(u64 fast)
 		mode == 1 ? "one fast core to itself" : "the fast tier", mode);
 }
 
-// The GS front thread on the garland too (debug.armsx2.narrowfront): 0 it stays unpinned beside the owner, 1 it runs on
-// the slow cores only, 2 the same and the EE and VU1 both keep to the fast tier. It spends much of its time spinning on
-// VU1's packets, which a fast core is too good for.
+// The GS front thread on the garland too, beside GS back and the record link (debug.armsx2.narrowfront): 1 it runs on the
+// slow cores only (default where the little stage applies), 2 the same and the EE and VU1 both keep to the fast tier,
+// 0 it stays unpinned. Much of its time it spins on VU1's packets, and on a fast core that pushed the EE onto a slow
+// one. RG405M GoW2, 3 cold rounds each: 0 56.4 vps, 1 57.7, 2 57.6; EE 16.2 -> 14.6 ms a frame, windows below 55 vps
+// 34% -> 18%. (2026-12-04, before the lighter vertex kernel and the fast tier's owner, it lost: 42.3 against 43.8.)
+// A game where the front itself is the bottleneck makes it the owner instead (UpdateNarrowTierLocked).
 static int NarrowFrontMode()
 {
 	static const int mode = [] {
 		char value[PROP_VALUE_MAX] = {};
 		return (__system_property_get("debug.armsx2.narrowfront", value) > 0 && value[0] >= '0' && value[0] <= '2') ?
-				   value[0] - '0' : 0;
+				   value[0] - '0' : (GSLittleStage::Mask() != 0 ? 1 : 0);
 	}();
 	return mode;
 }
