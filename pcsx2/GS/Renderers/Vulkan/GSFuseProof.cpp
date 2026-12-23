@@ -83,6 +83,8 @@ namespace
 	{
 		u32 var = 0, off = 0, count = 0;
 		bool precise = true;
+		// An element picked by an index that is not a constant (a loop over rows): one of `reps` elements, `stride` apart.
+		u32 stride = 0, reps = 1;
 	};
 } // namespace
 
@@ -411,7 +413,17 @@ GSFuseDeps GSFuseAnalyzeProbe(const std::vector<u32>& spv)
 					}
 					const Val& m = mem[p->second.var];
 					Val v(result_count(w[1]));
-					if (p->second.precise && p->second.off + v.size() <= m.size())
+					if (p->second.precise && p->second.reps > 1 && p->second.off + (p->second.reps - 1) * p->second.stride + v.size() <= m.size())
+					{
+						// Which element is not known, which component of it is: any of the elements' own.
+						for (u32 c = 0; c < v.size(); c++)
+						{
+							v[c] = m[p->second.off + c];
+							for (u32 e = 1; e < p->second.reps; e++)
+								v[c] = Join(v[c], m[p->second.off + e * p->second.stride + c]);
+						}
+					}
+					else if (p->second.precise && p->second.reps == 1 && p->second.off + v.size() <= m.size())
 						for (u32 c = 0; c < v.size(); c++)
 							v[c] = m[p->second.off + c];
 					else
@@ -432,13 +444,15 @@ GSFuseDeps GSFuseAnalyzeProbe(const std::vector<u32>& spv)
 						return res; // a store through a pointer not followed
 					Val& m = mem[p->second.var];
 					const Val v = get(w[2]);
-					if (p->second.precise && p->second.off + v.size() <= m.size())
+					if (p->second.precise && p->second.off + (p->second.reps - 1) * p->second.stride + v.size() <= m.size())
 					{
-						for (u32 c = 0; c < v.size(); c++)
-						{
-							const Sc j = Join(m[p->second.off + c], v[c]);
-							if (!(j == m[p->second.off + c])) { m[p->second.off + c] = j; changed = true; }
-						}
+						for (u32 e = 0; e < p->second.reps; e++)
+							for (u32 c = 0; c < v.size(); c++)
+							{
+								Sc& s = m[p->second.off + e * p->second.stride + c];
+								const Sc j = Join(s, v[c]);
+								if (!(j == s)) { s = j; changed = true; }
+							}
 					}
 					else
 					{
@@ -463,6 +477,8 @@ GSFuseDeps GSFuseAnalyzeProbe(const std::vector<u32>& spv)
 					{
 						// Base is itself a chain: keep it imprecise.
 						p.precise = false;
+						if (p.reps > 1)
+							p.count = flat(var_type[p.var]), p.off = 0, p.reps = 1; // anywhere in the variable
 						ptrs[w[2]] = p;
 						break;
 					}
@@ -473,6 +489,15 @@ GSFuseDeps GSFuseAnalyzeProbe(const std::vector<u32>& spv)
 						const auto ci = consts_u.find(w[k]);
 						if (ci == consts_u.end())
 						{
+							// An index that depends on no input (a loop counter) picks one of the elements, the same for every input.
+							if ((tt.op == 24 || tt.op == 28) && p.reps == 1 && all(get(w[k])) == 0 && flat(tt.members[0]) != 0)
+							{
+								p.stride = flat(tt.members[0]);
+								p.reps = flat(t) / p.stride;
+								t = tt.members[0];
+								p.count = p.stride;
+								continue;
+							}
 							p.precise = false;
 							break;
 						}
@@ -497,6 +522,9 @@ GSFuseDeps GSFuseAnalyzeProbe(const std::vector<u32>& spv)
 						}
 						p.count = flat(t);
 					}
+					// Lost after an element of unknown place: anywhere in the variable.
+					if (p.reps > 1 && (!p.precise || p.off + (p.reps - 1) * p.stride + p.count > flat(var_type[p.var])))
+						p.precise = false, p.count = flat(var_type[p.var]), p.off = 0, p.reps = 1;
 					ptrs[w[2]] = p;
 					break;
 				}
