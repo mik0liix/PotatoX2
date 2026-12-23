@@ -1354,6 +1354,7 @@ void mVUreset(microVU& mVU, bool resetReserve, bool vu1Idle)
 	for (microProgram*& prog : mVU.mvuOrphanedProgs)
 		mVUdeleteProg(mVU, prog);
 	mVU.mvuOrphanedProgs.clear();
+	std::memset(mVU.entryHints, 0, sizeof(mVU.entryHints)); // (their programs are gone)
 	mVUfreeJumpTables(mVU);
 
 	for (u32 i = 0; i < (mVU.progSize / 2); i++)
@@ -1403,6 +1404,7 @@ void mVUclose(microVU& mVU)
 	for (microProgram*& prog : mVU.mvuOrphanedProgs)
 		mVUdeleteProg(mVU, prog);
 	mVU.mvuOrphanedProgs.clear();
+	std::memset(mVU.entryHints, 0, sizeof(mVU.entryHints)); // (their programs are gone)
 	mVUfreeJumpTables(mVU);
 
 	for (u32 i = 0; i < (mVU.progSize / 2); i++)
@@ -1770,6 +1772,7 @@ static u32 mVUblkId(microVU& mVU, u32 b)
 			mVU.blkContents.clear();
 			mVU.blkContentIndex.clear();
 			mVU.blkIdEpoch++;
+			std::memset(mVU.entryHints, 0, sizeof(mVU.entryHints)); // (made of the old ids)
 			std::memset(mVU.blkId, 0, sizeof(mVU.blkId));
 		}
 		mVU.blkContents.emplace_back();
@@ -1781,6 +1784,18 @@ static u32 mVUblkId(microVU& mVU, u32 b)
 	mVU.blkIdGen[b] = mVU.blkWriteGen[b];
 	return id;
 }
+
+// DEBUG_ARMSX2_MVUHINT=0 / debug.armsx2.mvuhint 0: no entry hints, the programs are compared in list order.
+static const bool g_mvuHint = [] {
+	if (const char* e = std::getenv("DEBUG_ARMSX2_MVUHINT"))
+		return std::strcmp(e, "0") != 0;
+#ifdef __ANDROID__
+	char v[PROP_VALUE_MAX] = {};
+	return !(__system_property_get("debug.armsx2.mvuhint", v) > 0 && v[0] == '0');
+#else
+	return true;
+#endif
+}();
 
 __fi bool mVUcmpProg(microVU& mVU, microProgram& prog)
 {
@@ -1908,6 +1923,23 @@ _mVUt __fi void* mVUsearchProg(u32 startPC, uptr pState)
 #ifdef mVUcacheTrace
 		u64 walkIters = 0;
 #endif
+		// The program this address held when its block last had these bytes goes first.
+		microVU::EntryHint* hint = nullptr;
+		u32 hintId = 0;
+		if (g_mvuHint && !doWholeProgCompare && list->size() > 1)
+		{
+			hintId = mVUblkId(mVU, slot >> 5);
+			hint = &mVU.entryHints[(slot * 31 + hintId * 0x9E37u) % microVU::kEntryHints];
+			if (hint->id == hintId && hint->slot == slot && hint->prog != list->front())
+			{
+				if (const auto at = std::find(list->begin(), list->end(), hint->prog); at != list->end())
+				{
+					microProgram* const first = *at;
+					list->erase(at);
+					list->push_front(first);
+				}
+			}
+		}
 		for (auto it = list->begin(); it != list->end(); ++it)
 		{
 #ifdef mVUcacheTrace
@@ -1928,6 +1960,8 @@ _mVUt __fi void* mVUsearchProg(u32 startPC, uptr pState)
 				mVUquickInstall(mVU, slot, it[0]);
 				list->erase(it);
 				list->push_front(quick.prog);
+				if (hint)
+					*hint = {quick.prog, slot, hintId};
 
 				if (quick.block == nullptr)
 				{

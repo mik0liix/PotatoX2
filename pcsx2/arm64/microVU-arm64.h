@@ -1023,6 +1023,19 @@ struct microVU
 	std::unordered_multimap<u64, u32> blkContentIndex; // hash -> index in blkContents
 	std::vector<BlkContent> blkContents;
 
+	// Which program a start address resolved to when its own 256-byte block held a given content (mVUsearchProg). A
+	// game keeps swapping programs through the same 16 KB, and the search after an upload compared the known programs
+	// of that address one by one, four or five a time, each a walk over cold memory. The hint only says which one to
+	// compare first: the compare itself still decides.
+	struct EntryHint
+	{
+		microProgram* prog;
+		u32 slot;
+		u32 id; // blkId of the block the slot is in; 0: empty
+	};
+	static constexpr u32 kEntryHints = 1024; // direct-mapped
+	EntryHint entryHints[kEntryHints];
+
 	microProgManager               prog;
 	microProfiler                  profiler;
 	std::unique_ptr<microRegAlloc> regAlloc;
