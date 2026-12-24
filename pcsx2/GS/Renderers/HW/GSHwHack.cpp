@@ -1045,6 +1045,12 @@ bool GSHwHack::OI_DBZBTGames(GSRendererHW& r, GSTexture* rt, GSTexture* ds, GSTe
 	return false; // Skip current draw
 }
 
+bool GSHwHack::LeavesDrawAlone(GSRendererHW::OI_Ptr oi, const GSVector4i& r)
+{
+	// The hook tells by the rectangle alone which draws it takes.
+	return !oi || (oi == &GSHwHack::OI_DBZBTGames && !r.eq(GSVector4i(0, 0, 16, 16)) && !r.eq(GSVector4i(0, 0, 64, 64)));
+}
+
 bool GSHwHack::OI_RozenMaidenGebetGarden(GSRendererHW& r, GSTexture* rt, GSTexture* ds, GSTextureCache::Source* t)
 {
 	if (!RPRIM->TME)
@@ -1527,6 +1533,7 @@ s16 GSLookupMoveHandlerFunctionId(const std::string_view name)
 void GSRendererHW::UpdateRenderFixes()
 {
 	CopyRunDisarm();
+	PairRunDisarm();
 	GSRenderer::UpdateRenderFixes();
 
 	m_nativeres = (GSConfig.UpscaleMultiplier == 1.0f);

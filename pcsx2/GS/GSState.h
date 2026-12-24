@@ -935,6 +935,9 @@ public:
 	/// executes the draw as the next copy of a run of copies (the hardware renderer's copy runs,
 	/// GSRendererHWCopyRuns.cpp) does all the tail would have done and returns true.
 	virtual bool ContinueCopyRun() { return false; }
+	/// Called by the draw executor before the vertex trace: a renderer that hands the device the draw as the next of a
+	/// run it decided already (GSRendererHWPairRuns.cpp) does what the rest of the tail would do and returns true.
+	virtual bool SkipDecidedDraw() { return false; }
 	virtual void PurgeTextureCache(bool sources, bool targets, bool hash_cache);
 	virtual void ReadbackTextureCache();
 	/// Writes into local memory what the hardware renderer holds for it apart from its targets (moved depth

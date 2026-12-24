@@ -326,7 +326,8 @@ extern std::atomic<int> g_bench_vk_images;
 extern std::mutex g_vk_driver_text_mutex;
 extern std::string g_vk_driver_text;
 extern std::atomic<u64> g_strip_fuse_runs[2]; // GSStripFuse.cpp
-extern std::atomic<u64> g_pair_draws[3];
+extern std::atomic<u64> g_pair_draws[3]; // GSPairDraw.cpp
+extern std::atomic<u64> g_pair_run_draws[2]; // GSRendererHWPairRuns.cpp
 extern std::atomic<int> g_bench_vk_pmode;
 extern std::atomic<u64> g_bench_gsb_spin_ns;
 extern std::atomic<u64> g_bench_present_thread_ns;
@@ -432,6 +433,16 @@ static void PerfFileAppendWindow(const char* line)
 			s_last_pair[i] = now;
 		}
 		s_perffile_pending += fmt::format(" pair={}/{}/{}", pair[0], pair[1], pair[2]);
+		// Draws of such runs taken without Draw(), and those that needed it after all.
+		static u64 s_last_skip[2] = {};
+		u64 skip[2];
+		for (int i = 0; i < 2; i++)
+		{
+			const u64 now = g_pair_run_draws[i].load(std::memory_order_relaxed);
+			skip[i] = now - s_last_skip[i];
+			s_last_skip[i] = now;
+		}
+		s_perffile_pending += fmt::format(" skip={}/{}", skip[0], skip[1]);
 	}
 	s_perffile_pending += "\n";
 	if (s_perffile_pending.size() > (1u << 20)) // nobody is collecting it: keep the newest part

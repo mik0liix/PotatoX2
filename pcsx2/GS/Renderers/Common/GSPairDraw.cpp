@@ -214,26 +214,26 @@ bool GSDevice::PairTake(GSHWDrawConfig& config)
 	r.drawarea = config.drawarea;
 	r.verts.clear();
 	r.indices.clear();
-	PairAppend(config);
+	r.serial++;
+	PairAppend(config.verts, config.nverts, config.indices, config.nindices, config.scissor, config.drawarea);
 	m_rows->ForgetBase();
 	UpdateDeferredCount();
 	return true;
 }
 
-void GSDevice::PairAppend(const GSHWDrawConfig& config)
+void GSDevice::PairAppend(const GSVertex* verts, u32 nverts, const u16* indices, u32 nindices, const GSVector4i& scissor, const GSVector4i& drawarea)
 {
 	PairRun& r = m_pair;
 	const u32 base = static_cast<u32>(r.verts.size());
 	r.wait_vertex = base;
 	r.wait_index = static_cast<u32>(r.indices.size());
-	r.wait_scissor = config.scissor;
-	r.wait_drawarea = config.drawarea;
-	r.wait_samplearea = config.samplearea;
-	r.verts.insert(r.verts.end(), config.verts, config.verts + config.nverts);
-	r.indices.resize(r.wait_index + config.nindices);
+	r.wait_scissor = scissor;
+	r.wait_drawarea = drawarea;
+	r.verts.insert(r.verts.end(), verts, verts + nverts);
+	r.indices.resize(r.wait_index + nindices);
 	u16* out = r.indices.data() + r.wait_index;
-	for (u32 i = 0; i < config.nindices; i++)
-		out[i] = static_cast<u16>(config.indices[i] + base);
+	for (u32 i = 0; i < nindices; i++)
+		out[i] = static_cast<u16>(indices[i] + base);
 	r.waiting = true;
 }
 
@@ -245,7 +245,16 @@ bool GSDevice::PairTakeNext(const GSHWDrawConfig& c)
 		c.ps != a.ps || c.sampler.key != a.sampler.key || std::memcmp(&c.cb_ps, &a.cb_ps, sizeof(a.cb_ps)) != 0 ||
 		MayTieInDepth(c.verts, c.nverts, c.nindices))
 		return false;
-	PairAppend(c);
+	PairAppend(c.verts, c.nverts, c.indices, c.nindices, c.scissor, c.drawarea);
+	return true;
+}
+
+bool GSDevice::PairJoinFirst(const GSVertex* verts, u32 nverts, const u16* indices, u32 nindices, const GSVector4i& scissor, const GSVector4i& drawarea)
+{
+	const PairRun& r = m_pair;
+	if (!r.open || r.waiting || nverts == 0 || nindices == 0 || r.verts.size() + nverts > MAX_RUN_VERTICES || MayTieInDepth(verts, nverts, nindices))
+		return false;
+	PairAppend(verts, nverts, indices, nindices, scissor, drawarea);
 	return true;
 }
 
@@ -254,9 +263,7 @@ bool GSDevice::PairTakeSecond(const GSHWDrawConfig& c)
 	PairRun& r = m_pair;
 	const GSHWDrawConfig& a = r.a;
 	const u32 op = BlendOf(c);
-	const u32 nverts = static_cast<u32>(r.verts.size()) - r.wait_vertex;
-	const u32 nindices = static_cast<u32>(r.indices.size()) - r.wait_index;
-	if (!op || !Plain(c) || !SourceIsColour(c) || c.colormask.wrgba != 0x7 || c.nverts != nverts || c.nindices != nindices ||
+	if (!op || !Plain(c) || !SourceIsColour(c) || c.colormask.wrgba != 0x7 ||
 		!SameState(a, c) || WithoutBlend(c.ps) != WithoutBlend(a.ps) || !c.scissor.eq(r.wait_scissor))
 		return false;
 	if (r.pairs != 0 && (op != r.op || c.tex != r.b.tex || c.sampler.key != r.b.sampler.key ||
@@ -265,41 +272,47 @@ bool GSDevice::PairTakeSecond(const GSHWDrawConfig& c)
 		// The first draw joined the run on its own state; its second belongs to another one.
 		return false;
 	}
+	if (!PairJoinSecond(c.verts, c.nverts, c.indices, c.nindices))
+		return false;
+	if (r.pairs == 1)
+	{
+		r.b = c;
+		r.op = op;
+	}
+	return true;
+}
+
+bool GSDevice::PairJoinSecond(const GSVertex* verts, u32 in_nverts, const u16* indices, u32 in_nindices)
+{
+	PairRun& r = m_pair;
+	const u32 nverts = static_cast<u32>(r.verts.size()) - r.wait_vertex;
+	const u32 nindices = static_cast<u32>(r.indices.size()) - r.wait_index;
+	if (!r.open || !r.waiting || in_nverts != nverts || in_nindices != nindices)
+		return false;
 	GSVertex* const v = r.verts.data() + r.wait_vertex;
 	const u16* const idx = r.indices.data() + r.wait_index;
 	u32 differ = 0;
 	for (u32 i = 0; i < nindices; i++)
-		differ |= static_cast<u16>(c.indices[i] + r.wait_vertex) ^ idx[i];
+		differ |= static_cast<u16>(indices[i] + r.wait_vertex) ^ idx[i];
 	if (differ)
 		return false;
 	u64 differ_v = 0;
 	for (u32 i = 0; i < nverts; i++)
-		differ_v |= (v[i].XYZ.U64 ^ c.verts[i].XYZ.U64) | (v[i].RGBAQ.U32[1] ^ c.verts[i].RGBAQ.U32[1]);
+		differ_v |= (v[i].XYZ.U64 ^ verts[i].XYZ.U64) | (v[i].RGBAQ.U32[1] ^ verts[i].RGBAQ.U32[1]);
 	if (differ_v)
 		return false;
 
 	// The second coordinate travels in the vertex colour and the integer UV, which neither shader reads.
 	for (u32 i = 0; i < nverts; i++)
 	{
-		std::memcpy(&v[i].RGBAQ.U32[0], &c.verts[i].ST.S, sizeof(u32));
-		std::memcpy(&v[i].UV, &c.verts[i].ST.T, sizeof(u32));
+		std::memcpy(&v[i].RGBAQ.U32[0], &verts[i].ST.S, sizeof(u32));
+		std::memcpy(&v[i].UV, &verts[i].ST.T, sizeof(u32));
 	}
-	if (r.pairs == 0)
-	{
-		r.b = c;
-		r.op = op;
-		r.samplearea_b = c.samplearea;
-	}
-	else
-	{
-		r.scissor = r.scissor.runion(r.wait_scissor);
-		r.drawarea = r.drawarea.runion(r.wait_drawarea);
-		r.a.samplearea = r.a.samplearea.runion(r.wait_samplearea);
-		r.samplearea_b = r.samplearea_b.runion(c.samplearea);
-	}
+	r.scissor = r.pairs ? r.scissor.runion(r.wait_scissor) : r.wait_scissor;
+	r.drawarea = r.pairs ? r.drawarea.runion(r.wait_drawarea) : r.wait_drawarea;
 	r.pairs++;
 	r.waiting = false;
-	if (PairShape* s = PairShapeOf(a.ps))
+	if (PairShape* s = PairShapeOf(r.a.ps))
 		s->misses = 0;
 	UpdateDeferredCount();
 	return true;
@@ -313,7 +326,7 @@ void GSDevice::PairEmit()
 	r.open = false;
 	const bool alone = r.waiting;
 	r.waiting = false;
-	const GSVector4i wait_scissor = r.wait_scissor, wait_drawarea = r.wait_drawarea, wait_samplearea = r.wait_samplearea;
+	const GSVector4i wait_scissor = r.wait_scissor, wait_drawarea = r.wait_drawarea;
 	const GSHWDrawConfig a = r.a;
 
 	if (r.pairs != 0)
@@ -327,6 +340,7 @@ void GSDevice::PairEmit()
 		c.drawlist_bbox = nullptr;
 		c.scissor = r.scissor;
 		c.drawarea = r.drawarea;
+		c.samplearea = GSVector4i::loadh(a.tex->GetSize());
 		c.pal = r.b.tex;
 		c.pair_sampler = r.b.sampler;
 		c.ps.pair = r.op;
@@ -354,7 +368,7 @@ void GSDevice::PairEmit()
 		c.drawlist_bbox = nullptr;
 		c.scissor = wait_scissor;
 		c.drawarea = wait_drawarea;
-		c.samplearea = wait_samplearea;
+		c.samplearea = GSVector4i::loadh(a.tex->GetSize());
 		DoRenderHW(c);
 		g_pair_draws[2].fetch_add(1, std::memory_order_relaxed);
 		if (PairShape* s = PairShapeOf(a.ps); s && ++s->misses >= MAX_MISSES)

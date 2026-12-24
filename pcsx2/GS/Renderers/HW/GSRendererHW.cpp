@@ -175,6 +175,7 @@ GSRendererHW::~GSRendererHW()
 void GSRendererHW::Destroy()
 {
 	CopyRunDisarm();
+	PairRunDisarm();
 	DropAllDeferredScratchCopies();
 	BurstMemoFlushWaiting();
 	g_texture_cache->RemoveAll(true, true, true);
@@ -195,6 +196,7 @@ void GSRendererHW::ReleaseDeviceObjects()
 void GSRendererHW::PurgeTextureCache(bool sources, bool targets, bool hash_cache)
 {
 	CopyRunDisarm();
+	PairRunDisarm();
 	// Queued draw records reach the TC; retire them before mutating it.
 	DrainBackQueue();
 	if (sources || targets || hash_cache)
@@ -206,6 +208,7 @@ void GSRendererHW::PurgeTextureCache(bool sources, bool targets, bool hash_cache
 void GSRendererHW::ReadbackTextureCache()
 {
 	CopyRunDisarm();
+	PairRunDisarm();
 	DrainBackQueue();
 	MaterializeAllDeferredScratchCopies();
 	BurstMemoFlushWaiting();
@@ -233,6 +236,7 @@ void GSRendererHW::Reset(bool hardware_reset)
 {
 	m_row_run.open = false;
 	CopyRunDisarm();
+	PairRunDisarm();
 	// Read back on CSR Reset, conditional downloading on render swap etc handled elsewhere.
 	if (!hardware_reset)
 	{
@@ -265,6 +269,7 @@ void GSRendererHW::UpdateSettings(const Pcsx2Config::GSOptions& old_config)
 
 	GSRenderer::UpdateSettings(old_config);
 	CopyRunDisarm();
+	PairRunDisarm();
 	MaterializeAllDeferredScratchCopies();
 	m_mipmap = GSConfig.HWMipmap;
 	SetTCOffset();
@@ -285,6 +290,7 @@ void GSRendererHW::VSync(u32 field, bool registers_written, bool idle_frame)
 	}
 	m_row_run.open = false;
 	CopyRunDisarm();
+	PairRunDisarm();
 	BurstMemoEndFrame(idle_frame);
 	{
 		static const bool s_fillstat = std::getenv("DEBUG_ARMSX2_FILLSTAT") != nullptr;
@@ -3019,6 +3025,7 @@ void GSRendererHW::HandleManualDeswizzle()
 void GSRendererHW::InvalidateVideoMem(const GIFRegBITBLTBUF& BITBLTBUF, const GSVector4i& r)
 {
 	CopyRunDisarm();
+	PairRunDisarm();
 	if (!m_deferred_scratch_copies.empty() || !m_scratch_mip_cache.empty())
 	{
 		const u32 start_bp = GSLocalMemory::GetStartBlockAddress(BITBLTBUF.DBP, BITBLTBUF.DBW, BITBLTBUF.DPSM, r);
@@ -3087,6 +3094,7 @@ void GSRendererHW::InvalidateLocalMem(const GIFRegBITBLTBUF& BITBLTBUF, const GS
 	}
 
 	CopyRunDisarm();
+	PairRunDisarm();
 
 	auto iter = m_draw_transfers.end();
 	bool skip = false;
@@ -3115,6 +3123,7 @@ void GSRendererHW::InvalidateLocalMem(const GIFRegBITBLTBUF& BITBLTBUF, const GS
 void GSRendererHW::Move()
 {
 	CopyRunDisarm();
+	PairRunDisarm();
 	MaterializeAllDeferredScratchCopies();
 	BurstMemoFlushWaiting();
 	if (m_mv && m_mv(*this))
@@ -4466,6 +4475,9 @@ void GSRendererHW::Draw()
 	m_row_run.open = false;
 	// A copy that arms a run does so below; any other draw ends it.
 	CopyRunDisarm();
+	// Set again at the end by a draw a pair run may go on from (PairRunNote).
+	const u32 pair_stage = std::exchange(m_pair_run.stage, 0u);
+	const bool pair_waiting = pair_stage && g_gs_device->GetPairStatus().waiting;
 	static u32 num_skipped_channel_shuffle_draws = 0;
 
 	// We mess with this state as an optimization, so take a copy and use that instead.
@@ -6978,6 +6990,10 @@ void GSRendererHW::Draw()
 	//
 
 	CleanupDraw(false);
+
+	m_pair_run.stage = pair_stage;
+	PairRunNote(rt, ds, effect);
+	PairRunCheck(pair_waiting);
 }
 
 const char* GSRendererHW::RowWitness::Tgt::Difference(const Tgt& o) const

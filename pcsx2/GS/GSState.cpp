@@ -4773,6 +4773,9 @@ void GSState::DrawRecordTail(u64 draw_serial)
 	// Update scissor, it may have been modified by a previous draw
 	m_env.CTXT[PRIM->CTXT].UpdateScissor();
 
+	if (SkipDecidedDraw())
+		return;
+
 	// A draw the renderer stands in for leaves what the rest of this tail leaves outside Draw(): the
 	// per-draw overlap state reset and the draw counts.
 	if (SkipMemoizedDraw())

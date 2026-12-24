@@ -1922,14 +1922,15 @@ protected:
 	{
 		bool open = false;
 		bool waiting = false; ///< the last first draw has no second yet
+		u64 serial = 0; ///< raised by every run
 		u32 pairs = 0;
 		u32 op = 0; ///< PSSelector::pair
 		GSHWDrawConfig a, b; ///< the state of the run's first and second draws
 		std::vector<GSVertex> verts;
 		std::vector<u16> indices;
 		u32 wait_vertex = 0, wait_index = 0; ///< where the last first draw starts
-		GSVector4i wait_scissor, wait_drawarea, wait_samplearea;
-		GSVector4i scissor, drawarea, samplearea_b; ///< of the whole pairs
+		GSVector4i wait_scissor, wait_drawarea;
+		GSVector4i scissor, drawarea; ///< of the whole pairs
 	};
 	PairRun m_pair;
 	/// What the first draws of the pairs seen lately look like: only such a draw waits for a second.
@@ -1949,7 +1950,7 @@ protected:
 	bool PairTake(GSHWDrawConfig& config);
 	bool PairTakeNext(const GSHWDrawConfig& config);
 	bool PairTakeSecond(const GSHWDrawConfig& config);
-	void PairAppend(const GSHWDrawConfig& config);
+	void PairAppend(const GSVertex* verts, u32 nverts, const u16* indices, u32 nindices, const GSVector4i& scissor, const GSVector4i& drawarea);
 	void PairEmit();
 	bool PairReferences(const GSTexture* tex) const;
 	/// Whether the backend draws with ps.pair, and its constants for the second texture's read.
@@ -2477,6 +2478,19 @@ public:
 	/// The twin of the base drawn just before it may be held back (GSRowEmitter.h) and recorded when something could
 	/// observe it, after later bases on the same targets.
 	void DrawRow(GSHWDrawConfig& config, GSRowDeviceCache& cache);
+
+	/// The two-texture run being held (GSPairDraw.cpp), for a renderer that can tell from its own state that its next
+	/// draw is the run's next one: it hands over the vertices alone. False: the draw does not fit, nothing was taken.
+	struct PairStatus
+	{
+		bool open;
+		bool waiting; ///< the next is a second draw
+		u32 pairs;
+		u64 serial;
+	};
+	PairStatus GetPairStatus() const { return {m_pair.open, m_pair.waiting, m_pair.pairs, m_pair.serial}; }
+	bool PairJoinFirst(const GSVertex* verts, u32 nverts, const u16* indices, u32 nindices, const GSVector4i& scissor, const GSVector4i& drawarea);
+	bool PairJoinSecond(const GSVertex* verts, u32 nverts, const u16* indices, u32 nindices);
 
 
 

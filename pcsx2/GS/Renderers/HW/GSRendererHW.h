@@ -637,6 +637,41 @@ private:
 	/// ... and after it.
 	void FinishCopyRunCopy(const GSVector4i& bbox);
 	void CopyRunDisarm() { m_copy_run_armed = false; }
+
+	// Pair runs (GSRendererHWPairRuns.cpp): the two draws of a two-texture surface decided once for the pieces after them.
+	/// TEX0 without the palette load control, which only the load before the draw reads.
+	static constexpr u64 PAIR_TEX0_MASK = ~(7ull << 61);
+	struct PairRunHalf
+	{
+		CopyRunKey key;
+		u64 tex0;
+		u32 colours; ///< palette entries, 0 none
+		u32 palette[256];
+		DrawEffect effect;
+		HWCachedCtx cached;
+	};
+	struct PairRunState
+	{
+		u32 stage = 0; ///< 1: the first draw of a run is known, 2: both, and later ones may continue
+		u64 serial = 0; ///< the device's run
+		PairRunHalf half[2];
+		GSTextureCache::Target* rt = nullptr;
+		GSTextureCache::Target* ds = nullptr;
+		GSTexture* rt_tex = nullptr;
+		GSTexture* ds_tex = nullptr;
+		u32 max_z = 0;
+		u8 alpha_lo = 0, alpha_hi = 0;
+		bool alpha_plain = false;
+		bool checked = false;
+		u32 invalidated_count = 0;
+		GSVector4i invalidated[8];
+	};
+	PairRunState m_pair_run;
+	void PairRunDisarm() { m_pair_run.stage = 0; }
+	void PairRunNote(GSTextureCache::Target* rt, GSTextureCache::Target* ds, const DrawEffect& effect);
+	bool ContinuePairRun();
+	void PairRunTail();
+	void PairRunCheck(bool was_waiting);
 	/// Draw()'s draw rectangle (m_r, m_r_no_scissor) from the vertex trace; false when it is empty.
 	bool SetDrawRect();
 
@@ -766,6 +801,7 @@ public:
 	void RefreshBurstMemo();
 	bool SkipMemoizedDraw() override;
 	bool ContinueCopyRun() override;
+	bool SkipDecidedDraw() override { return m_pair_run.stage == 2 && ContinuePairRun(); }
 	u64 CopyRunCopies() const { return m_copy_run_copies; }
 
 	GSRendererHW();
