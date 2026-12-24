@@ -450,6 +450,30 @@ bool GSRenderer::Merge(int field)
 		// the two outputs are identical, skip drawing one of them (the one that is alpha blended)
 		tex[0] = nullptr;
 	}
+	else if (tex[0] && tex[0] == tex[1] && !feedback_merge && !m_regs->PMODE.SLBG && !top_band[0].enabled && !top_band[1].enabled)
+	{
+		// The same pixels of one texture at the same places, the first output's rectangle inside the second's (God of War II:
+		// 447 lines over 448). A colour blended over itself at any alpha is that colour.
+		const auto same_step = [](float s0, float s1, float d0, float d1, float o0, float o1, float od0, float od1, int size) {
+			// texels per pixel agree so well that the far edge moves by less than 1/64 of a texel
+			const float a = (s1 - s0) / (d1 - d0), b = (o1 - o0) / (od1 - od0);
+			return std::abs(a - b) * (d1 - d0) * static_cast<float>(size) < (1.0f / 64.0f);
+		};
+		const GSVector4 &s0 = src_gs_read[0], &s1 = src_gs_read[1], &d0 = dst[0], &d1 = dst[1];
+		if (d0.z > d0.x && d0.w > d0.y && d1.z > d1.x && d1.w > d1.y && d0.x == d1.x && d0.y == d1.y && s0.x == s1.x && s0.y == s1.y &&
+			d0.z <= d1.z && d0.w <= d1.w && same_step(s0.x, s0.z, d0.x, d0.z, s1.x, s1.z, d1.x, d1.z, tex[0]->GetWidth()) &&
+			same_step(s0.y, s0.w, d0.y, d0.w, s1.y, s1.w, d1.y, d1.w, tex[0]->GetHeight()))
+		{
+#ifdef __ANDROID__
+			static const bool off = [] { // bench: debug.armsx2.mergeinside 0 draws both
+				char v[PROP_VALUE_MAX] = {};
+				return __system_property_get("debug.armsx2.mergeinside", v) > 0 && v[0] == '0';
+			}();
+			if (!off)
+#endif
+				tex[0] = nullptr;
+		}
+	}
 
 	const u32 c = (m_regs->BGCOLOR.U32[0] & 0x00FFFFFFu) | (m_regs->PMODE.ALP << 24);
 	g_gs_device->Merge(tex, src_gs_read, dst, top_band, fs, m_regs->PMODE, m_regs->EXTBUF, c);
