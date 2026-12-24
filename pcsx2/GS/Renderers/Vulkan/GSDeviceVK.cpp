@@ -7105,9 +7105,8 @@ static void AddShaderHeader(std::stringstream& ss, bool nonuniform)
 			return false;
 		}();
 		AddMacro(ss, "HALF_GOUR16", gour16_off ? 0 : 1);
-		// Sprites keep the 2-read filter with the row skip (tfx.glsl), no switch: the one-read form there measured only
-		// ~2% faster on the device and cost accuracy (mean 0.56 -> 0.86 vs exact, 2026-12-21).
-		AddMacro(ss, "HALF_ROWSKIP", 1);
+		// Sprites keep the 2-read filter (tfx.glsl GS_LTF1), no switch: the one-read form there measured only ~2% faster on
+		// the device and cost accuracy (mean 0.56 -> 0.86 vs exact, 2026-12-21).
 		// debug.armsx2.halffixpt 1 / DEBUG_ARMSX2_HALFFIXPT=1: the 2-read filter's coordinate in the GS's 12.4 fixed point
 		// (tfx.glsl GS_FIXPT). Off by default (2026-12-21): bit-identical but +6 instructions on Bifrost, whose
 		// float <-> int conversions cost more than floor / fract.

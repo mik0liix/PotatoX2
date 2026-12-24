@@ -1618,7 +1618,7 @@ HCOL vec4 lerp_gs(HCOL vec4 a, HCOL vec4 b, HCOL float w)
 // One read (the user's chosen compromise, 2026-12-21; no switch back: the exact 2-read form is not playable): the hardware filter takes both weights of the GS
 // coordinate (k / 16, exact in its 8-bit weights) in one bilinear read, and one floor follows. The GS floors the rows
 // first, then the column: this can come out 1 higher on some pixels. Saves a texture read and the second row's maths.
-#if GS_COORD16 && !(defined(HALF_ROWSKIP) && HALF_ROWSKIP && PS_FST)
+#if GS_COORD16 && !PS_FST // (sprites keep the two rows: the picture is closer to the GS's)
 	#define GS_LTF1 1
 #else
 	#define GS_LTF1 0
@@ -1724,14 +1724,9 @@ HCOL vec4 sample_color(vec2 st)
 			vec4 r0 = LTF2_SAMPLE(vec2(x, y0));
 		#endif
 		#if GS_LTF1
-		#elif defined(HALF_ROWSKIP) && HALF_ROWSKIP && PS_AUTOMATIC_LOD == 0 && PS_ANISOTROPIC_FILTERING <= 1 && PS_FST
-			// A pixel on a texel row (vertical weight 0, every 1:1 sprite) takes nothing from the second row: the lerp
-			// gives the first row exactly, so that read is skipped (explicit LOD, so the branch is safe). Sprites only
-			// (texel coordinates): on a 3D surface the weight is almost never 0 and the branch costs ~8 operations.
-			vec4 r1 = r0;
-			if (w.y != 0.0f)
-				r1 = LTF2_SAMPLE(vec2(x, y0 + LTF2_STEP));
 		#else
+			// Always both rows. Skipping the second one where its weight is 0 (every 1:1 sprite) took a branch and a
+			// register copy, 11 instructions of 77 for a particle, which is scaled and never skips.
 			vec4 r1 = LTF2_SAMPLE(vec2(x, y0 + LTF2_STEP));
 		#endif
 		#if GS_ROW1024
