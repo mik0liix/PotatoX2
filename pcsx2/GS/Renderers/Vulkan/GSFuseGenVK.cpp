@@ -252,6 +252,100 @@ namespace
 	}
 } // namespace
 
+std::string GSDeviceVK::GeneratePairSource(const GSHWDrawConfig::PSSelector& sel)
+{
+	// The ordinary source declares ps_color_pair() and calls it (tfx.glsl PS_PAIR). Its body is ps_color() again, with
+	// every function it may call, under a suffix, where the names of the first texture's read stand for the second's.
+	const std::string src = g_vulkan_shader_cache->PreprocessFragment(BuildTFXFragmentSource(sel));
+	std::vector<Item> items;
+	std::string directives;
+	if (src.empty() || !SplitItems(src, items, directives))
+	{
+		Console.Error("Pair shader: cannot split the source");
+		return {};
+	}
+	static const std::pair<const char*, const char*> renames[] = {
+		{"Texture", "Palette"},
+		{"WH", "DitherMatrix[0]"},
+		{"HalfTexel", "DitherMatrix[1]"},
+		{"GsCoord0", "DitherMatrix[2]"},
+		{"GsCoord1", "DitherMatrix[3]"},
+		{"STScale", "DitherMatrix[3].zw"},
+		{"NativeTexelGrid", "vec4(0.0f, 0.0f, 0.0f, DitherMatrix[3].x * 0.0625f)"}, // w only: GsCoord1.x / 16, exact
+	};
+	std::set<std::string> funcs;
+	for (const Item& it : items)
+		if (it.func && it.name != "main")
+			funcs.insert(it.name);
+
+	std::string out = directives, copies, tail;
+	for (const Item& it : items)
+	{
+		(it.func && it.name == "main" ? tail : out) += it.text + "\n";
+		if (!it.func || it.name == "main")
+			continue;
+		const std::string& t = it.text;
+		for (size_t i = 0; i < t.size();)
+		{
+			if (std::isdigit(static_cast<unsigned char>(t[i])))
+			{
+				while (i < t.size() && (IsId(t[i]) || t[i] == '.'))
+					copies += t[i++];
+				continue;
+			}
+			if (!IsId(t[i]))
+			{
+				copies += t[i++];
+				continue;
+			}
+			size_t j = i;
+			while (j < t.size() && IsId(t[j]))
+				j++;
+			const std::string id = t.substr(i, j - i);
+			size_t pb = i;
+			while (pb > 0 && std::isspace(static_cast<unsigned char>(t[pb - 1])))
+				pb--;
+			const bool member = pb > 0 && t[pb - 1] == '.';
+			i = j;
+			if (member)
+				copies += id;
+			else if (id == "ps_color")
+				copies += "ps_color_pair";
+			else if (funcs.count(id))
+				copies += id + "_p2";
+			else if (id == "vsIn")
+			{
+				// vsIn.t.xy is the first coordinate; the second is in vsIn.ti.xy, over the same Q.
+				std::string next;
+				size_t k = j;
+				while (k < t.size() && next.size() < 5)
+				{
+					if (!std::isspace(static_cast<unsigned char>(t[k])))
+						next += t[k];
+					k++;
+				}
+				if (next == ".t.xy" && (k >= t.size() || !IsId(t[k])))
+				{
+					copies += "vsIn.ti.xy";
+					i = k;
+				}
+				else
+					copies += id;
+			}
+			else
+			{
+				const char* with = nullptr;
+				for (const auto& [from, to] : renames)
+					if (id == from)
+						with = to;
+				copies += with ? std::string(with) : id;
+			}
+		}
+		copies += "\n";
+	}
+	return out + copies + tail;
+}
+
 std::string GSDeviceVK::GenerateFusedSource(const FuseProgram& prog, const FuseGenOpt& opt)
 {
 	auto pre = [&](const GSHWDrawConfig::PSSelector& sel) {

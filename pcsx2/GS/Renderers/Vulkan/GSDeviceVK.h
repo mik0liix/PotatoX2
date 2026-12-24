@@ -912,6 +912,10 @@ private:
 	VkShaderModule GetTFXVertexShader(GSHWDrawConfig::VSSelector sel);
 	VkShaderModule GetTFXFragmentShader(const GSHWDrawConfig::PSSelector& sel);
 	std::string BuildTFXFragmentSource(const GSHWDrawConfig::PSSelector& sel);
+	/// The source for a selector with ps.pair: its functions twice, the copy reading the second texture.
+	std::string GeneratePairSource(const GSHWDrawConfig::PSSelector& sel);
+	bool CanDrawPairs() const override;
+	void FillPairConstants(GSHWDrawConfig::PSConstantBuffer& cb, const GSHWDrawConfig::PSConstantBuffer& second) const override;
 	/// How to build a fused source. Default: the fused shader itself. probe_step >= 0: a probe of that one step
 	/// (fragment: inputs probe_src/probe_rt/probe_fc for GSFuseAnalyzeProbe; compute: the exhaustive check, over
 	/// the register slots in dom, R0.rgba = 0-3 and R1.rgba = 4-7, of "zeroing the slots in drop never changes
@@ -1576,6 +1580,7 @@ private:
 
 	std::array<GSTextureVK*, NUM_TFX_TEXTURES> m_tfx_textures{};
 	VkSampler m_tfx_sampler = VK_NULL_HANDLE;
+	VkSampler m_tfx_second_sampler = VK_NULL_HANDLE; ///< the palette slot's: read by ps.pair only (a palette is fetched)
 	u32 m_tfx_sampler_sel = 0;
 	VkDescriptorSet m_tfx_ubo_descriptor_set = VK_NULL_HANDLE;
 	VkDescriptorSet m_tfx_texture_descriptor_set = VK_NULL_HANDLE;
@@ -1587,6 +1592,7 @@ private:
 		std::array<VkImageView, NUM_TFX_TEXTURES> views;
 		std::array<VkImageLayout, NUM_TFX_TEXTURES> layouts;
 		VkSampler sampler;
+		VkSampler second_sampler;
 		bool operator==(const TfxTextureSetKey&) const = default;
 	};
 	struct TfxTextureSetEntry

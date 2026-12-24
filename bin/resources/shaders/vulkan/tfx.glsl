@@ -143,6 +143,11 @@ void main()
 
 	vsOut.c = vec4(a_c);
 	vsOut.t.z = a_f.r;
+	#if VS_PAIR
+		// The second texture's ST travels in the colour and the integer UV, bit for bit.
+		vsOut.ti.xy = vec2(uintBitsToFloat(a_c.r | (a_c.g << 8) | (a_c.b << 16) | (a_c.a << 24)),
+			uintBitsToFloat(a_uv.x | (a_uv.y << 16))) - TextureOffset;
+	#endif
 }
 
 #else // VS_EXPAND
@@ -917,7 +922,10 @@ layout(location = 0) in VSOutput
 #endif
 #if NEEDS_TEX
 layout(set = 1, binding = 0) uniform TEXP sampler2D Texture;
-layout(set = 1, binding = 1) uniform texture2D Palette;
+layout(set = 1, binding = 1) uniform sampler2D Palette; // the second texture under PS_PAIR
+#if PS_PAIR
+HCOL vec4 ps_color_pair(); // ps_color() of the second texture: a copy made by GSDeviceVK::GeneratePairSource
+#endif
 #endif
 
 #if PS_FEEDBACK_LOOP_IS_NEEDED_RT || PS_FEEDBACK_LOOP_IS_NEEDED_DEPTH
@@ -2625,6 +2633,18 @@ void main()
 #endif
 
 	HCOLB vec4 C = ps_color();
+
+#if PS_PAIR
+	// Two draws in one (GSPairDraw.cpp): whole 0..255 numbers both, clamped as the blend unit clamps.
+	{
+		HCOLB vec3 second = ps_color_pair().rgb;
+	#if PS_PAIR == 1
+		C.rgb = max(C.rgb - second, vec3(0.0f));
+	#else
+		C.rgb = min(C.rgb + second, vec3(255.0f));
+	#endif
+	}
+#endif
 
 #if PS_AA1
 	#if PS_AA1 == PS_AA1_LINE

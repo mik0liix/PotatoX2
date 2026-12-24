@@ -638,6 +638,7 @@ void GSDevice::Destroy()
 	// are about to be destroyed.
 	m_pass_scheduler->Clear();
 	m_strip_fuse.clear();
+	m_pair.open = m_pair.waiting = false;
 	RowsDrop();
 	m_rows->Clear();
 	m_deferred_draw_count = 0;
@@ -1465,7 +1466,7 @@ void GSDevice::RenderHW(GSHWDrawConfig& config)
 	g_swb_count[0].fetch_add(1, std::memory_order_relaxed);
 	if (GSConfig.CoalesceRenderPasses)
 		g_swb_count[GSPassScheduler::IsDeferrable(config) ? 1 : 2].fetch_add(1, std::memory_order_relaxed);
-	if (StripFuseTake(config))
+	if (PairTake(config) || StripFuseTake(config))
 		return;
 	if (m_rows_defer)
 		RowsOtherDraw();
@@ -1498,14 +1499,14 @@ void GSDevice::RenderHW(GSHWDrawConfig& config)
 
 bool GSDevice::DeferredDrawsReference(const GSTexture* tex) const
 {
-	return m_pass_scheduler->References(tex) || m_rows->References(tex) || StripFuseReferences(tex);
+	return m_pass_scheduler->References(tex) || m_rows->References(tex) || StripFuseReferences(tex) || PairReferences(tex);
 }
 
 void GSDevice::DrawRow(GSHWDrawConfig& config, GSRowDeviceCache& cache)
 {
 	m_rows_serial++;
-	// A row is drawn like any other draw when held for strip fusion (the row's device cache only speeds it up).
-	if (StripFuseTake(config))
+	// A row is drawn like any other draw when held for a pair or strip fusion (the row's device cache only speeds it up).
+	if (PairTake(config) || StripFuseTake(config))
 		return;
 	// m_flushing: a row drawn while pending rows are recorded. The scheduler holds draws only with coalescing on, and
 	// the two would have to be ordered against each other: rows wait only with it off.
@@ -1576,7 +1577,7 @@ void GSDevice::FlushDeferredRows()
 void GSDevice::UpdateDeferredCount()
 {
 	m_deferred_draw_count = m_pass_scheduler->GetCount() + m_rows->Pending() + (RowsOpen() ? 1u : 0u) +
-							static_cast<u32>(m_strip_fuse.size());
+							static_cast<u32>(m_strip_fuse.size()) + (m_pair.open ? 1u : 0u);
 }
 
 void GSDevice::FlushDeferredDrawsImpl()
@@ -1586,6 +1587,7 @@ void GSDevice::FlushDeferredDrawsImpl()
 	m_flushing = true;
 	// Held strip draws came after everything the scheduler holds: it is emptied before a strip is held.
 	StripFuseEmit();
+	PairEmit(); // likewise: a pair run and a strip run never wait together
 	m_pass_scheduler->Emit(this);
 	RowsEmit();
 	m_rows->Clear();

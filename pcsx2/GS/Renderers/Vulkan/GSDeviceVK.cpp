@@ -1749,8 +1749,8 @@ VkDescriptorPool GSDeviceVK::CreateFrameDescriptorPool()
 	// all on the non-push-descriptor path -- utility, TFX texture, CAS, FSR1, SGSR -- and the
 	// per-set maxima across them are:
 	//
-	//   COMBINED_IMAGE_SAMPLER  1  utility (NUM_UTILITY_SAMPLERS), TFX TEXTURE, FSR1, SGSR
-	//   SAMPLED_IMAGE           4  TFX: PALETTE + PRIMID + RT + DEPTH, when the feedback descriptor
+	//   COMBINED_IMAGE_SAMPLER  2  TFX TEXTURE + PALETTE; utility (NUM_UTILITY_SAMPLERS), FSR1, SGSR take one
+	//   SAMPLED_IMAGE           3  TFX: PRIMID + RT + DEPTH, when the feedback descriptor
 	//                              type is SAMPLED_IMAGE (every vendor but Mali)
 	//   INPUT_ATTACHMENT        2  TFX: RT + DEPTH, when that type is INPUT_ATTACHMENT (Mali)
 	//   STORAGE_IMAGE           2  TFX: RT_ROV + DEPTH_ROV
@@ -1763,7 +1763,7 @@ VkDescriptorPool GSDeviceVK::CreateFrameDescriptorPool()
 	// came close.
 	const u32 sets = FRAME_DESCRIPTOR_POOL_CHUNK_SETS;
 	const VkDescriptorPoolSize pool_sizes[] = {
-		{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, sets * 1},
+		{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, sets * 2},
 		{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, sets * 4},
 		{VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, sets * 2},
 		{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, sets * 2},
@@ -6945,6 +6945,7 @@ void GSDeviceVK::ClearSamplerCache()
 	m_linear_sampler = GetSampler(GSHWDrawConfig::SamplerSelector::Linear());
 	m_utility_sampler = m_point_sampler;
 	m_tfx_sampler = m_point_sampler;
+	m_tfx_second_sampler = m_point_sampler;
 }
 
 static void AddMacro(std::stringstream& ss, const char* name, int value)
@@ -7527,7 +7528,7 @@ bool GSDeviceVK::CreatePipelineLayouts()
 	if (m_use_push_descriptors)
 		dslb.SetPushFlag();
 	dslb.AddBinding(TFX_TEXTURE_TEXTURE, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT);
-	dslb.AddBinding(TFX_TEXTURE_PALETTE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT);
+	dslb.AddBinding(TFX_TEXTURE_PALETTE, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT);
 		// Mali needs real input-attachment descriptors for the subpass feedback path; its shader reads
 	// Cd/Zd via subpassLoad. Adreno mishandles input-attachment descriptors here and produces
 	// alternating stale destination colour (flicker) in accurate-blending draws, so keep Qualcomm on
@@ -8878,6 +8879,7 @@ VkShaderModule GSDeviceVK::GetTFXVertexShader(GSHWDrawConfig::VSSelector sel)
 	AddMacro(ss, "VS_EXPAND", static_cast<int>(sel.expand));
 	AddMacro(ss, "VS_SPRITE_EDGE_CLAMP", sel.sprite_edge_clamp);
 	AddMacro(ss, "VS_SPRITE_RAMP", sel.sprite_ramp);
+	AddMacro(ss, "VS_PAIR", sel.pair);
 	ss << m_tfx_source;
 	std::string source = ss.str();
 	source_timer.reset();
@@ -8932,6 +8934,7 @@ std::string GSDeviceVK::BuildTFXFragmentSource(const GSHWDrawConfig::PSSelector&
 	AddMacro(ss, "PS_HALF_INT", sel.half_int);
 	AddMacro(ss, "PS_HALF_LTF2", sel.half_ltf2);
 	AddMacro(ss, "PS_HALF_OUT_NB", sel.half_out_nb);
+	AddMacro(ss, "PS_PAIR", sel.pair);
 	AddMacro(ss, "PS_BLEND_A", sel.blend_a);
 	AddMacro(ss, "PS_BLEND_B", sel.blend_b);
 	AddMacro(ss, "PS_BLEND_C", sel.blend_c);
@@ -8988,7 +8991,7 @@ VkShaderModule GSDeviceVK::GetTFXFragmentShader(const GSHWDrawConfig::PSSelector
 
 	GSCompileStats::Add(GSCompileStats::ShaderSources, 1);
 	std::optional<GSCompileStats::ScopedTimer> source_timer(std::in_place, GSCompileStats::ShaderSourceNs);
-	std::string source = BuildTFXFragmentSource(sel);
+	std::string source = sel.pair ? GeneratePairSource(sel) : BuildTFXFragmentSource(sel);
 	source_timer.reset();
 #ifdef __ANDROID__
 	// Bench: debug.armsx2.dumpfs=1 writes every generated TFX fragment source to files/fs/<hi>_<lo>.glsl.
@@ -9544,7 +9547,7 @@ bool GSDeviceVK::BindDrawPipeline(const PipelineSelector& p)
 // PrimMinTexture under PS_DATE).
 bool GSDeviceVK::RunGroupFits(const PipelineSelector& p, u32& mask) const
 {
-	if (!m_cmd_draw_run || !m_use_push_descriptors || UseInputAttachmentDescriptors() ||
+	if (!m_cmd_draw_run || p.ps.pair || !m_use_push_descriptors || UseInputAttachmentDescriptors() ||
 		p.vs.expand != GSHWDrawConfig::VSExpand::None || p.ps.HasColorROV() || p.ps.HasDepthROV())
 		return false;
 	// A draw that declares its feedback loop after its pipeline bind (DeclareDrawFeedbackLoop) records that call
@@ -9593,7 +9596,7 @@ void GSDeviceVK::AppendRunGroup(VkPipeline pipeline, u32 mask, GSTextureVK* cons
 	for (u32 bits = mask; bits != 0; bits &= bits - 1)
 	{
 		const u32 b = static_cast<u32>(std::countr_zero(bits));
-		m_run_textures.push_back({textures[b]->GetView(), b == TFX_TEXTURE_TEXTURE ? sampler : VK_NULL_HANDLE});
+		m_run_textures.push_back({textures[b]->GetView(), b == TFX_TEXTURE_TEXTURE ? sampler : b == TFX_TEXTURE_PALETTE ? m_tfx_second_sampler : VK_NULL_HANDLE});
 		m_run_texture_objs.push_back(textures[b]);
 	}
 	m_run_group_flags.push_back(ordinary_flags);
@@ -9740,6 +9743,7 @@ void GSDeviceVK::InitializeState()
 
 	m_tfx_sampler_sel = GSHWDrawConfig::SamplerSelector::Point().key;
 	m_tfx_sampler = m_point_sampler;
+	m_tfx_second_sampler = m_point_sampler;
 
 	InvalidateCachedState();
 	SetInitialState(m_current_command_buffer);
@@ -10603,8 +10607,8 @@ void GSDeviceVK::AddTFXTextureWrites(Vulkan::DescriptorSetUpdateBuilder& dsub, V
 	}
 	if (flags & DIRTY_FLAG_TFX_TEXTURE_PALETTE)
 	{
-		dsub.AddImageDescriptorWrite(ds, TFX_TEXTURE_PALETTE,
-			textures[TFX_TEXTURE_PALETTE]->GetView(), textures[TFX_TEXTURE_PALETTE]->GetVkLayout());
+		dsub.AddCombinedImageSamplerDescriptorWrite(ds, TFX_TEXTURE_PALETTE,
+			textures[TFX_TEXTURE_PALETTE]->GetView(), m_tfx_second_sampler, textures[TFX_TEXTURE_PALETTE]->GetVkLayout());
 	}
 	if (flags & DIRTY_FLAG_TFX_TEXTURE_RT)
 	{
@@ -10750,6 +10754,7 @@ bool GSDeviceVK::ApplyTFXState(bool already_execed)
 			key.layouts[i] = m_tfx_textures[i]->GetVkLayout();
 		}
 		key.sampler = m_tfx_sampler;
+		key.second_sampler = m_tfx_second_sampler;
 		if (m_tfx_texture_set_cache_on)
 		{
 			for (u32 i = 0; i < m_tfx_texture_set_cache_count; i++)
@@ -10957,6 +10962,21 @@ GSHWDrawConfig::PSConstantBuffer GSDeviceVK::CompletePSConstants(const GSHWDrawC
 		cb.NativeTexelGrid.w = cb.GsCoord1.x * (1.0f / 16.0f);
 	}
 	return cb;
+}
+
+bool GSDeviceVK::CanDrawPairs() const
+{
+	return true;
+}
+
+void GSDeviceVK::FillPairConstants(GSHWDrawConfig::PSConstantBuffer& cb, const GSHWDrawConfig::PSConstantBuffer& second) const
+{
+	// The dither matrix's room (a pair is not dithered), under the names GeneratePairSource reads it by.
+	const GSHWDrawConfig::PSConstantBuffer full = CompletePSConstants(second);
+	cb.DitherMatrix[0] = full.WH;
+	cb.DitherMatrix[1] = full.HalfTexel;
+	cb.DitherMatrix[2] = full.GsCoord0;
+	cb.DitherMatrix[3] = GSVector4(full.GsCoord1.x, full.GsCoord1.y, full.STScale.x, full.STScale.y);
 }
 
 void GSDeviceVK::SetPSConstantBuffer(const GSHWDrawConfig::PSConstantBuffer& cb)
@@ -11772,6 +11792,14 @@ void GSDeviceVK::DoRenderHW(GSHWDrawConfig& config)
 	}
 	if (config.pal)
 		PSSetShaderResource(TFX_TEXTURE_PALETTE, config.pal, true);
+	if (config.ps.pair)
+	{
+		if (const VkSampler second = GetSampler(config.pair_sampler); second != m_tfx_second_sampler)
+		{
+			m_tfx_second_sampler = second;
+			m_dirty_flags |= DIRTY_FLAG_TFX_TEXTURE_PALETTE;
+		}
+	}
 
 	if (config.blend.constant_enable)
 		SetBlendConstants(config.blend.constant);

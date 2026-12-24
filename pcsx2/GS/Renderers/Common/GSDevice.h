@@ -737,6 +737,7 @@ struct alignas(16) GSHWDrawConfig
 				VSExpand expand : 3;
 				u8 sprite_edge_clamp : 1; ///< ST carries each sprite's far-edge sample limit; see PSSelector::sprite_edge_clamp.
 				u8 sprite_ramp : 1; ///< ST carries each sprite's ramp marks; see PSSelector::sprite_ramp.
+				u8 pair : 1; ///< The colour and the integer UV carry the second texture's ST; see PSSelector::pair.
 			};
 			u16 key;
 		};
@@ -900,6 +901,9 @@ struct alignas(16) GSHWDrawConfig
 				// colour may be written at 16 bits under RTZ too (tfx.glsl PS_HALF_OUT_NB; malisx2 writes every 16-bit
 				// k / 255 as k, f16probe 2026-12-18).
 				u32 half_out_nb : 1;
+				// Two textures in one draw (GSPairDraw.cpp): 1 = the texture minus the second one, 2 = plus. The second is
+				// bound at the palette's slot and read by a copy of this shader's own texture read (GeneratePairSource).
+				u32 pair : 2;
 			};
 
 			struct
@@ -1416,6 +1420,7 @@ struct alignas(16) GSHWDrawConfig
 	bool raster_order;         ///< The draw's barriers were dropped on a road that orders overlapping primitives only on request (FeatureSupport::declared_loop_overlap_needs_raster_order), and its primitives may overlap: the backend must request rasterization-order access.
 	GSDrawRoad road;           ///< How the draw's self-read is served; decided by the renderer, see GSDrawRoad.h
 	u8 fused_id = 0;           ///< Non-zero: draw with the fused fragment shader of this id (GSDevice::CreateFusedShader) in place of the TFX one.
+	SamplerSelector pair_sampler; ///< ps.pair: the second texture's sampler; the texture itself is in pal.
 
 	enum : u32
 	{
@@ -1910,6 +1915,46 @@ protected:
 	void StripFuseEmit();
 	void StripFuseEmitInOrder(size_t first);
 	bool StripFuseReferences(const GSTexture* tex) const;
+
+	/// Two-texture draws (GSPairDraw.cpp): a draw and the same vertices again with a second texture blended on top,
+	/// held here with the like pairs after it and drawn as one draw that reads both textures.
+	struct PairRun
+	{
+		bool open = false;
+		bool waiting = false; ///< the last first draw has no second yet
+		u32 pairs = 0;
+		u32 op = 0; ///< PSSelector::pair
+		GSHWDrawConfig a, b; ///< the state of the run's first and second draws
+		std::vector<GSVertex> verts;
+		std::vector<u16> indices;
+		u32 wait_vertex = 0, wait_index = 0; ///< where the last first draw starts
+		GSVector4i wait_scissor, wait_drawarea, wait_samplearea;
+		GSVector4i scissor, drawarea, samplearea_b; ///< of the whole pairs
+	};
+	PairRun m_pair;
+	/// What the first draws of the pairs seen lately look like: only such a draw waits for a second.
+	struct PairShape
+	{
+		GSHWDrawConfig::PSSelector ps;
+		u32 misses = 0; ///< first draws in a row that went out alone
+		bool used = false;
+	};
+	std::array<PairShape, 4> m_pair_shapes{};
+	u32 m_pair_shape_next = 0;
+	GSHWDrawConfig::PSSelector m_pair_last_ps; ///< the last draw that could be a first, and its size (0: none)
+	u32 m_pair_last_nverts = 0, m_pair_last_nindices = 0;
+	PairShape* PairShapeOf(const GSHWDrawConfig::PSSelector& ps);
+	bool PairExpected(const GSHWDrawConfig& config);
+	int m_pair_on = -1; ///< -1 not read yet
+	bool PairTake(GSHWDrawConfig& config);
+	bool PairTakeNext(const GSHWDrawConfig& config);
+	bool PairTakeSecond(const GSHWDrawConfig& config);
+	void PairAppend(const GSHWDrawConfig& config);
+	void PairEmit();
+	bool PairReferences(const GSTexture* tex) const;
+	/// Whether the backend draws with ps.pair, and its constants for the second texture's read.
+	virtual bool CanDrawPairs() const { return false; }
+	virtual void FillPairConstants(GSHWDrawConfig::PSConstantBuffer& cb, const GSHWDrawConfig::PSConstantBuffer& second) const {}
 
 	bool AcquireWindow(bool recreate_window);
 
