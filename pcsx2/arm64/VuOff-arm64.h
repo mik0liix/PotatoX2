@@ -50,6 +50,8 @@
 //      loop of whole trips allows it.
 // 16777216 vu-aot's four-trip loops carry every written variable from group to group, also one each trip computes anew
 //      from values the loop never changes.
+// 33554432 vu-aot's four-trip loops ask the C++ helper at every entry how many groups may run, also where the
+//      loop's own code can tell.
 inline u32 vuOffBits()
 {
 	static const u32 s_bits = [] {

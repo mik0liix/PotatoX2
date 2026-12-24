@@ -3000,6 +3000,8 @@ namespace vuaot
 			{
 				armAsm->B(&settledDone);
 				armAsm->Bind(&unsettled);
+				// (q28 is as it came in; entered through EmitGate, its backup does not hold it yet)
+				armAsm->Str(a64::q28, a64::MemOperand(xFlag, env_.offNeonBackup + 28 * 16));
 				armMoveAddressToReg(a64::x0, &d);
 				armAsm->Mov(a64::x1, xState);
 				armAsm->Mov(a64::x2, xFlag);
@@ -3056,11 +3058,194 @@ namespace vuaot
 		p->desc->headPc = headPc;
 	}
 
+	namespace vec
+	{
+		// The entry's questions compiled for one loop. The helper reads the loop's description and works its linear forms
+		// out at every entry, about 600 cycles on a Cortex-A75, two groups' worth. Everything but the VI values is known
+		// when the kernel is built: the usual case is a few dozen instructions here. Whatever this code does not settle
+		// (another test than IBNE by a constant power of two, an overlap verdict not known yet, an address that would
+		// wrap, a short budget) goes to `slow`, the helper, with nothing changed but the description's scratch fields.
+		// Leaves with the count in w0 at `go`, or at `none` when too few trips are left. Clobbers x0-x9, x16, x17.
+		static bool EmitGate(Plan* p, const LowerEnv& env, a64::Label* slow, a64::Label* go, a64::Label* none)
+		{
+			if ((vuOffBits() & 33554432) || std::getenv("PCSX2_VU_VECDUMP") || std::getenv("PCSX2_VU_VECMAXG") || std::getenv("PCSX2_VU_VECNOHAZMEMO"))
+				return false;
+			Desc& d = *p->desc;
+			if (!d.ready)
+				Prepare(&d);
+			if (d.hazNever || d.hazKey.size() > 8 || d.conds.empty() || d.conds.size() > 4 || d.tripTake <= 0 || d.nInd > 6)
+				return false;
+			// the tests: a difference that steps by a constant +-2^k
+			struct Test
+			{
+				Lin v;
+				int shift;
+				bool up;
+			};
+			std::vector<Test> tests;
+			for (size_t i = 0; i < d.conds.size(); i++)
+			{
+				if (d.conds[i].op != LOp::IBNE)
+					return false;
+				const auto diff = [](const Lin& a, const Lin& b) {
+					s32 k[16] = {};
+					for (int j = 0; j < a.n; j++)
+						k[a.q[j]] += a.k[j];
+					for (int j = 0; j < b.n; j++)
+						k[b.q[j]] -= b.k[j];
+					return ToLin(k, a.c - b.c);
+				};
+				const Lin v = diff(d.condA0[i], d.condB0[i]), dv = diff(d.condAd[i], d.condBd[i]);
+				const u32 ad = static_cast<u32>(dv.c < 0 ? -dv.c : dv.c);
+				if (dv.n || !ad || (ad & (ad - 1)) || ad > 32)
+					return false;
+				tests.push_back({v, static_cast<int>(std::countr_zero(ad)), dv.c > 0});
+			}
+			const auto w = [](int r) { return W(r); };
+			const a64::Register xd = a64::x9;
+			// a form in the VI at the entry, into register r (w16 scratch)
+			const auto lin = [&](int r, const Lin& l) {
+				armAsm->Mov(w(r), l.c);
+				for (int j = 0; j < l.n; j++)
+				{
+					armAsm->Ldrh(a64::w16, a64::MemOperand(xState, kOffVI + l.q[j] * kViStride));
+					const s32 k = l.k[j];
+					const u32 m = static_cast<u32>(k < 0 ? -k : k);
+					if (!(m & (m - 1)))
+					{
+						const a64::Operand o(a64::w16, a64::LSL, std::countr_zero(m));
+						if (k > 0)
+							armAsm->Add(w(r), w(r), o);
+						else
+							armAsm->Sub(w(r), w(r), o);
+					}
+					else
+					{
+						armAsm->Mov(a64::w17, k);
+						armAsm->Madd(w(r), a64::w16, a64::w17, w(r));
+					}
+				}
+			};
+			armMoveAddressToReg(xd, &d);
+			// w0: trips every test holds for
+			armAsm->Mov(a64::w0, 4 * 256 + LeaveTrips());
+			for (const Test& t : tests)
+			{
+				lin(1, t.v);
+				armAsm->Ands(a64::w1, a64::w1, 0xffff);
+				armAsm->B(slow, a64::eq);
+				if (t.up)
+				{
+					armAsm->Mov(a64::w16, 0x10000);
+					armAsm->Sub(a64::w1, a64::w16, a64::w1);
+				}
+				if (t.shift)
+				{
+					// a difference that is no multiple of the step passes 0 by
+					armAsm->Tst(a64::w1, (1u << t.shift) - 1);
+					armAsm->Lsr(a64::w1, a64::w1, t.shift);
+					armAsm->Csel(a64::w1, a64::w1, a64::w0, a64::eq);
+				}
+				armAsm->Cmp(a64::w1, a64::w0);
+				armAsm->Csel(a64::w0, a64::w1, a64::w0, a64::lo);
+			}
+			armAsm->Subs(a64::w0, a64::w0, LeaveTrips());
+			armAsm->B(none, a64::lt);
+			armAsm->Lsr(a64::w0, a64::w0, 2);
+			armAsm->Cmp(a64::w0, MinGroups());
+			armAsm->B(none, a64::lt);
+			// w2: the cycles they take
+			armAsm->Mov(a64::w16, 4 * d.tripTake);
+			armAsm->Mul(a64::w2, a64::w0, a64::w16);
+			armAsm->Ldr(a64::w3, a64::MemOperand(xFlag, d.offCycles));
+			armAsm->Mov(a64::w16, d.maxNeed);
+			armAsm->Sub(a64::w16, a64::w3, a64::w16);
+			armAsm->Cmp(a64::w16, a64::w2);
+			armAsm->B(slow, a64::lt);
+			// the overlap verdict kept for these values
+			a64::Label known, second;
+			const s32 memo = static_cast<s32>(offsetof(Desc, hazMemo));
+			for (int m = 0; m < 2; m++)
+			{
+				a64::Label* const no = m ? slow : &second;
+				const s32 at = memo + m * static_cast<s32>(sizeof(Desc::HazMemo));
+				static_assert(offsetof(Desc::HazMemo, hit) == offsetof(Desc::HazMemo, valid) + 1 && sizeof(bool) == 1);
+				armAsm->Ldrh(a64::w16, a64::MemOperand(xd, at + static_cast<s32>(offsetof(Desc::HazMemo, valid))));
+				armAsm->Cmp(a64::w16, 1); // valid, no overlap
+				armAsm->B(no, a64::ne);
+				for (size_t j = 0; j < d.hazKey.size(); j++)
+				{
+					lin(1, d.hazKey[j]);
+					armAsm->Ldr(a64::w16, a64::MemOperand(xd, at + static_cast<s32>(offsetof(Desc::HazMemo, v) + 4 * j)));
+					armAsm->Cmp(a64::w1, a64::w16);
+					armAsm->B(no, a64::ne);
+				}
+				if (!m)
+				{
+					armAsm->B(&known);
+					armAsm->Bind(&second);
+				}
+			}
+			armAsm->Bind(&known);
+			// the addresses: no access may wrap VU memory in the run (w4: the last trip)
+			armAsm->Lsl(a64::w4, a64::w0, 2);
+			armAsm->Sub(a64::w4, a64::w4, 1);
+			int stepOf = -1;
+			s32 stepC = 0;
+			for (size_t i = 0; i < d.mems.size(); i++)
+			{
+				if (stepOf != d.memdForm[i] || stepC != d.memd[i].c)
+				{
+					lin(5, d.memd[i]);
+					stepOf = d.memdForm[i];
+					stepC = d.memd[i].c;
+					armAsm->Mul(a64::w6, a64::w5, a64::w4);
+				}
+				lin(1, d.mem0[i]);
+				armAsm->And(a64::w1, a64::w1, 0x3ff);
+				armAsm->Add(a64::w7, a64::w1, a64::w6);
+				armAsm->Cmp(a64::w7, 1023);
+				armAsm->B(slow, a64::hi);
+				armAsm->Str(a64::w1, a64::MemOperand(xd, static_cast<s32>(offsetof(Desc, memA) + 4 * i)));
+				armAsm->Str(a64::w5, a64::MemOperand(xd, static_cast<s32>(offsetof(Desc, memS) + 4 * i)));
+			}
+			// settled: the budget and the induction variables move on
+			armAsm->Sub(a64::w3, a64::w3, a64::w2);
+			armAsm->Str(a64::w3, a64::MemOperand(xFlag, d.offCycles));
+			if (!p->settled.empty())
+			{
+				armAsm->Str(a64::w2, a64::MemOperand(xd, static_cast<s32>(offsetof(Desc, undoTake))));
+				armAsm->Str(a64::w0, a64::MemOperand(xd, static_cast<s32>(offsetof(Desc, undoGroups))));
+			}
+			armAsm->Lsl(a64::w8, a64::w0, 2);
+			for (int i = 0; i < d.nInd; i++) // (the steps read the VI: all before any is written)
+			{
+				lin(1 + i, d.indStep[i]);
+				armAsm->Ldr(a64::w16, a64::MemOperand(xState, kOffVI + d.indVar[i] * kViStride));
+				if (!p->settled.empty())
+					armAsm->Str(a64::w16, a64::MemOperand(xd, static_cast<s32>(offsetof(Desc, undoVI) + 4 * i)));
+				armAsm->Madd(w(1 + i), w(1 + i), a64::w8, a64::w16);
+			}
+			for (int i = 0; i < d.nInd; i++)
+			{
+				armAsm->Uxth(w(1 + i), w(1 + i));
+				armAsm->Str(w(1 + i), a64::MemOperand(xState, kOffVI + d.indVar[i] * kViStride));
+			}
+			armAsm->Ldr(a64::x16, a64::MemOperand(xd, static_cast<s32>(offsetof(Desc, groups))));
+			armAsm->Add(a64::x16, a64::x16, a64::x0);
+			armAsm->Str(a64::x16, a64::MemOperand(xd, static_cast<s32>(offsetof(Desc, groups))));
+			armAsm->B(go);
+			return true;
+		}
+	} // namespace vec
+
 	// The kernel, state in microVU's boundary locations (q28 live). Falls through at its end.
 	bool VecEmitKernel(VecKernel* k, const LowerEnv& env, int maxBody, std::string& why)
 	{
 		vec::Plan* p = reinterpret_cast<vec::Plan*>(k);
-		a64::Label skip;
+		a64::Label skip, slow, go;
+		if (vec::EmitGate(p, env, &slow, &go, &skip))
+			armAsm->Bind(&slow);
 		armAsm->Str(a64::q28, a64::MemOperand(xFlag, env.offNeonBackup + 28 * 16));
 		armMoveAddressToReg(a64::x0, p->desc);
 		armAsm->Mov(a64::x1, xState);
@@ -3069,6 +3254,7 @@ namespace vuaot
 		armAsm->Ldr(a64::q28, a64::MemOperand(xFlag, env.offNeonBackup + 28 * 16));
 		armAsm->Ldp(Q(kCMin), Q(kCMax), a64::MemOperand(xGlob, G(&mVUglob.minvals[0])));
 		armAsm->Cbz(a64::w0, &skip);
+		armAsm->Bind(&go);
 		if (std::getenv("PCSX2_VU_VECDUMP"))
 			for (size_t i = 0; i < p->steps.size(); i++)
 			{
