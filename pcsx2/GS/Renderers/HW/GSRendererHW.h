@@ -480,6 +480,7 @@ private:
 	bool NeedsBlending();
 	bool IsRTWritten();
 	bool IsRTWrittenLive(const GIFRegALPHA& ALPHA) override;
+	bool InvertDepthTarget();
 	bool IsDepthAlwaysPassing();
 	/// The case IsDepthAlwaysPassing() cannot reach: the depth buffer still holds the value it was
 	/// cleared to in every pixel, so a GREATER or GEQUAL test against it is answerable.

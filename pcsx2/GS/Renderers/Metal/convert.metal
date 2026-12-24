@@ -288,10 +288,21 @@ static float depth32_to_depth24(float d)
 	return float(uint(d * exp2(32.0f)) & 0xffffff) * exp2(-32.0f); 
 }
 
+// The complement of a 24-bit depth, as a full-screen (white - colour) draw over the Z buffer makes it.
+static float depth24_invert(float d)
+{
+	return float(~uint(d * exp2(32.0f)) & 0xffffff) * exp2(-32.0f); 
+}
+
 fragment DepthOrColorOut ps_convert_depth32_depth24(ConvertShaderData data [[stage_in]], ConvertPSDepthOrColorRes res)
 {
 	// Truncates depth value to 24bits
 	return depth32_to_depth24(res.sample(data.t));
+}
+
+fragment DepthOrColorOut ps_depth24_invert(ConvertShaderData data [[stage_in]], ConvertPSDepthOrColorRes res)
+{
+	return depth24_invert(res.sample(data.t));
 }
 
 fragment DepthOrColorOut ps_convert_rgba8_depth32(ConvertShaderData data [[stage_in]], ConvertToDepthRes res)

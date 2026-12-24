@@ -169,6 +169,12 @@ float depth32_to_depth24(float d)
 	return uint_to_depth24(depth_to_uint(d));
 }
 
+// The complement of a 24-bit depth, as a full-screen (white - colour) draw over the Z buffer makes it.
+float depth24_invert(float d)
+{
+	return uint_to_depth24(~depth_to_uint(d));
+}
+
 float4 primid_to_rgba8(float p)
 {
 	return uint_to_rgba8(asuint(p));
@@ -325,6 +331,13 @@ OUTPUT_TYPE ps_convert_depth32_depth24(PS_INPUT input) : OUTPUT_SV
 {
 	// Truncates depth value to 24bits
 	return depth32_to_depth24(sample_c(input.t));
+}
+#endif
+
+#if defined(__ps_depth24_invert__)
+OUTPUT_TYPE ps_depth24_invert(PS_INPUT input) : OUTPUT_SV
+{
+	return depth24_invert(sample_c(input.t));
 }
 #endif
 

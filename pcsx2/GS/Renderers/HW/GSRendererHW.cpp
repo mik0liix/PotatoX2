@@ -2828,6 +2828,68 @@ bool GSRendererHW::IsRTWrittenLive(const GIFRegALPHA& ALPHA)
 	           (ALPHA.C == 0 && DrawAlpha().max != 0)))));
 }
 
+// White minus the colour, drawn over a whole 24-bit Z buffer: Z = 0xFFFFFF - Z. The GS has no "less" depth test, so games turn
+// the buffer round, draw with "greater or equal", and turn it back (God of War II, every frame for its shadow volumes). As a
+// draw it costs three render passes: the depth copied to a colour target, blended there, and copied back when next tested.
+// Here one depth pass writes the same bits, and the target stays a depth target. Anything out of the plain shape is left
+// to the ordinary path. debug.armsx2.zinvert / DEBUG_ARMSX2_ZINVERT 0: always the ordinary path.
+bool GSRendererHW::InvertDepthTarget()
+{
+	const GIFRegALPHA& ALPHA = m_context->ALPHA;
+	if (m_vt.m_primclass != GS_SPRITE_CLASS || PRIM->TME || !PRIM->ABE || ALPHA.A != 0 || ALPHA.B != 1 || ALPHA.C != 2 || ALPHA.D != 2 || ALPHA.FIX != 128)
+		return false;
+	if (PRIM->FGE || PRIM->AA1 || m_draw_env->PABE.PABE || m_draw_env->DTHE.DTHE || !m_draw_env->COLCLAMP.CLAMP || m_draw_env->SCANMSK.MSK ||
+		m_context->TEST.ATE || m_context->TEST.DATE || (m_context->TEST.ZTE && m_context->TEST.ZTST != ZTST_ALWAYS) || !m_context->ZBUF.ZMSK ||
+		m_context->FRAME.PSM != PSMCT24 || (m_context->FRAME.FBMSK & 0x00FFFFFF) || (static_cast<u32>(m_vt.m_min.c.rgba32()) & 0x00FFFFFF) != 0x00FFFFFF ||
+		m_primitive_covers_without_gaps != NoGapsType::FullCover)
+		return false;
+	static const bool off = [] {
+		if (const char* e = std::getenv("DEBUG_ARMSX2_ZINVERT"))
+			return e[0] == '0';
+#ifdef __ANDROID__
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.zinvert", v) > 0)
+			return v[0] == '0';
+#endif
+		return false;
+	}();
+	if (off)
+		return false;
+
+	const u32 bp = m_context->FRAME.Block();
+	GSTextureCache::Target* ds = nullptr;
+	for (GSTextureCache::Target* t : g_texture_cache->GetDst(GSTextureCache::DepthStencil))
+	{
+		if (t->m_TEX0.TBP0 != bp)
+			continue;
+		if (ds)
+			return false;
+		ds = t;
+	}
+	if (!ds || !ds->m_texture || ds->m_TEX0.PSM != PSMZ24 || ds->m_TEX0.TBW != m_context->FRAME.FBW || !ds->m_dirty.empty() ||
+		ds->m_texture->GetState() != GSTexture::State::Dirty || !m_r.rcontains(ds->m_valid))
+		return false;
+	// A colour target there that was drawn later holds the newer data.
+	for (const GSTextureCache::Target* t : g_texture_cache->GetDst(GSTextureCache::RenderTarget))
+		if (t->m_TEX0.TBP0 == bp && t->m_last_draw >= ds->m_last_draw)
+			return false;
+
+	GSTexture* const inverted = g_gs_device->CreateCompatible(ds->m_texture, false);
+	if (!inverted)
+		return false;
+	m_blend_carry.valid = false; // submitted outside the chain
+	g_gs_device->StretchRect(ds->m_texture, GSVector4(0.0f, 0.0f, 1.0f, 1.0f), inverted, GSVector4(inverted->GetRect()),
+		ShaderConvertSelector(ShaderConvert::DEPTH24_INVERT, 0xf, true), Nearest);
+	g_gs_device->Recycle(ds->m_texture);
+	ds->m_texture = inverted;
+	ds->m_last_draw = s_n;
+
+	// What was read from this memory before is old now, and so is an older colour target at its address.
+	g_texture_cache->InvalidateVideoMem(m_context->offset.fb, m_r, false);
+	g_texture_cache->InvalidateVideoMemType(GSTextureCache::RenderTarget, bp, PSMZ24, 0);
+	return true;
+}
+
 bool GSRendererHW::IsDepthAlwaysPassing()
 {
 	const u32 max_z = (0xFFFFFFFF >> (GSLocalMemory::m_psm[m_cached_ctx.ZBUF.PSM].fmt * 8));
@@ -4770,6 +4832,9 @@ void GSRendererHW::Draw()
 	}
 
 	CalculatePrimitiveCoversWithoutGaps();
+
+	if (InvertDepthTarget())
+		return;
 
 	const bool not_writing_to_all = (m_primitive_covers_without_gaps != NoGapsType::FullCover || AreAnyPixelsDiscarded() || !all_depth_tests_pass);
 	bool preserve_depth =

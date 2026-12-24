@@ -71,6 +71,7 @@ enum class ShaderConvert
 	RGBA8_TO_DEPTH16,
 	RGB5A1_TO_DEPTH16,
 	DEPTH32_TO_DEPTH24,
+	DEPTH24_INVERT,
 	PRIMID_TO_RGBA8,
 	DOWNSAMPLE_COPY,
 	RGBA_TO_8I,
@@ -160,6 +161,7 @@ static inline constexpr bool HasFloat32Output(ShaderConvert shader)
 		case ShaderConvert::RGB5A1_TO_DEPTH16:
 		case ShaderConvert::DEPTH_COPY:
 		case ShaderConvert::DEPTH32_TO_DEPTH24:
+		case ShaderConvert::DEPTH24_INVERT:
 			return true;
 		default:
 			return false;
@@ -177,6 +179,7 @@ static inline constexpr bool HasFloat32Input(ShaderConvert shader)
 		case ShaderConvert::DEPTH32_TO_RGB8:
 		case ShaderConvert::DEPTH16_TO_RGB5A1:
 		case ShaderConvert::DEPTH32_TO_DEPTH24:
+		case ShaderConvert::DEPTH24_INVERT:
 		case ShaderConvert::PRIMID_TO_RGBA8:
 			return true;
 		default:
