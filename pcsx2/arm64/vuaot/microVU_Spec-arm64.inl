@@ -25,6 +25,7 @@ namespace
 		microProgram* prog = nullptr;
 		u64 checkedGen = 0; // microMemWriteGen `codeSame` was found at
 		bool codeSame = false;
+		u32 used = 0; // VuSpecSite::runs when it ran last
 	};
 	struct VuSpecCount // of one original program
 	{
@@ -38,6 +39,7 @@ namespace
 		std::vector<VuSpecCount> counts;
 		const microProgram* last = nullptr; // what ran here last: the guess at what runs next
 		bool busy = false;
+		u32 runs = 0;
 	};
 	struct VuSpecJob final : vuaot::bg::Job
 	{
@@ -66,8 +68,9 @@ namespace
 	VuSpecState s_vuSpec;
 } // namespace
 
-std::atomic<u32> g_vuSpecRuns{0}, g_vuSpecMade{0};
-static constexpr size_t kMaxVuSpecs = 48; // of one start address
+std::atomic<u32> g_vuSpecRuns{0}, g_vuSpecMade{0}, g_vuSpecMissed{0};
+static constexpr size_t kMaxVuSpecs = 96; // of one start address; then a new one takes the place of one not met for kVuSpecIdle runs
+static constexpr u32 kVuSpecIdle = 4096;
 
 // DEBUG_ARMSX2_VUSPEC / debug.armsx2.vuspec 0: off. 2 (tests): made at once, on the spot, and without MTVU too.
 static int mVUspecMode()
@@ -133,7 +136,17 @@ static void mVUspecTake(const VuSpecJob& done, vuaot::Spec&& spec)
 	g_vuSpecMade.fetch_add(1, std::memory_order_relaxed);
 	DevCon.WriteLn(Color_StrongBlue, "vu-aot: program at 0x%04x specialised on its list: %u slots, %u of them work, %u jumps gone, %zu words of list",
 		done.pc, s->spec.slots, s->spec.work, s->spec.jumps, s->spec.cells.size());
-	it->second.made.push_back(std::move(s));
+	s->used = it->second.runs;
+	auto& made = it->second.made;
+	if (made.size() < kMaxVuSpecs)
+	{
+		made.push_back(std::move(s));
+		return;
+	}
+	// (its microProgram stays until the next reset, and serves again if the same program is made again)
+	const auto idle = std::max_element(made.begin(), made.end(),
+		[&](const auto& a, const auto& b) { return it->second.runs - a->used < it->second.runs - b->used; });
+	*idle = std::move(s);
 }
 
 static bool mVUspecFits(microVU& mVU, VuSpecialised& s, u32 top, u32 itop)
@@ -204,12 +217,14 @@ static VuSpecialised* mVUspecFind(microVU& mVU, u32 cycles)
 			if (!mVUspecFits(mVU, *site.made[i], top, itop))
 				continue;
 			VuSpecialised* const s = site.made[i].get();
+			s->used = site.runs;
 			if (i)
 				std::swap(site.made[i], site.made[i - 1]);
 			return s;
 		}
 		return nullptr;
 	};
+	site.runs++;
 	if (VuSpecialised* const s = find())
 		return s;
 
@@ -217,8 +232,16 @@ static VuSpecialised* mVUspecFind(microVU& mVU, u32 cycles)
 	if (!site.last && !now)
 		return nullptr;
 	VuSpecCount& c = mVUspecCount(site, site.last);
-	if (c.off || (++c.seen < c.next && !now) || site.busy || site.made.size() >= kMaxVuSpecs)
+	if (c.made)
+		g_vuSpecMissed.fetch_add(1, std::memory_order_relaxed);
+	if (c.off || (++c.seen < c.next && !now) || site.busy)
 		return nullptr;
+	if (site.made.size() >= kMaxVuSpecs &&
+		std::none_of(site.made.begin(), site.made.end(), [&](const auto& s) { return site.runs - s->used >= kVuSpecIdle; }))
+	{
+		c.next = c.seen + 256;
+		return nullptr;
+	}
 	auto j = std::make_shared<VuSpecJob>();
 	j->micro.assign(mVU.regs().Micro, mVU.regs().Micro + 0x4000);
 	j->mem.assign(mVU.regs().Mem, mVU.regs().Mem + 0x4000);
