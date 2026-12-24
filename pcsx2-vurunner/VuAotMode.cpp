@@ -20,6 +20,7 @@
 #include "arm64/vuaot/VuAotGraph.h"
 #include "arm64/vuaot/VuAotIR.h"
 #include "arm64/vuaot/VuAotPipe.h"
+#include "arm64/vuaot/VuAotSpec.h"
 #include "common/PmuCounters.h"
 
 #include <chrono>
@@ -672,7 +673,37 @@ int RunVuAotRun(const std::vector<vu_capture::CaptureRecord>& records,
 	u64 totIdentical = 0, totBlocks = 0, totLowered = 0;
 	for (size_t fi = 0; fi < records.size(); ++fi)
 	{
-		const auto& rec = records[fi];
+		// VURUNNER_SPEC=1: the program is first specialised on the list it interprets (vuaot/VuAotSpec.h).
+		vu_capture::CaptureRecord specialised;
+		vuaot::Spec spec;
+		bool specOk = false;
+		if (std::getenv("VURUNNER_SPEC") && records[fi].vu_index == 1)
+		{
+			u16 vi[16];
+			for (u32 r = 0; r < 16; r++)
+				vi[r] = static_cast<u16>(records[fi].state.VI[r]);
+			std::string why;
+			const auto t0 = std::chrono::steady_clock::now();
+			specOk = vuaot::Specialise(records[fi].microcode.data(), records[fi].vumem.data(), vi, records[fi].start_pc,
+				records[fi].external.vif_top & 0x3ff, records[fi].external.vif_itop & 0x3ff, spec, &why);
+			const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+			if (specOk)
+			{
+				specialised = records[fi];
+				specialised.microcode = spec.micro;
+				if (const char* dir = std::getenv("VURUNNER_PACKETS"))
+					if (std::FILE* f = std::fopen((std::string(dir) + "/micro").c_str(), "wb"))
+					{
+						std::fwrite(spec.micro.data(), 1, spec.micro.size(), f);
+						std::fclose(f);
+					}
+				std::printf("[vuaot-spec] %s slots=%u work=%u jumps=%u cells=%zu regs=%zu endvi=%zu endvf=%zu passes=%u ms=%.2f\n", names[fi].c_str(), spec.slots,
+					spec.work, spec.jumps, spec.cells.size(), spec.regs.size(), spec.endVi.size(), spec.endVf.size(), spec.passes, ms);
+			}
+			else
+				std::printf("[vuaot-spec] %s declined: %s ms=%.2f\n", names[fi].c_str(), why.c_str(), ms);
+		}
+		const auto& rec = specOk ? specialised : records[fi];
 		applyConfig(rec);
 		EmuConfig.Speedhacks.vuFlagHack = opts.flagHack != 0;
 		const int vu = rec.vu_index;
@@ -897,6 +928,38 @@ int RunVuAotRun(const std::vector<vu_capture::CaptureRecord>& records,
 			std::printf("[vuaot-hash] %s mvu=%016llx vuaot=%016llx\n", names[fi].c_str(),
 				static_cast<unsigned long long>(HashResult(ref.jit_snapshot.regs, ref.jit_snapshot.mem_windows, ref.path1_packets_jit, ref.jit_ebit, ref.jit_cycles)),
 				static_cast<unsigned long long>(HashResult(run.jit_snapshot.regs, run.jit_snapshot.mem_windows, run.path1_packets_jit, run.jit_ebit, run.jit_cycles)));
+		// VURUNNER_PACKETS=<dir>: what the run drew (the GIF path 1 bytes of each engine) and VU memory as it left it, to
+		// compare a rewritten program with the original.
+		if (const char* dir = std::getenv("VURUNNER_PACKETS"))
+		{
+			const auto put = [&](const char* tag, const std::vector<u8>& b) {
+				if (std::FILE* o = std::fopen((std::string(dir) + "/" + tag).c_str(), "wb"))
+				{
+					std::fwrite(b.data(), 1, b.size(), o);
+					std::fclose(o);
+				}
+			};
+			put("packets_mvu", ref.path1_packets_jit);
+			put("packets_aot", run.path1_packets_jit);
+			std::vector<u8> m;
+			for (const recompiler_tests::VuMemWindow& w : run.jit_snapshot.mem_windows)
+				m.insert(m.end(), w.bytes.begin(), w.bytes.end());
+			put("mem_aot", m);
+			// The registers it leaves, with what a specialised program does not compute put in as its caller does.
+			VURegs regs = run.jit_snapshot.regs;
+			for (const vuaot::Spec::End& e : specOk ? spec.endVi : std::vector<vuaot::Spec::End>())
+				regs.VI[e.reg].UL = e.value;
+			for (const vuaot::Spec::End& e : specOk ? spec.endVf : std::vector<vuaot::Spec::End>())
+				regs.VF[e.reg].UL[e.comp] = e.value;
+			m.assign(reinterpret_cast<const u8*>(&regs.VF[1]), reinterpret_cast<const u8*>(&regs.VF[1]) + 31 * 16);
+			for (u32 r = 1; r < 16; r++)
+				for (u32 b = 0; b < 2; b++)
+					m.push_back(static_cast<u8>(regs.VI[r].UL >> (b * 8)));
+			m.insert(m.end(), reinterpret_cast<const u8*>(&regs.ACC), reinterpret_cast<const u8*>(&regs.ACC) + 16);
+			for (const u32 r : {REG_Q, REG_P, REG_STATUS_FLAG, REG_MAC_FLAG, REG_CLIP_FLAG, REG_I})
+				m.insert(m.end(), reinterpret_cast<const u8*>(&regs.VI[r].UL), reinterpret_cast<const u8*>(&regs.VI[r].UL) + 4);
+			put("regs_aot", m);
+		}
 		std::printf("[vuaot-run] %s vu%d pc=%04x blocks=%u lowered=%u identical=%d ebit=%d refcode=%llu runcode=%llu body=%llu "
 					"ins_mvu=%llu ins_vuaot=%llu cyc_mvu=%llu cyc_vuaot=%llu steadycompiles=%u cins_mvu=%llu cins_vuaot=%llu",
 			names[fi].c_str(), vu, rec.start_pc, ctx.blocks, ctx.tier->Lowered(), identical ? 1 : 0, ref.jit_ebit ? 1 : 0,

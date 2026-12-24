@@ -1517,6 +1517,7 @@ set(pcsx2arm64Sources
 	arm64/vuaot/VuAotPipe.cpp
 	arm64/vuaot/VuAotTier.cpp
 	arm64/vuaot/VuAotRegion.cpp
+	arm64/vuaot/VuAotSpec.cpp
 	arm64/vuaot/VuAotVec.cpp
 	x86/iR5900Analysis.cpp  # arch-neutral EE instruction-liveness analysis, shared with the x86 build
 	)
