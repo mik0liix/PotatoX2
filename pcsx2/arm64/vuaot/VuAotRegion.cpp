@@ -2032,7 +2032,9 @@ namespace vuaot
 			int trip = 0;
 			for (int c : v.cyc)
 				trip += nodes_[nodes_[c]->alias ? nodes_[c]->rep : c]->codeInsns;
+			const u8* const kernelStart = armGetCurrentCodePointer();
 			const bool ok = VecEmitKernel(v.k, le_, 4 * trip, why);
+			const u8* const kernelEnd = armGetCurrentCodePointer();
 			armAsm->Adr(a64::x8, &nodes_[v.head]->head);
 			armAsm->B(&loadAll[h.map]);
 			armAsm->Bind(v.entry.get());
@@ -2045,6 +2047,15 @@ namespace vuaot
 			}
 			else
 				armAsm->B(&nodes_[v.head]->head);
+			if (t_.profile)
+			{
+				// (no counter: a kernel's runs are not counted, only its code is named)
+				t_.prof_.emplace_back();
+				t_.prof_.back().pc = h.pc | 0x20000;
+				t_.prof_.back().count = std::make_unique<u64>(0);
+				t_.prof_.back().segs.push_back({kernelStart, kernelEnd, "vec"});
+				t_.prof_.back().segs.push_back({kernelEnd, armGetCurrentCodePointer(), "vec.entry"});
+			}
 			if (std::getenv("PCSX2_VU_VECDUMP"))
 			{
 				const HomeMap& hm = maps_[h.map];

@@ -48,6 +48,8 @@
 // 4194304 an XGKICK under MTVU measures its packet, copies it and walks its tags again, not one walk and the copy.
 // 8388608 vu-aot runs its loops one trip at a time only, not four trips at once in NEON lanes (VuAotVec.inl) where a
 //      loop of whole trips allows it.
+// 16777216 vu-aot's four-trip loops carry every written variable from group to group, also one each trip computes anew
+//      from values the loop never changes.
 inline u32 vuOffBits()
 {
 	static const u32 s_bits = [] {

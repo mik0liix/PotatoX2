@@ -96,6 +96,9 @@ namespace vuaot
 			std::vector<CondRef> conds; // one per node, in trip order: the loop goes on while each holds
 			std::vector<MemRef> mems;   // in program order within the trip
 			s32 tripTake = 0, maxNeed = 0, offCycles = 0;
+			s32 undoTake = 0, undoGroups = 0; // what the last run took, for VuAotVecUndo
+			u32 undoVI[16] = {};
+			u64 undone = 0;
 			u64 calls = 0, groups = 0;
 			u32 headPc = 0;
 			// helper -> kernel: each memory access's address at the first trip, and per trip
@@ -548,7 +551,11 @@ namespace vuaot
 			}
 			if (G < MinGroups())
 				return 0;
-			cycles -= G * 4 * d->tripTake;
+			d->undoTake = G * 4 * d->tripTake;
+			d->undoGroups = G;
+			for (int i = 0; i < d->nInd; i++)
+				d->undoVI[i] = regs->VI[d->indVar[i]].UL;
+			cycles -= d->undoTake;
 			for (size_t i = 0; i < nm; i++)
 			{
 				d->memA[i] = m0[i] & 0x3ff;
@@ -565,6 +572,20 @@ namespace vuaot
 			if (dump)
 				std::fprintf(stderr, "[vec] run pc=%04x R=%d G=%d\n", d->headPc, R, G);
 			return static_cast<u32>(G);
+		}
+
+		// The kernel found a settled variable (Plan::settled) not settled yet: the run is taken back before its first
+		// group, and the scalar trips go on from the state it was entered with.
+		extern "C" void VuAotVecUndo(Desc* d, VURegs* regs, u8* flagBase)
+		{
+			*reinterpret_cast<s32*>(flagBase + d->offCycles) += d->undoTake;
+			for (int i = 0; i < d->nInd; i++)
+				regs->VI[d->indVar[i]].UL = d->undoVI[i];
+			d->groups -= static_cast<u32>(d->undoGroups);
+			d->undone++;
+			static const bool dump = std::getenv("PCSX2_VU_VECDUMP") != nullptr;
+			if (dump)
+				std::fprintf(stderr, "[vec] undo pc=%04x\n", d->headPc);
 		}
 
 		// ---- planning
@@ -637,6 +658,9 @@ namespace vuaot
 			std::set<int> carVI;                        // VI carried from trip to trip as a per-trip value (lane variables)
 			std::map<std::pair<int, ValueId>, Aff> viOp;  // FlagRd / StoreI: its VI operand (bad = a per-trip one)
 			std::set<int> needVI;                       // (planning) per-trip VI found read at trip start
+			// Variables every trip writes with a value made of invariants only: the same from the first trip's end on. The
+			// kernel compares it with the value they are entered with; equal, they are invariants themselves.
+			std::vector<std::pair<u16, Ref>> settled;
 			u8* slots = nullptr;                        // carry slots, 16 bytes each
 			int nSlots = 0;
 		};
@@ -1258,6 +1282,77 @@ namespace vuaot
 				for (u16 x : p->carVars)
 					p->slotOf[x] = p->nSlots++;
 			}
+			// x written from invariants only, and read by a trip before it is written: settled after one trip
+			if (!(vuOffBits() & 16777216))
+			{
+				std::set<u16> carSet(p->carVars.begin(), p->carVars.end());
+				Ref inX;
+				inX.k = RK::In;
+				const auto isRead = [&](u16 x) {
+					inX.var = x;
+					bool r1 = false;
+					for (const Step& st : p->steps)
+						ForEachUse(*p, st, [&](const Ref& r) { r1 = r1 || r == inX; });
+					for (const auto& [y, f] : p->finalOf)
+						r1 = r1 || (y != x && f == inX);
+					return r1;
+				};
+				// (as the emission hoists: FMACs and conversions of invariants)
+				std::function<bool(const Ref&, int)> fixed = [&](const Ref& r, int depth) -> bool {
+					if (r.k == RK::Const || r.k == RK::Vf0)
+						return true;
+					if (r.k == RK::In)
+						return IsLaneVar(r.var) && !carSet.count(r.var);
+					if (r.k != RK::Op || depth > 8)
+						return false;
+					const Op op = p->fns[r.node]->insts[r.id].op;
+					if (op != Op::Fmac && op != Op::Fmac2)
+						return false;
+					bool ok = false, all = true;
+					for (const Step& st : p->steps)
+						if ((st.k == SK::Fmac || st.k == SK::Fmac2) && st.node == r.node && st.id == r.id)
+						{
+							ok = true;
+							ForEachUse(*p, st, [&](const Ref& a) { all = all && fixed(a, depth + 1); });
+						}
+					return ok && all;
+				};
+				for (bool more = true; more;)
+				{
+					more = false;
+					for (u16 x : p->carVars)
+					{
+						if (!carSet.count(x) || !IsLaneVar(x) || x == var::I || x == var::R)
+							continue;
+						const Ref f = p->finalOf[x];
+						if (f.k == RK::None || !fixed(f, 0) || !isRead(x))
+							continue;
+						p->settled.push_back({x, f});
+						carSet.erase(x);
+						more = true;
+					}
+				}
+				if (std::getenv("PCSX2_VU_VECDUMP"))
+				{
+					std::fprintf(stderr, "[vec]  settled:");
+					for (const auto& st : p->settled)
+						std::fprintf(stderr, " %s", var::Name(st.first).c_str());
+					std::fprintf(stderr, " | carried and read:");
+					for (u16 x : p->carVars)
+						if (carSet.count(x) && isRead(x))
+							std::fprintf(stderr, " %s<%d:%d>", var::Name(x).c_str(), static_cast<int>(p->finalOf[x].k), fixed(p->finalOf[x], 0));
+					std::fprintf(stderr, "\n");
+				}
+				for (const auto& st : p->settled)
+				{
+					p->carVars.erase(std::find(p->carVars.begin(), p->carVars.end(), st.first));
+					p->finalOf.erase(st.first);
+				}
+				p->slotOf.clear();
+				p->nSlots = 0;
+				for (u16 x : p->carVars)
+					p->slotOf[x] = p->nSlots++;
+			}
 			// flag values must feed nothing but flags
 			for (int n = 0; n < N; n++)
 			{
@@ -1393,6 +1488,9 @@ namespace vuaot
 			for (u16 x : p->carVars)
 				if (p->finalOf[x].k == RK::In)
 					readIn.insert(p->finalOf[x].var);
+			for (const auto& st : p->settled)
+				if (st.second.k == RK::In)
+					readIn.insert(st.second.var);
 			for (u16 x : readIn)
 			{
 				if (std::find(p->carVars.begin(), p->carVars.end(), x) == p->carVars.end())
@@ -1987,6 +2085,14 @@ namespace vuaot
 					else if (f.k == RK::In && inv_.count(f.var))
 						need[GroupOf(f.var, e)] |= 1;
 				}
+				for (const auto& st : p.settled) // compared as they are
+				{
+					int e;
+					if (st.second.k == RK::Vf0)
+						need[0] |= 1;
+					else if (st.second.k == RK::In && inv_.count(st.second.var))
+						need[GroupOf(st.second.var, e)] |= 1;
+				}
 				for (const Step& s : p.steps)
 				{
 					if (s.k == SK::Carry)
@@ -2253,6 +2359,7 @@ namespace vuaot
 					armAsm->Add(X(rb), X(rb), a64::Operand(X(rs), a64::LSL, 2));
 				return a64::MemOperand(a64::x16, X(rs), a64::PostIndex);
 			};
+			a64::Label unsettled, settledDone;
 			for (int pass = 0; pass < 2 && !fail_; pass++)
 			for (size_t si = 0; si < p.steps.size() && !fail_; si++)
 			{
@@ -2272,6 +2379,56 @@ namespace vuaot
 							regOf_.erase(it);
 						}
 						pack_[key] = pr;
+					}
+					// the settled variables: is each entered with the value the trips give it?
+					if (!p.settled.empty())
+					{
+						const int diff = Alloc();
+						armAsm->Movi(V(diff).V4S(), 0);
+						for (const auto& [x, f] : p.settled)
+						{
+							const int e = Alloc();
+							if (x >= var::QL0 && x <= var::PL1)
+								armAsm->Dup(V(e).V4S(), V(kPQ).V4S(), static_cast<int>(x - var::QL0));
+							else
+							{
+								armAsm->Ldr(a64::w16, a64::MemOperand(xState, BoundaryLoc(x, env_).off + static_cast<s32>(x & 3) * 4));
+								armAsm->Dup(V(e).V4S(), a64::w16);
+							}
+							bool t;
+							const int r = Get(f, t);
+							if (fail_)
+								break;
+							armAsm->Eor(V(e).V16B(), V(e).V16B(), V(r).V16B());
+							armAsm->Orr(V(diff).V16B(), V(diff).V16B(), V(e).V16B());
+							Free(e);
+							if (t)
+								Free(r);
+						}
+						armAsm->Mov(a64::w16, V(diff).V4S(), 0);
+						Free(diff);
+						if (std::getenv("PCSX2_VU_VECFORCEUNDO")) // (testing: the undo path, which captures never take by themselves)
+							armAsm->Mov(a64::w16, 1);
+						armAsm->Cbnz(a64::w16, &unsettled);
+						// a hoisted value only this test read leaves its register
+						std::set<std::pair<int, ValueId>> inLoop;
+						const auto uses = [&](const Ref& r) {
+							if (r.k == RK::Op)
+								inLoop.insert({r.node, r.id});
+						};
+						for (size_t q = 0; q < p.steps.size(); q++)
+							if (!hoist[q] && p.steps[q].k != SK::Carry)
+								ForEachUse(p, p.steps[q], uses);
+						for (u16 x : p.carVars)
+							uses(p.finalOf[x]);
+						for (auto it = pack_.begin(); it != pack_.end();)
+							if (inLoop.count(it->first))
+								++it;
+							else
+							{
+								Free(it->second);
+								it = pack_.erase(it);
+							}
 					}
 					armAsm->Bind(&loop);
 					storeFinals(-1);
@@ -2838,6 +2995,18 @@ namespace vuaot
 					else
 						armAsm->Str(a64::w16, mo);
 				}
+			}
+			if (unsettled.IsLinked())
+			{
+				armAsm->B(&settledDone);
+				armAsm->Bind(&unsettled);
+				armMoveAddressToReg(a64::x0, &d);
+				armAsm->Mov(a64::x1, xState);
+				armAsm->Mov(a64::x2, xFlag);
+				armEmitCall(reinterpret_cast<const void*>(&VuAotVecUndo));
+				armAsm->Ldr(a64::q28, a64::MemOperand(xFlag, env_.offNeonBackup + 28 * 16));
+				armAsm->Ldp(Q(kCMin), Q(kCMax), a64::MemOperand(xGlob, G(&mVUglob.minvals[0])));
+				armAsm->Bind(&settledDone);
 			}
 			if (fail_)
 			{
