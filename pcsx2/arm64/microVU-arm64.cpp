@@ -7,6 +7,7 @@ bool cop2FlagPassOn(); // iCOP2-arm64.cpp
 #include "vuaot/VuAotBackground.h"
 #include "vuaot/VuAotLive.h"
 #include "vuaot/VuAotRegion.h"
+#include "vuaot/VuAotSpec.h"
 
 #include "microVU-arm64.h"
 #include "arm64/RecCrashReport-arm64.h"
@@ -28,6 +29,7 @@ bool cop2FlagPassOn(); // iCOP2-arm64.cpp
 // shipped builds. Same pattern as mVUlogProg / mVUprofileProg in microVU.h.
 //#define mVUcacheTrace
 
+#include <array>
 #include <atomic>
 #include <bit>
 #ifdef __ANDROID__
@@ -41,6 +43,7 @@ bool cop2FlagPassOn(); // iCOP2-arm64.cpp
 #ifdef mVUcacheTrace
 #include <algorithm>
 #include <limits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #endif
@@ -1182,8 +1185,13 @@ void mVUGenerateModelStubs(mV)
 }
 
 // Resets Rec Data
+static void mVUspecReset(); // vuaot/microVU_Spec-arm64.inl
+static void mVUspecClose();
+
 void mVUreset(microVU& mVU, bool resetReserve, bool vu1Idle)
 {
+	if (mVU.index)
+		mVUspecReset();
 	EECycleRate::NoteVuReset(mVU.index);
 
 	// Micro memory may have been replaced without mVUclear (a loaded state): every block counts as written now,
@@ -1389,6 +1397,8 @@ void mVUclose(microVU& mVU)
 		mVUProgCache::SaveAllPrograms(mVU);
 	mVUProgCache::Close(mVU);
 	mVUvuAotOnClose(mVU);
+	if (mVU.index)
+		mVUspecClose();
 	if (mVU.index)
 		mVUchunkStoreDumpStats(mVU, "close");
 	mVUchunkStoreClear(mVU);
@@ -2091,6 +2101,8 @@ _mVUt __fi void* mVUlookupProg(u32 startPC, uptr pState)
 // Execution Functions
 //------------------------------------------------------------------
 
+#include "vuaot/microVU_Spec-arm64.inl"
+
 _mVUt void* mVUexecute(u32 startPC, u32 cycles)
 {
 	microVU& mVU = mVUx;
@@ -2125,6 +2137,7 @@ _mVUt void* mVUexecute(u32 startPC, u32 cycles)
 		mVUopenCodeCache(mVU);
 		if constexpr (vuIndex == 1)
 		{
+			mVUspecImage image(mVU);
 			// The entry state this dispatch searched with. A compile in the
 			// search copies the entry state of every block it compiles into
 			// lpState, so lpState no longer holds it afterwards.
@@ -2802,9 +2815,12 @@ void recMicroVU1::Execute(u32 cycles)
 	// Resume fast path — see recMicroVU0::Execute (VE-07).
 	void* const resume = std::exchange(microVU1.resumeEntry, nullptr);
 	if (resume)
+	{
 		((mVUrecCallResume)microVU1.startFunctResume)(resume, cycles);
+		mVUspecEnd(microVU1);
+	}
 	else
-		((mVUrecCall)microVU1.startFunct)(VU1.VI[REG_TPC].UL, cycles);
+		mVUspecRun(microVU1, cycles);
 	VU1.VI[REG_TPC].UL >>= 3;
 #ifdef PCSX2_RECOMPILER_TESTS
 	if (microVU1.resumeEntry)

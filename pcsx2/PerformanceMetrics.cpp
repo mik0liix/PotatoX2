@@ -326,6 +326,9 @@ extern std::atomic<int> g_bench_vk_images;
 extern std::mutex g_vk_driver_text_mutex;
 extern std::string g_vk_driver_text;
 extern std::atomic<u64> g_strip_fuse_runs[2]; // GSStripFuse.cpp
+#if defined(__aarch64__)
+extern std::atomic<u32> g_vuSpecRuns, g_vuSpecMade; // arm64/vuaot/microVU_Spec-arm64.inl
+#endif
 extern std::atomic<u64> g_pair_draws[3]; // GSPairDraw.cpp
 extern std::atomic<u64> g_pair_run_draws[2]; // GSRendererHWPairRuns.cpp
 extern std::atomic<int> g_bench_vk_pmode;
@@ -433,6 +436,10 @@ static void PerfFileAppendWindow(const char* line)
 			s_last_pair[i] = now;
 		}
 		s_perffile_pending += fmt::format(" pair={}/{}/{}", pair[0], pair[1], pair[2]);
+#if defined(__aarch64__)
+		// VU1 runs of a program specialised on its list in the window, and how many such programs were made since the start.
+		s_perffile_pending += fmt::format(" spec={}/{}", g_vuSpecRuns.exchange(0, std::memory_order_relaxed), g_vuSpecMade.load(std::memory_order_relaxed));
+#endif
 		// Draws of such runs taken without Draw(), and those that needed it after all.
 		static u64 s_last_skip[2] = {};
 		u64 skip[2];

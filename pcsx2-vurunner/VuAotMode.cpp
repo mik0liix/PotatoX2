@@ -23,6 +23,7 @@
 #include "arm64/vuaot/VuAotSpec.h"
 #include "common/PmuCounters.h"
 
+#include <atomic>
 #include <chrono>
 
 #include <algorithm>
@@ -32,6 +33,8 @@
 #include <map>
 #include <string>
 #include <vector>
+
+extern std::atomic<u32> g_vuSpecRuns, g_vuSpecMade; // vuaot/microVU_Spec-arm64.inl
 
 namespace
 {
@@ -761,7 +764,8 @@ int RunVuAotRun(const std::vector<vu_capture::CaptureRecord>& records,
 		if (ctx.region)
 			ctx.region->jumpTargets = jumpTargets;
 		const vuaot::live::Stats bgBefore = vuaot::live::GetStats();
-		ctx.Install();
+		if (!std::getenv("VURUNNER_PLAIN")) // microVU as the emulator runs it (its own specialiser: DEBUG_ARMSX2_VUSPEC=2)
+			ctx.Install();
 		recompiler_tests::VuChainResult runChain;
 		if (opts.observe)
 			runChain = recompiler_tests::ReplayJitChain(rec, opts.cycleOverride, opts.resumes);
@@ -958,7 +962,15 @@ int RunVuAotRun(const std::vector<vu_capture::CaptureRecord>& records,
 			m.insert(m.end(), reinterpret_cast<const u8*>(&regs.ACC), reinterpret_cast<const u8*>(&regs.ACC) + 16);
 			for (const u32 r : {REG_Q, REG_P, REG_STATUS_FLAG, REG_MAC_FLAG, REG_CLIP_FLAG, REG_I})
 				m.insert(m.end(), reinterpret_cast<const u8*>(&regs.VI[r].UL), reinterpret_cast<const u8*>(&regs.VI[r].UL) + 4);
+			for (const vuaot::Spec::Exit& e : specOk ? spec.exits : std::vector<vuaot::Spec::Exit>())
+				if (regs.VI[REG_TPC].UL == e.from)
+				{
+					regs.VI[REG_TPC].UL = e.to;
+					break;
+				}
+			m.insert(m.end(), reinterpret_cast<const u8*>(&regs.VI[REG_TPC].UL), reinterpret_cast<const u8*>(&regs.VI[REG_TPC].UL) + 4);
 			put("regs_aot", m);
+			std::printf("[vuaot-spec-live] made=%u runs=%u\n", g_vuSpecMade.load(), g_vuSpecRuns.load());
 		}
 		std::printf("[vuaot-run] %s vu%d pc=%04x blocks=%u lowered=%u identical=%d ebit=%d refcode=%llu runcode=%llu body=%llu "
 					"ins_mvu=%llu ins_vuaot=%llu cyc_mvu=%llu cyc_vuaot=%llu steadycompiles=%u cins_mvu=%llu cins_vuaot=%llu",

@@ -46,10 +46,16 @@ namespace vuaot
 			u8 reg, comp; // comp: 0-3 of a VF register (unused for VI)
 			u32 value;
 		};
+		struct Exit
+		{
+			u16 from, to; // TPC (in pairs) this program ends with, and the original's
+		};
 		std::vector<u8> micro; // 16 KB: the new program, entered at the same address
 		std::vector<Cell> cells;
 		std::vector<Reg> regs;
 		std::vector<End> endVi, endVf;
+		std::vector<Exit> exits;
+		u64 code = 0; // the 256-byte blocks of program memory it was made from (bit n: block n)
 		u32 top = 0, itop = 0;
 		u32 slots = 0; // executed slots it holds
 		u32 work = 0; // ... of them, not empty

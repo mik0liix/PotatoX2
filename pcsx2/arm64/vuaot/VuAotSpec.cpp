@@ -142,12 +142,15 @@ namespace vuaot
 			int target = -1; // slot this one branches to
 			Kind kind = kPure;
 			bool last = false; // carries the end bit
+			bool loadWas = false; // the original loads an integer register
 			bool conv = false; // the upper is a conversion: sets no flags
 			u16 viRead = 0, viWrite = 0;
 			// LQI, LQD, SQI, SQD at a known address: the plain LQ / SQ it can be when nothing reads the pointer after it.
 			u32 plain = 0;
 			bool Stepping(u16 live) const { return !plain || (viWrite & live); }
 			std::array<u8, 32> readL{}, writeL{}, readU{}, writeU{}; // VF components
+			u16 viWas = 0; // integer registers the original instruction reads ...
+			std::array<u8, 32> readWas{}; // ... and the VF components of its lower word
 		};
 
 		// xyzw nibble (x = 8) to a mask with bit 0 = x
@@ -162,6 +165,44 @@ namespace vuaot
 			const u32 im = v < 0x8000 ? v : 0x10000 - v;
 			l = ((v < 0x8000 ? 8u : 9u) << 25) | (reg << 16) | ((im & 0x7800) << 10) | (im & 0x7ff);
 			return true;
+		}
+
+		bool IsLoadVi(u32 l) { return (l >> 25) == 4 || ((l >> 25) == 0x40 && (l & 0x7ff) == 0x3fe); } // ILW, ILWR
+		// The integer registers a lower word reads.
+		u16 ReadsVi(u32 l)
+		{
+			const u32 op = l >> 25, it = (l >> 16) & 15, is = (l >> 11) & 15;
+			const u32 a = 1u << is, b = 1u << it;
+			u32 m = 0;
+			switch (op)
+			{
+				case 0x00: case 0x04: case 0x08: case 0x09: case 0x18: case 0x1a: case 0x1b: case 0x24: case 0x25:
+				case 0x2c: case 0x2d: case 0x2e: case 0x2f:
+					m = a;
+					break;
+				case 0x01:
+					m = b;
+					break;
+				case 0x05: case 0x28: case 0x29:
+					m = a | b;
+					break;
+				case 0x40:
+				{
+					const u32 fn = l & 63, k = (((l >> 6) & 31) << 2) | (l & 3);
+					if (fn == 0x32)
+						m = a;
+					else if (fn < 0x3c)
+						m = a | b;
+					else if (k == 0x34 || k == 0x36 || k == 0x3d || k == 0x3e || k == 0x6c)
+						m = a;
+					else if (k == 0x35 || k == 0x37)
+						m = b;
+					else if (k == 0x3f)
+						m = a | b;
+					break;
+				}
+			}
+			return static_cast<u16>(m & ~1u);
 		}
 
 		u32 Itof(u32 x, u32 shift)
@@ -268,6 +309,8 @@ namespace vuaot
 			// Kept from pass to pass: they only grow.
 			std::array<std::vector<u16>, 16> entry_; // values followed for each entry register
 			std::vector<CellInfo> cells_;
+			u64 code_ = 0; // 256-byte blocks of program memory read
+			bool listJump_ = false; // a register jump had to be read out of the list
 			std::array<u8, 4096> cellOf_;
 			std::array<bool, kSlots> loop_{}; // loop heads: targets of backward branches decided at run time
 			std::map<u32, ViFile> bound_; // per loop head: the values its run-time registers take
@@ -287,6 +330,7 @@ namespace vuaot
 			std::array<u32, 16> endVi_{};
 			std::array<std::array<int, 4>, 32> endVfKnown_{};
 			std::array<std::array<u32, 4>, 32> endVf_{};
+			std::vector<Spec::Exit> exits_;
 			u16 regsNeeded_ = 0;
 			u32 jumps_ = 0;
 			bool again_ = false;
@@ -300,8 +344,8 @@ namespace vuaot
 				std::memcpy(&v, micro_ + at, 4);
 				return v;
 			}
-			u32 U(u32 s) const { return Word(s * 8 + 4); }
-			u32 L(u32 s) const { return Word(s * 8); }
+			u32 U(u32 s) { return code_ |= 1ull << (s >> 5), Word(s * 8 + 4); }
+			u32 L(u32 s) { return code_ |= 1ull << (s >> 5), Word(s * 8); }
 			bool Fail(const char* w)
 			{
 				if (!fail_)
@@ -387,7 +431,8 @@ namespace vuaot
 			bool Upper(const VfFile& vf, State& st, u32 w, Slot& s);
 			bool Lower(const ViFile& vi, const VfFile& vf, u16 prevMask, State& st, u32 pc, u32 l, Slot& s, Flow& o);
 			bool Step(State& st, u32 pc, Slot& s, Flow& o);
-			void AtEnd(const State& st);
+			void AtEnd(const State& st, u32 pc);
+			bool SameTiming(const std::vector<bool>& dropL, const std::vector<bool>& dropU) const;
 			void Walk();
 			Live After(const std::vector<Live>& live, int j) const;
 			static void Drops(const Slot& s, const Live& o, bool& lower, bool& upper);
@@ -627,7 +672,7 @@ namespace vuaot
 			};
 			const auto constant = [&](u32 r) { // a known result: a constant in place of the operation
 				if (u32 c; r && known(st.vi[r]) && ConstVi(r, st.vi[r].v[0], c))
-					s.l = c, s.viRead = 0, s.readL.fill(0);
+					s.l = c, s.viRead = 0, s.readWas = s.readL, s.readL.fill(0);
 			};
 			const auto branchVi = [&](u32 r) { return (prevMask & (1 << r)) ? st.prev[r] : vi[r]; };
 			const auto loadF = [&](const IVal& base, s32 off) {
@@ -745,7 +790,12 @@ namespace vuaot
 					{
 						const IVal v = branchVi(is);
 						if (!known(v))
-							return Demand(v.t) ? false : Fail("a jump through an unknown register");
+						{
+							if (!Demand(v.t))
+								return Fail("a jump through an unknown register");
+							listJump_ = true;
+							return false;
+						}
 						t = v.v[0];
 						jumps_++;
 					}
@@ -939,16 +989,24 @@ namespace vuaot
 			s.l = l;
 			if (u >> 31) // the lower word is a constant for I
 				s.kind = kOther;
-			else if (!Lower(vi, vf, prevMask, st, pc, l, s, o))
-				return false;
+			else
+			{
+				if (!Lower(vi, vf, prevMask, st, pc, l, s, o))
+					return false;
+				s.viWas = ReadsVi(l);
+				s.loadWas = IsLoadVi(l);
+				for (u32 r = 0; r < 32; r++)
+					s.readWas[r] |= s.readL[r];
+			}
 			if (!Upper(vf, st, u & 0x7ffffff, s))
 				return Fail("an unknown upper instruction");
 			return !again_;
 		}
 
 		// What is known in every state the program ends in need not be computed: the caller writes it.
-		void Specialiser::AtEnd(const State& st)
+		void Specialiser::AtEnd(const State& st, u32 pc)
 		{
+			exits_.push_back({static_cast<u16>(start_ + out_.size()), static_cast<u16>(pc)});
 			const auto note = [](int& have, u32& value, bool known, u32 v) {
 				if (!known || (have == 1 && value != v))
 					have = -1;
@@ -973,6 +1031,14 @@ namespace vuaot
 			endVfKnown_ = {};
 			regsNeeded_ = 0;
 			jumps_ = 0;
+			exits_.clear();
+			{
+				// One slot of its own in front: IADDIU VI00 with a number made of the program, so that every program made
+				// from one entry begins differently (compiled routines are filed under their first pair).
+				Slot id;
+				id.kind = kOther;
+				out_.push_back(id);
+			}
 
 			State st;
 			st.vi[0] = IVal::Const(0);
@@ -1055,7 +1121,7 @@ namespace vuaot
 					out_.push_back(d);
 					if (end)
 					{
-						AtEnd(s);
+						AtEnd(s, pc + 2);
 						break;
 					}
 					if (o.branch == 2)
@@ -1125,13 +1191,122 @@ namespace vuaot
 			}
 		}
 
+		// A resolved instruction no longer waits for its operands. That shows only where the program counts cycles instead of
+		// waiting: a flag read within four cycles of what sets it, Q or P read with no WAITQ or WAITP since they were started.
+		bool Specialiser::SameTiming(const std::vector<bool>& dropL, const std::vector<bool>& dropU) const
+		{
+			const int n = static_cast<int>(out_.size());
+			std::vector<std::vector<int>> preds(n);
+			for (int j = 0; j < n; j++)
+			{
+				const Slot* const p = j ? &out_[j - 1] : nullptr; // (j is its delay slot)
+				if (p && p->last)
+					continue;
+				if (p && p->target >= 0)
+				{
+					preds[p->target].push_back(j);
+					if (p->kind != kBranch)
+						continue;
+				}
+				if (j + 1 < n)
+					preds[j + 1].push_back(j);
+			}
+			// Calls f(slot, distance) for the slots up to `depth` before j, on every path, while f says to go on.
+			const auto back = [&](int j, int depth, const auto& f) {
+				std::vector<int> best(n, -1); // the most distance left it was reached with
+				std::vector<std::pair<int, int>> work{{j, 0}};
+				while (!work.empty())
+				{
+					const auto [k, d] = work.back();
+					work.pop_back();
+					for (const int q : preds[k])
+					{
+						if (d + 1 > depth || best[q] >= depth - d)
+							continue;
+						best[q] = depth - d;
+						if (f(q))
+							work.push_back({q, d + 1});
+					}
+				}
+			};
+			std::vector<bool> lost(n);
+			for (int j = 0; j < n; j++)
+			{
+				const Slot& s = out_[j];
+				back(j, 4, [&](int k) {
+					const Slot& w = out_[k];
+					if (w.loadWas && (w.viWrite & s.viWas))
+						lost[j] = lost[j] || dropL[j] || dropL[k] || !IsLoadVi(w.l) || !(ReadsVi(s.l) & w.viWrite);
+					for (u32 r = 1; r < 32; r++)
+					{
+						const u32 wrote = w.writeL[r] | w.writeU[r], writes = (dropL[k] ? 0 : w.writeL[r]) | (dropU[k] ? 0 : w.writeU[r]);
+						const u32 read = s.readWas[r] | s.readU[r], reads = (dropL[j] ? 0 : s.readL[r]) | (dropU[j] ? 0 : s.readU[r]);
+						if ((wrote & read) && (wrote & read) != (writes & reads))
+							lost[j] = true;
+					}
+					return true;
+				});
+			}
+			for (int j = 0; j < n; j++)
+			{
+				const Slot& s = out_[j];
+				const u32 op = s.l >> 25, k = op == 0x40 && (s.l & 63) >= 0x3c ? (((s.l >> 6) & 31) << 2) | (s.l & 3) : 0;
+				const u32 uop = s.u & 63, usub = (s.u >> 6) & 31, ubc = s.u & 3;
+				const bool readsFlag = !(s.u >> 31) && !dropL[j] && op >= 0x10 && op <= 0x1c && op != 0x11 && op != 0x15;
+				const bool readsQ = uop == 0x1c || uop == 0x20 || uop == 0x21 || uop == 0x24 || uop == 0x25 ||
+				                    (uop >= 0x3c && ((usub == 7 && ubc == 0) || ((usub == 8 || usub == 9) && ubc <= 1)));
+				const bool readsP = k == 0x64;
+				bool ok = true;
+				if (readsFlag)
+				{
+					ok = !lost[j];
+					back(j, 4, [&](int q) { return ok = ok && !lost[q]; });
+				}
+				if (readsQ || readsP)
+				{
+					// Back to where it was started; the slots in between must not have lost a stall, unless it was waited for.
+					const auto wait = [&](const Slot& w) {
+						return !(w.u >> 31) && (w.l >> 25) == 0x40 && (w.l & 0x7ff) == (readsQ ? 0x3bfu : 0x7bfu);
+					};
+					if (wait(s))
+						continue;
+					bool lostHere = lost[j], started = false;
+					back(j, readsQ ? 13 : 54, [&](int q) {
+						const Slot& w = out_[q];
+						if (wait(w))
+							return false;
+						const u32 wk = !(w.u >> 31) && (w.l >> 25) == 0x40 && (w.l & 63) >= 0x3c ? (((w.l >> 6) & 31) << 2) | (w.l & 3) : 0;
+						if (readsQ ? (wk >= 0x38 && wk <= 0x3a) : (wk >= 0x70 && wk <= 0x7e && wk != 0x7b))
+							return started = true, false;
+						lostHere = lostHere || lost[q];
+						return true;
+					});
+					ok = !(lostHere && started);
+				}
+				if (!ok)
+					return false;
+			}
+			return true;
+		}
+
 		bool Specialiser::Finish(Spec& out, std::string* why)
 		{
 			const int n = static_cast<int>(out_.size());
-			if (!jumps_)
-				return *why = "no register jump to resolve", false;
+			if (!listJump_)
+				return *why = "no jump out of a list", false;
 			if (static_cast<u32>(n) + start_ >= kSlots)
 				return *why = "too long", false;
+
+			// A branch to a lone jump goes where that goes.
+			for (Slot& s : out_)
+				for (int hops = 0; hops < 8 && s.target >= 0; hops++)
+				{
+					const Slot& t = out_[s.target];
+					const Slot& d = out_[s.target + 1];
+					if (t.kind != kJump || t.target < 0 || t.l != kNopL || t.u != kNopU || d.l != kNopL || d.u != kNopU || d.kind != kPure)
+						break;
+					s.target = t.target;
+				}
 
 			// Loads, moves, conversions and integer work that only fed resolved instructions go; none of them sets a flag.
 			std::vector<Live> live(n + 1);
@@ -1162,12 +1337,15 @@ namespace vuaot
 			for (u32 p = 0; p < kSlots; p++)
 				put(p, kNopU, kNopL);
 			out.work = 0;
+			std::vector<bool> dropL(n), dropU(n);
 			for (int j = 0; j < n; j++)
 			{
 				const Slot& s = out_[j];
 				bool dl, du;
 				const Live o = After(live, j);
 				Drops(s, o, dl, du);
+				dropL[j] = dl;
+				dropU[j] = du;
 				const u32 u = du ? (s.u & 0xF8000000u) | kNopU : s.u;
 				u32 l = dl ? kNopL : s.Stepping(o.vi) ? s.l : s.plain;
 				if (s.target >= 0)
@@ -1180,6 +1358,15 @@ namespace vuaot
 				put(start_ + j, u, l);
 				out.work += l != kNopL || (u & 0x7ffffff) != kNopU;
 			}
+			if (!SameTiming(dropL, dropU))
+				return *why = "a stall it takes away may be counted on", false;
+			u32 id = top_ * 31 + itop_;
+			for (const u8 b : out.micro)
+				id = (id ^ b) * 16777619u;
+			id = (id ^ (id >> 15)) & 0x7fff;
+			put(start_, kNopU, (8u << 25) | ((id & 0x7800) << 10) | (id & 0x7ff));
+			out.code = code_;
+			out.exits = exits_;
 			out.slots = static_cast<u32>(n);
 			out.jumps = jumps_;
 			out.top = top_;

@@ -1540,6 +1540,7 @@ set(pcsx2arm64Headers
 	arm64/microVU_Persist-arm64.inl
 	arm64/microVU_ProgCache-arm64.h
 	arm64/microVU_ProgCache-arm64.inl
+	arm64/vuaot/microVU_Spec-arm64.inl
 	arm64/vuaot/microVU_VuAot-arm64.inl
 	arm64/microVU_Misc-arm64.h
 	arm64/VuFmacFlags-arm64.h
