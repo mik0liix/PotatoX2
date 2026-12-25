@@ -2337,6 +2337,8 @@ static const char* GetPSAFAILName(GSShader::PS_AFAIL afail)
 		case PS_AFAIL::RGB_ONLY:      return "RGB_ONLY";
 		case PS_AFAIL::RGB_ONLY_DSB:  return "RGB_ONLY_DSB";
 		case PS_AFAIL::RGB_ONLY_SW_Z: return "RGB_ONLY_SW_Z";
+		case PS_AFAIL::FB_ONLY_TILE_Z: return "FB_ONLY_TILE_Z";
+		case PS_AFAIL::RGB_ONLY_TILE_Z: return "RGB_ONLY_TILE_Z";
 	};
 	return "UNKNOWN";
 }

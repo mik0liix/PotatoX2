@@ -37,6 +37,8 @@ enum class PS_AFAIL : uint32_t
 	RGB_ONLY = 3,      ///< RGB only with hardware Z discard and software A discard
 	RGB_ONLY_DSB = 4,  ///< RGB only with dual source blend
 	RGB_ONLY_SW_Z = 5, ///< RGB only with software Z discard
+	FB_ONLY_TILE_Z = 6,  ///< FB only: a failing pixel gives back the depth it reads from tile memory; hardware Z test
+	RGB_ONLY_TILE_Z = 7, ///< The same with RGB_ONLY_DSB's alpha
 };
 
 // Identical to GS_ZTST

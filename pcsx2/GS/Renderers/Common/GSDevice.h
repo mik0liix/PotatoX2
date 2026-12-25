@@ -952,6 +952,13 @@ struct alignas(16) GSHWDrawConfig
 			return afail_needs_depth || ztst_needs_depth || aa1_needs_depth;
 		}
 
+		/// A failing alpha test writes the pixel's old depth back, read from tile memory. No feedback loop to the renderer:
+		/// the depth test stays in hardware and no draw is split for it.
+		__fi bool KeepsTileDepth() const
+		{
+			return afail == PS_AFAIL::FB_ONLY_TILE_Z || afail == PS_AFAIL::RGB_ONLY_TILE_Z;
+		}
+
 		__fi bool HasShaderDiscard() const
 		{
 			return (IsAlphaTesting() && afail == PS_AFAIL::KEEP) || scanmsk || date || IsZTesting();
@@ -984,6 +991,15 @@ struct alignas(16) GSHWDrawConfig
 			{
 				afail = PS_AFAIL::RGB_ONLY;
 			}
+			else if (afail == PS_AFAIL::RGB_ONLY_TILE_Z)
+			{
+				afail = PS_AFAIL::RGB_ONLY_DSB;
+			}
+			else if (afail == PS_AFAIL::FB_ONLY_TILE_Z)
+			{
+				afail = PS_AFAIL::KEEP;
+				atst = PS_ATST::NONE;
+			}
 
 			if (aa1 == PS_AA1::TRIANGLE_SW_Z)
 			{
@@ -1003,7 +1019,7 @@ struct alignas(16) GSHWDrawConfig
 
 		__fi bool HasDepthOutput() const
 		{
-			return zfloor || zclamp || IsFeedbackLoopDepth() || (rov_depth == PS_ROV_DEPTH::READ_WRITE);
+			return zfloor || zclamp || KeepsTileDepth() || IsFeedbackLoopDepth() || (rov_depth == PS_ROV_DEPTH::READ_WRITE);
 		}
 
 		__fi bool HasColorROV() const
@@ -1714,6 +1730,7 @@ public:
 		bool fsr1                 : 1; ///< Supports AMD FidelityFX Super Resolution 1 (two compute passes).
 		bool sgsr                 : 1; ///< Supports Qualcomm Snapdragon Game Super Resolution 1 (one compute pass).
 		bool dual_source_blend    : 1; ///< Supports a second fragment output (SRC1) as a hardware blend factor.
+		bool alpha_test_keeps_tile_depth : 1; ///< One draw for an alpha test whose failing pixels keep their depth (PS_AFAIL::FB_ONLY_TILE_Z).
 		bool src1_blend_in_shader : 1; ///< A SRC1 blend factor costs a blend shader (malisx2 on Bifrost): blend mixes take the factor-in-alpha road where it needs no second pass.
 		bool broken_mad_deinterlace : 1; ///< Driver can't reliably preserve/read the two-bank FastMAD history target.
 		bool broken_blend_constant : 1; ///< Driver applies a CONST_COLOR / INV_CONST_COLOR blend factor as if the constant were zero. A fixed (AFIX) factor rides the second fragment output instead -- see GSBlendConstantPolicy.h.

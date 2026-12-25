@@ -12544,7 +12544,31 @@ void GSRendererHW::EmulateAlphaTest(DATEOptions& date_options)
 	const bool prefer_two_pass = !(free_fbfetch_feedback || free_barrier_feedback) &&
 	                             (simple_fb_only || simple_rgb_only || split_rgb_only || simple_zb_only);
 	
-	if (prefer_feedback && !prefer_two_pass && !avoid_feedback)
+	// One draw, in order, exact with any overlap: a failing pixel writes back the depth it found. That is never above its
+	// own, so under GEQUAL it passes the hardware's test again and hidden pixels can still be thrown out before the shader.
+	const bool tile_z = features.alpha_test_keeps_tile_depth && zwe && m_cached_ctx.TEST.ZTST == ZTST_GEQUAL &&
+		(afail == AFAIL_FB_ONLY || (afail == AFAIL_RGB_ONLY && features.dual_source_blend)) && !date_options.enabled &&
+		!m_conf.ps.IsFeedbackLoopDepth();
+
+	if (tile_z)
+	{
+		GL_INS("Alpha test: one draw, failing pixels keep their depth (accurate)");
+		GSHWDrawConfig::GetAlphaTestPS(atst, aref, false, ps_atst, ps_aref);
+		m_conf.ps.atst = ps_atst;
+		m_conf.cb_ps.FogColor_AREF.a = ps_aref;
+		if (afail == AFAIL_RGB_ONLY)
+		{
+			m_conf.ps.afail = PS_AFAIL::RGB_ONLY_TILE_Z;
+			m_conf.ps.no_color1 = false;
+			m_conf.alpha_test = GSHWDrawConfig::AlphaTestMode::SIMPLE_RGB_ONLY;
+		}
+		else
+		{
+			m_conf.ps.afail = PS_AFAIL::FB_ONLY_TILE_Z;
+			m_conf.alpha_test = GSHWDrawConfig::AlphaTestMode::SIMPLE_FB_ONLY;
+		}
+	}
+	else if (prefer_feedback && !prefer_two_pass && !avoid_feedback)
 	{
 		// Use RT and/or depth sampling for accurate AFAIL in the shader.
 		GL_INS("Alpha test with RT/depth feedback (accurate)");
@@ -12673,12 +12697,14 @@ void GSRendererHW::EmulateAlphaTestSecondPass()
 	{
 		// Two pass methods to process RGBA then Z. Always accurate.
 
-		m_conf.depth.zwe = false; // Disable Z write on first pass
+		const bool one_draw = m_conf.ps.KeepsTileDepth();
+		if (!one_draw)
+			m_conf.depth.zwe = false; // Disable Z write on first pass
 
 		m_conf.alpha_second_pass.colormask.wrgba = false; // Disable color write on second pass
 
 		// Only need a second pass if Z is written.
-		if (m_conf.alpha_second_pass.depth.zwe)
+		if (m_conf.alpha_second_pass.depth.zwe && !one_draw)
 		{
 			// Enable alpha test on second pass and discard failing fragments.
 			GSHWDrawConfig::GetAlphaTestPS(atst, aref, false, ps_atst, ps_aref);

@@ -5057,6 +5057,18 @@ void GSDeviceVK::ResolveFeatureTable()
 	}
 #endif
 	Console.WriteLn("VK: a pass's own depth is read from tile memory: %s", m_depth_in_tile ? "yes" : "no");
+	// debug.armsx2.tileafail 0: an alpha test whose failing pixels keep their depth is two draws again.
+	m_features.alpha_test_keeps_tile_depth = m_depth_in_tile;
+	if (const char* e = std::getenv("DEBUG_ARMSX2_TILEAFAIL"); e && e[0] == '0')
+		m_features.alpha_test_keeps_tile_depth = false;
+#ifdef __ANDROID__
+	{
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.tileafail", v) > 0 && v[0] == '0')
+			m_features.alpha_test_keeps_tile_depth = false;
+	}
+#endif
+	Console.WriteLn("VK: a failed alpha test keeps the tile's depth in one draw: %s", m_features.alpha_test_keeps_tile_depth ? "yes" : "no");
 #if defined(__ANDROID__)
 	// Bench switch (adb shell setprop debug.armsx2.nodualsrc 1): the same as gsrunner -no-dual-source, read when the
 	// device is created -- on malisx2 (Bifrost) a SRC1 factor is a blend shader, not fixed-function blending.
@@ -9360,7 +9372,7 @@ bool GSDeviceVK::IsLoadableTFXKey(const PipelineSelector& p)
 	return p.topology <= static_cast<u32>(GSHWDrawConfig::Topology::Triangle) && (p.key >> 12) == 0 &&
 		   p.stencil_counter <= 2 && (p.vs.key >> 9) == 0 && p.bs.op <= GSDevice::OP_REV_SUBTRACT &&
 		   p.vs.expand <= GSHWDrawConfig::VSExpand::TriangleAA1 && p.dss._free == 0 &&
-		   p.cms._free == 0 && p.ps.atst <= GSShader::PS_ATST::NOTEQUAL && p.ps.afail <= GSShader::PS_AFAIL::RGB_ONLY_SW_Z &&
+		   p.cms._free == 0 && p.ps.atst <= GSShader::PS_ATST::NOTEQUAL && p.ps.afail <= GSShader::PS_AFAIL::RGB_ONLY_TILE_Z &&
 		   p.ps.rov_depth <= GSShader::PS_ROV_DEPTH::READ_ONLY &&
 		   p.ps.blend_hw <= static_cast<u32>(HWBlendType::INV_SRC_DST_BLEND_HALF);
 }
@@ -12223,7 +12235,7 @@ void GSDeviceVK::DoRenderHW(GSHWDrawConfig& config)
 		PSSetShaderResource(TFX_TEXTURE_RT, nullptr, false);
 	}
 	
-	if ((pipe.IsDepthFeedbackLoop() || pipe.ps.tex_is_ds) && draw_ds)
+	if ((pipe.IsDepthFeedbackLoop() || pipe.ps.tex_is_ds || pipe.ps.KeepsTileDepth()) && draw_ds)
 	{
 		pxAssertMsg(m_features.texture_barrier, "Texture barriers enabled");
 		PSSetShaderResource(TFX_TEXTURE_DEPTH, draw_ds, false);
@@ -12344,7 +12356,7 @@ void GSDeviceVK::DoRenderHW(GSHWDrawConfig& config)
 	}
 
 	// Orders the depth the pass wrote before the read (malisx2 records nothing for it: its tile read waits anyway).
-	if (pipe.ps.tex_is_ds)
+	if (pipe.ps.tex_is_ds || (pipe.ps.KeepsTileDepth() && draw_ds))
 	{
 		VkImageMemoryBarrier barrier = GetDepthStencilBufferFeedbackBarrier(draw_ds);
 		barrier.dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;

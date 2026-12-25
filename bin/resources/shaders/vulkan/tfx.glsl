@@ -664,6 +664,10 @@ float trunc_fma(float a, float b, float c) { return trunc(a * b + c); }
 #define AFAIL_ZB_ONLY 2
 #define AFAIL_RGB_ONLY 3
 #define AFAIL_RGB_ONLY_DSB 4
+#define AFAIL_FB_ONLY_TILE_Z 6
+#define AFAIL_RGB_ONLY_TILE_Z 7
+// A failing alpha test gives back the depth the pixel had, read from tile memory.
+#define AFAIL_KEEPS_DS (PS_AFAIL == AFAIL_FB_ONLY_TILE_Z || PS_AFAIL == AFAIL_RGB_ONLY_TILE_Z)
 #define AFAIL_RGB_ONLY_SW_Z 5
 #endif
 
@@ -770,7 +774,7 @@ float trunc_fma(float a, float b, float c) { return trunc(a * b + c); }
 	PS_TFX == 0 && PS_TCC == 1 && PS_FOG == 0 && PS_DITHER == 0 && PS_FBMASK == 0 && PS_DST_FMT == FMT_32 && \
 	PS_FBA == 0 && PS_DATE == 0 && PS_SHUFFLE == 0 && PS_AA1 == 0 && !(defined(PS_FIXED_ONE_A) && PS_FIXED_ONE_A) && \
 	!(defined(PS_AF_IN_SRC1) && PS_AF_IN_SRC1) && !(defined(PS_BLEND_FACTOR_IN_ALPHA) && PS_BLEND_FACTOR_IN_ALPHA) && \
-	PS_AFAIL == AFAIL_KEEP && !(defined(PS_QUANTIZE_COLOR) && PS_QUANTIZE_COLOR) && !(defined(PS_SUBSTITUTE_ALPHA) && PS_SUBSTITUTE_ALPHA) && !(defined(PS_ROV_COLOR) && PS_ROV_COLOR) && \
+	(PS_AFAIL == AFAIL_KEEP || AFAIL_KEEPS_DS) && !(defined(PS_QUANTIZE_COLOR) && PS_QUANTIZE_COLOR) && !(defined(PS_SUBSTITUTE_ALPHA) && PS_SUBSTITUTE_ALPHA) && !(defined(PS_ROV_COLOR) && PS_ROV_COLOR) && \
 	!(defined(PS_STENCIL_COUNTER) && PS_STENCIL_COUNTER) && !(defined(PS_COLCLIP) && PS_COLCLIP) && !(defined(PS_COLCLIP_HW) && PS_COLCLIP_HW) && !(defined(PS_BLEND_MIX) && PS_BLEND_MIX) && \
 	!(defined(PS_BLEND_HW) && PS_BLEND_HW) && !(defined(PS_PABE) && PS_PABE) && !(defined(PS_NO_COLOR) && PS_NO_COLOR) && !SW_AD_TO_HW && \
 	(!SW_BLEND || (PS_BLEND_A == 0 && PS_BLEND_B == 1 && PS_BLEND_C != 1 && PS_BLEND_D == 1)) && \
@@ -822,7 +826,7 @@ float trunc_fma(float a, float b, float c) { return trunc(a * b + c); }
 
 #define PS_FEEDBACK_LOOP_IS_NEEDED_RT (PS_TEX_IS_FB == 1 || AFAIL_NEEDS_RT || PS_FBMASK || SW_BLEND_NEEDS_RT || SW_AD_TO_HW || (PS_DATE >= 5))
 #define PS_FEEDBACK_LOOP_IS_NEEDED_DEPTH (AFAIL_NEEDS_DEPTH || ZTST_NEEDS_DEPTH || AA1_NEEDS_DEPTH)
-#define ZWRITE (PS_ZCLAMP || PS_ZFLOOR || PS_FEEDBACK_LOOP_IS_NEEDED_DEPTH)
+#define ZWRITE (PS_ZCLAMP || PS_ZFLOOR || AFAIL_KEEPS_DS || PS_FEEDBACK_LOOP_IS_NEEDED_DEPTH)
 
 #define PS_RETURN_COLOR_ROV (!PS_NO_COLOR && PS_ROV_COLOR)
 #define PS_RETURN_COLOR (!PS_NO_COLOR && !PS_ROV_COLOR)
@@ -979,7 +983,7 @@ HCOL vec4 ps_color_pair(); // ps_color() of the second texture: a copy made by G
 	#endif
 #endif
 
-#if PS_TEX_IS_DS
+#if PS_TEX_IS_DS || AFAIL_KEEPS_DS
 layout(input_attachment_index = DEPTH_INPUT_INDEX, set = 1, binding = 4) uniform subpassInput DepthSampler;
 float sample_from_depth() { return subpassLoad(DepthSampler).r; }
 #endif
@@ -2805,7 +2809,7 @@ void main()
 
 	ps_fbmask(C);
 
-	#if (PS_AFAIL == AFAIL_RGB_ONLY_DSB) && !PS_NO_COLOR1
+	#if (PS_AFAIL == AFAIL_RGB_ONLY_DSB || PS_AFAIL == AFAIL_RGB_ONLY_TILE_Z) && !PS_NO_COLOR1
 		// Use alpha blend factor to determine whether to update A.
 		alpha_blend.a = float(atst_pass);
 	#endif
@@ -2875,6 +2879,20 @@ void main()
 		input_z = min(input_z, MaxDepthPS);
 	#endif
 	
+	#if AFAIL_KEEPS_DS
+	{
+		// Only drawn with the GEQUAL test: what the pixel had is not above what it brings (after the floor and the
+		// clamp that has to be asked again), so the promise of a lower depth holds and the hardware's test passes.
+		float old_z = sample_from_depth();
+		#if PS_ZFLOOR || PS_ZCLAMP
+		if (input_z < old_z)
+			DISCARD;
+		#endif
+		if (!atst_pass)
+			input_z = old_z;
+	}
+	#endif
+
 	#if PS_AA1 == PS_AA1_TRIANGLE_SW_Z
 		if (!bool(vsIn.interior))
 			DISCARD_DEPTH; // No depth update for triangle edges.
