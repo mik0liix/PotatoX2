@@ -1348,6 +1348,7 @@ namespace vuaot
 						need[i].set(f.insts[a].var);
 			}
 		}
+		const std::vector<LiveSet> own = need; // (each node by itself)
 		for (bool changed = true; changed;)
 		{
 			changed = false;
@@ -1392,6 +1393,43 @@ namespace vuaot
 						hot[t].push_back(static_cast<int>(i));
 				}
 		}
+		// What each loop writes itself: the first trip may read what was there before it, and a loop that starts without
+		// priming its pipeline reads junk there on purpose. Only what the loop leaves alone is counted on.
+		// And only what it reads: a loop that counts strips has no business with the matrices of the one after it.
+		std::vector<LiveSet> writes(NN), reads(NN);
+		{
+			std::vector<std::vector<int>> pred(NN);
+			for (size_t i = 0; i < NN; i++)
+				for (const int t : succ[i])
+					pred[t].push_back(static_cast<int>(i));
+			for (size_t t = 0; t < NN; t++)
+			{
+				if (hot[t].empty())
+					continue;
+				const std::vector<int> way = Ways(static_cast<int>(t), succ), home = Ways(static_cast<int>(t), pred);
+				int round = 0;
+				for (const int i : hot[t])
+					round = std::max(round, way[i] + 1);
+				for (size_t i = 0; i < NN; i++)
+					if (way[i] >= 0 && home[i] >= 0 && way[i] + home[i] <= round && leave[i])
+					{
+						reads[t] |= own[i];
+						for (u32 v = 0; v < var::Count && v < leave[i]->args.size(); v++)
+							if (const ValueId a = leave[i]->args[v]; a && !(nodes_[i]->fn.insts[a].op == Op::LiveIn && nodes_[i]->fn.insts[a].var == v))
+								writes[t].set(v);
+					}
+			}
+		}
+		// Before a glued loop: what its own nodes read, no more.
+		std::vector<LiveSet> glued(NN);
+		for (size_t t = 0; t < NN; t++)
+			if (nodes_[t]->instead >= 0)
+				for (size_t i = t; i < NN && nodes_[i]->made; i++)
+				{
+					glued[t] |= own[i];
+					if (nodes_[i]->taken == static_cast<int>(i))
+						break;
+				}
 		std::vector<LiveSet> start(NN);
 		for (size_t i = 0; i < NN; i++)
 		{
@@ -1400,7 +1438,7 @@ namespace vuaot
 			// (or the first test before a glued loop, which has the game's own way to fall back on)
 			if (!nodes_[i]->alias && ((nodes_[i]->checkpoint && !nodes_[i]->primes) || nodes_[i]->instead >= 0) &&
 				!(vuOffBits() & 134217728))
-				nodes_[i]->cleanWant = need[i] & track;
+				nodes_[i]->cleanWant = need[i] & track & (nodes_[i]->instead >= 0 ? glued[i] : reads[i] & ~writes[i]);
 		}
 		std::vector<u8> val;
 	again:
