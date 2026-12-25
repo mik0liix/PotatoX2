@@ -316,6 +316,7 @@ namespace vuaot
 		void ComputeDirty();
 		void ChooseNonNeg();
 		void ComputeClean();
+		void ReportStrips(); // VuAotStrip.inl
 		// The variables some node of the region changes (exits store only their homes).
 		void ComputeRegionWritten();
 		std::vector<LiveSet> nodeWritten_;
@@ -1250,6 +1251,8 @@ namespace vuaot
 			t_.nonNegRegions_++;
 	}
 
+#include "VuAotStrip.inl"
+
 	// Per node: for each other one, how many links the shortest way from here to there takes (-1: no way).
 	std::vector<int> RegionBuilder::Ways(int from, const std::vector<std::vector<int>>& succ)
 	{
@@ -1347,7 +1350,9 @@ namespace vuaot
 				LiveSet n = need[i];
 				for (const int t : succ[i])
 					for (u32 v = 0; v < var::Count && v < leave[i]->args.size(); v++)
-						if (need[t].test(v) && leave[i]->args[v])
+						if (need[t].test(v) && !leave[i]->args[v])
+							n.set(v);
+						else if (need[t].test(v))
 						{
 							const Inst& x = nodes_[i]->fn.insts[leave[i]->args[v]];
 							if (x.op == Op::LiveIn && x.var < var::Count)
@@ -1401,8 +1406,8 @@ namespace vuaot
 				{
 					CleanValues(nodes_[i]->fn, nodes_[i]->cleanIn, val);
 					for (u32 v = 0; v < var::Count && v < leave[i]->args.size(); v++)
-						if (track.test(v) && leave[i]->args[v] && val[leave[i]->args[v]])
-							out.set(v);
+						if (track.test(v) && (leave[i]->args[v] ? val[leave[i]->args[v]] != 0 : nodes_[i]->cleanIn.test(v)))
+							out.set(v); // (no value: the node leaves the variable alone)
 				}
 				nodes_[i]->cleanOut = out;
 				for (const int t : succ[i])
@@ -2635,6 +2640,8 @@ namespace vuaot
 		ComputeHandoffMasks();
 		ChooseNonNeg();
 		ComputeClean();
+		if (std::getenv("PCSX2_VU_STRIPDUMP"))
+			ReportStrips();
 		ComputeRegionWritten();
 		acc_ = t_.stickyAcc && !le_.dropSticky && WantsAcc();
 		for (int pass = 0; pass < 2; pass++)
