@@ -259,7 +259,9 @@ private fun WizardPage(
         SetupStep.Storage -> StoragePage(state, compact = true, viewModel::selectStorage, onCustomStorage)
         SetupStep.Bios -> BiosPage(state, compact = true, onPick = biosPicker, onSelectBios = viewModel::selectBiosCandidate)
         SetupStep.Games -> GamesPage(state, folderPicker, viewModel::removeGameFolder, viewModel::setFolderSubfolders)
+        SetupStep.Controls -> ControlsPage(state, viewModel::setPlaysByTouch)
         SetupStep.Performance -> PerformancePage(state, viewModel::setAutoTune)
+        SetupStep.Display -> DisplayPage()
         SetupStep.Driver -> DriverPage(state, viewModel::installDriver, viewModel::retryDriverOffer)
         else -> ReadyPage(state, compact = true)
     }
@@ -626,6 +628,55 @@ private fun GamesPage(
             OutlinedButton(onClick = onAdd, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
                 Text(if (state.gameFolders.isEmpty()) str("setup.button.pickRomsFolder") else str("setup.button.addAnotherFolder"))
             }
+        }
+    }
+}
+
+/** Touch or a controller: whether the on-screen buttons are shown. */
+@Composable
+private fun ControlsPage(state: OnboardingUiState, onTouch: (Boolean) -> Unit) {
+    SetupPage(str("setup.page.controls.title"), str("setup.step.controls.description")) {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            ChoiceCard(str("setup.controls.pad"), str("setup.controls.pad.detail"), !state.playsByTouch) { onTouch(false) }
+            ChoiceCard(str("setup.controls.touch"), str("setup.controls.touch.detail"), state.playsByTouch) { onTouch(true) }
+        }
+    }
+}
+
+@Composable
+private fun ChoiceCard(title: String, detail: String, selected: Boolean, onClick: () -> Unit) {
+    Surface(
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth().padFocusRing(RoundedCornerShape(20.dp)),
+        shape = RoundedCornerShape(20.dp),
+        color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+        border = BorderStroke(
+            if (selected) 2.dp else 1.dp,
+            if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.42f),
+        ),
+    ) {
+        Column(Modifier.padding(horizontal = 18.dp, vertical = 14.dp)) {
+            Text(title, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
+            Spacer(Modifier.height(4.dp))
+            Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+/** The display's boosted colours, on from the start in many systems: a display block that cannot apply them leaves
+ *  every frame to be put together by the GPU once more. An app may not change the setting, only show the way to it. */
+@Composable
+private fun DisplayPage() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    SetupPage(str("setup.page.display.title"), str("setup.step.display.description")) {
+        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(str("setup.display.where"), color = MaterialTheme.colorScheme.onSurface)
+            Button(
+                onClick = { com.armsx2.ui.common.openDisplaySettings(context) },
+                modifier = Modifier.defaultMinSize(minHeight = 56.dp).padFocusRing(RoundedCornerShape(14.dp)),
+                shape = RoundedCornerShape(14.dp),
+            ) { Text(str("setup.display.open"), fontWeight = FontWeight.Bold) }
+            Text(str("setup.display.skipHint"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }

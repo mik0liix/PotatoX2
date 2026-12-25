@@ -558,7 +558,16 @@ object TouchControls {
         (visibilityMode.intValue == VISIBILITY_AUTO && !visible.value)
 
     /** The visibility was picked by the player, not left at the default. */
-    private var visibilityChosen = false
+    var visibilityChosen = false
+        private set
+
+    fun buttonsWanted(): Boolean = visibilityMode.intValue != VISIBILITY_OFF
+
+    /** The answer to "touch or controller". Always and Auto-hide are finer choices of touch and are kept. */
+    fun answerTouchButtons(touch: Boolean) {
+        if (visibilityChosen && touch == buttonsWanted()) return
+        setVisibilityMode(if (touch) VISIBILITY_AUTO else VISIBILITY_OFF)
+    }
 
     /** With the controls Off by default, a phone without a gamepad would start a game with nothing to play it
      *  with: ask once. Never on a TV or with a gamepad at hand, and not again after an answer. */

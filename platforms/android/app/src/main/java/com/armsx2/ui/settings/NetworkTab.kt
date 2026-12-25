@@ -418,7 +418,7 @@ private fun derivePeerId(context: android.content.Context): Int {
  *  section was unreachable on a controller, since only the shared ToggleRow/SegmentedRow widgets
  *  self-register and every custom row here was skipped. */
 @Composable
-private fun ActionRow(
+internal fun ActionRow(
     controllerId: String,
     label: String,
     description: String,

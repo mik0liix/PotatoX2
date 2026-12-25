@@ -12,6 +12,7 @@ import com.armsx2.CustomDriver
 import com.armsx2.GpuInfo
 import com.armsx2.config.ConfigStore
 import com.armsx2.runtime.MainActivityRuntime
+import com.armsx2.ui.touch.TouchControls
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -24,13 +25,16 @@ private const val PS1_BIOS_ADVICE = "PS1 BIOS files don't work for the PlayStati
 /** One importable BIOS the user can pick from the setup list. */
 data class BiosCandidate(val name: String, val path: String, val info: BiosInfo)
 
-/** The pages of the setup, in order. [Driver] is only there when one of our GPU drivers is built for this device. */
+/** The pages of the setup, in order. [Driver] is only there when one of our GPU drivers is built for this device,
+ *  [Controls] when it has a touch screen. */
 enum class SetupStep(val titleKey: String) {
     Welcome("setup.page.welcome.title"),
     Storage("setup.step.appData.title"),
     Bios("setup.page.bios.title"),
     Games("setup.page.roms.title"),
+    Controls("setup.page.controls.title"),
     Performance("setup.page.performance.title"),
+    Display("setup.page.display.title"),
     Driver("setup.page.driver.title"),
     Ready("setup.button.applyFinish"),
 }
@@ -52,6 +56,8 @@ data class OnboardingUiState(
     val gameFolders: List<String> = emptyList(),
     /** Automatic performance tuning (EmuCore/AutoTune). Off unless the player turned it on before. */
     val autoTune: Boolean = false,
+    // Plays on the touch screen, so the on-screen buttons are wanted; false = a controller.
+    val playsByTouch: Boolean = false,
     /** Name of the driver source offered on the driver page ("ARMSX2 · MaliSX2"); empty when the page is not shown. */
     val driverSource: String = "",
     /** The offered driver is malisx2, which has a kernel requirement worth telling the player about. */
@@ -85,7 +91,12 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         // for. Decided once here: installing the driver must not take the page away under the player.
         val driverSource = CustomDriver.setupOfferLabel(renderer)
             ?.takeIf { runCatching { ConfigStore.loadGlobal().output.customDriverId.isBlank() }.getOrDefault(true) }
-        val steps = if (driverSource != null) SetupStep.entries.toList() else SetupStep.entries - SetupStep.Driver
+        val touchScreen = getApplication<Application>().packageManager
+            .hasSystemFeature(android.content.pm.PackageManager.FEATURE_TOUCHSCREEN)
+        val steps = SetupStep.entries.filter {
+            (it != SetupStep.Driver || driverSource != null) && (it != SetupStep.Controls || touchScreen)
+        }
+        TouchControls.ensureLoaded()
         state.value = state.value.copy(
             steps = steps,
             driverSource = driverSource.orEmpty(),
@@ -100,6 +111,9 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
             selectedBiosPath = existingBios?.absolutePath,
             gameFolders = MainActivityRuntime.romsDirs.value,
             autoTune = runCatching { ConfigStore.loadGlobal().emuCore.autoTune }.getOrDefault(false),
+            // Before any answer, the likely one: buttons unless a controller is at hand.
+            playsByTouch = if (TouchControls.visibilityChosen) TouchControls.buttonsWanted()
+                else touchScreen && !com.armsx2.input.PadRouter.hasPhysicalGamepad(),
             page = if (MainActivityRuntime.setupComplete.value) 1 else 0,
         )
         if (driverSource != null && driverOfferJob == null) lookUpDriverOffer(renderer)
@@ -378,8 +392,13 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
         state.value = state.value.copy(autoTune = enabled)
     }
 
+    fun setPlaysByTouch(touch: Boolean) {
+        state.value = state.value.copy(playsByTouch = touch)
+    }
+
     fun canContinue(): Boolean = when (state.value.step) {
-        SetupStep.Welcome, SetupStep.Storage, SetupStep.Performance, SetupStep.Driver -> true
+        SetupStep.Welcome, SetupStep.Storage, SetupStep.Controls, SetupStep.Performance, SetupStep.Display,
+        SetupStep.Driver -> true
         SetupStep.Bios -> state.value.biosInfo != null
         SetupStep.Games -> state.value.gameFolders.isNotEmpty()
         SetupStep.Ready -> state.value.biosInfo != null && state.value.gameFolders.isNotEmpty()
@@ -392,6 +411,7 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
             val global = ConfigStore.loadGlobal()
             ConfigStore.saveGlobal(global.copy(emuCore = global.emuCore.copy(autoTune = state.value.autoTune)))
         }
+        if (SetupStep.Controls in state.value.steps) TouchControls.answerTouchButtons(state.value.playsByTouch)
         // The driver page was this version's driver offer, so the library does not make it again.
         com.armsx2.DriverUpdateOffer.settle()
         val previousRoot = MainActivityRuntime.currentInitDataRoot()
