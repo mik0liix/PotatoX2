@@ -727,6 +727,15 @@ int RunVuAotRun(const std::vector<vu_capture::CaptureRecord>& records,
 		const auto ref = opts.observe ? refChain.first : recompiler_tests::ReplayJitOnly(rec, opts.cycleOverride);
 		vuaot::g_vuAotBodyHook = nullptr;
 		const std::vector<u64> refTrace = g_trace;
+		if (const char* path = std::getenv("VURUNNER_TRACEFILE")) // with --vuaot-trace: the blocks entered, in order
+			if (std::FILE* f = std::fopen(path, "ab"))
+			{
+				std::fprintf(f, "%s", names[fi].c_str());
+				for (const u64 e : refTrace)
+					std::fprintf(f, " %04x", static_cast<u32>(e >> 32));
+				std::fprintf(f, "\n");
+				std::fclose(f);
+			}
 		const std::vector<u64> refVals = g_traceVals;
 		g_trace.clear();
 		g_traceVals.clear();
