@@ -59,13 +59,15 @@ fun PerformanceTab(state: MutableState<Settings>) {
         ) { apply(s.copy(emuCore = s.emuCore.copy(autoTune = it))) }
         AutoTuneSection(state)
         SettingsDivider()
-        ActionRow(
-            controllerId = "performance.displayColours",
-            label = str("setup.page.display.title"),
-            description = str("setup.display.where"),
-            context = androidx.compose.ui.platform.LocalContext.current,
-        ) { android.content.Intent(android.provider.Settings.ACTION_DISPLAY_SETTINGS) }
-        SettingsDivider()
+        if (remember { com.armsx2.ui.common.systemBoostsColors() }) {
+            ActionRow(
+                controllerId = "performance.displayColours",
+                label = str("setup.page.display.title"),
+                description = str("setup.display.where"),
+                context = androidx.compose.ui.platform.LocalContext.current,
+            ) { android.content.Intent(android.provider.Settings.ACTION_DISPLAY_SETTINGS) }
+            SettingsDivider()
+        }
         // Prominent latency preset: zero queued GS frames keeps the emulated CPU
         // from running ahead of presentation, and the Surface requests a matching
         // high-refresh display mode. Settings scope is supplied by InGameOverlay,

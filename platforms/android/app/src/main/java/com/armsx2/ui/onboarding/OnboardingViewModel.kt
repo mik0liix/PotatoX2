@@ -26,7 +26,7 @@ private const val PS1_BIOS_ADVICE = "PS1 BIOS files don't work for the PlayStati
 data class BiosCandidate(val name: String, val path: String, val info: BiosInfo)
 
 /** The pages of the setup, in order. [Driver] is only there when one of our GPU drivers is built for this device,
- *  [Controls] when it has a touch screen. */
+ *  [Controls] when it has a touch screen, [Display] when the system boosts the display's colours. */
 enum class SetupStep(val titleKey: String) {
     Welcome("setup.page.welcome.title"),
     Storage("setup.step.appData.title"),
@@ -44,7 +44,7 @@ enum class DriverStage { Loading, Ready, Unreachable, Installing, Installed, Fai
 
 data class OnboardingUiState(
     val page: Int = 0,
-    val steps: List<SetupStep> = SetupStep.entries - SetupStep.Driver,
+    val steps: List<SetupStep> = SetupStep.entries - SetupStep.Driver - SetupStep.Display,
     val systemLocation: StorageLocation = StorageLocation.Internal,
     val biosName: String? = null,
     val biosInfo: BiosInfo? = null,
@@ -93,8 +93,10 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
             ?.takeIf { runCatching { ConfigStore.loadGlobal().output.customDriverId.isBlank() }.getOrDefault(true) }
         val touchScreen = getApplication<Application>().packageManager
             .hasSystemFeature(android.content.pm.PackageManager.FEATURE_TOUCHSCREEN)
+        val boostedColors = com.armsx2.ui.common.systemBoostsColors()
         val steps = SetupStep.entries.filter {
-            (it != SetupStep.Driver || driverSource != null) && (it != SetupStep.Controls || touchScreen)
+            (it != SetupStep.Driver || driverSource != null) && (it != SetupStep.Controls || touchScreen) &&
+                (it != SetupStep.Display || boostedColors)
         }
         TouchControls.ensureLoaded()
         state.value = state.value.copy(
