@@ -7,6 +7,10 @@
 #include "GSExtra.h"
 #include "GS/GSWriteHelpers.h"
 
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
+
 class CURRENT_ISA::GSLocalMemoryFunctions
 {
 	template <int psm, int bsx, int bsy, int alignment>
@@ -234,16 +238,42 @@ void GSLocalMemoryFunctions::WriteImageColumn(GSLocalMemory& mem, int l, int r, 
 	}
 }
 
+static constexpr int UploadBits(int psm)
+{
+	return (psm == PSMT4) ? 4 : (psm == PSMT8) ? 8 : (psm == PSMCT16 || psm == PSMCT16S || psm == PSMZ16 || psm == PSMZ16S) ? 16 : 32;
+}
+
+// debug.armsx2.wiprefetch 0: off.
+static const bool s_prefetch_uploads = [] {
+#ifdef __ANDROID__
+	char v[PROP_VALUE_MAX] = {};
+	if (__system_property_get("debug.armsx2.wiprefetch", v) > 0)
+		return v[0] != '0';
+#endif
+	return true;
+}();
+
 template <int psm, int bsx, int bsy, int alignment>
 void GSLocalMemoryFunctions::WriteImageBlock(GSLocalMemory& mem, int l, int r, int y, int h, const u8* src, int srcpitch, const GIFRegBITBLTBUF& BITBLTBUF)
 {
 	u32 bp = BITBLTBUF.DBP;
 	u32 bw = BITBLTBUF.DBW;
 
+	// A block takes 8 or 16 rows of the picture, each a cache line of its own: more streams than a core's prefetcher
+	// follows, so every line was waited for. The rows of the blocks below are asked for one row of blocks ahead.
+	constexpr int block_bytes = bsx * UploadBits(psm) / 8;
+	const bool ahead = s_prefetch_uploads;
+
 	for (int offset = srcpitch * bsy; h >= bsy; h -= bsy, y += bsy, src += offset)
 	{
 		for (int x = l; x < r; x += bsx)
 		{
+			if (const int at = x / bsx * block_bytes; ahead && (at & 63) < block_bytes && h >= 2 * bsy)
+			{
+				const u8* row = &src[offset + at];
+				for (int k = 0; k < bsy; k++, row += srcpitch)
+					__builtin_prefetch(row);
+			}
 			switch (psm)
 			{
 				case PSMCT32: GSBlock::WriteBlock32<alignment, 0xffffffff>(mem.BlockPtr32(x, y, bp, bw), &src[x * 4], srcpitch); break;
