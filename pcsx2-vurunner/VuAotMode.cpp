@@ -924,6 +924,7 @@ int RunVuAotRun(const std::vector<vu_capture::CaptureRecord>& records,
 				bctx.region->jumpTargets = jumpTargets;
 			bctx.Install();
 			const auto runSamples = recompiler_tests::BenchJitSteady(rec, opts.benchIters);
+			std::printf("[vuaot-dirty] %s %llu entries with an infinity or a NaN\n", names[fi].c_str(), static_cast<unsigned long long>(vuaot::live::GetStats().bailsDirty));
 			if (bctx.region && opts.profile && std::getenv("VURUNNER_PROFADDR"))
 				bctx.region->PrintProfile(stdout); // (the benched copy's addresses, for a native sampling profile)
 			insRun = MinCounter(runSamples, PmuCounters::InstructionsRetired);

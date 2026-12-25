@@ -338,6 +338,7 @@ void mVUbuildOptionsSentinel(microVU& mVU)
 
 	Snapshot s = {};
 	s.abiVersion = kMvuCompilerAbiVersion;
+	s.pad0 = vuaot::g_cleanOff.load(std::memory_order_relaxed); // (regions built without counting on clean values)
 	s.vuIndex    = mVU.index;
 
 	s.doRegAlloc_           = doRegAlloc           ? 1 : 0;
@@ -457,7 +458,7 @@ void mVUinit(microVU& mVU, uint vuIndex)
 	mVU.cop2         =  0;
 	mVU.place        =  0;
 	mVU.placeMicro   =  nullptr;
-	mVU.vuAotBails[0] = mVU.vuAotBails[1] = 0;
+	std::memset(mVU.vuAotBails, 0, sizeof(mVU.vuAotBails));
 	mVU.compileRoot  =  0;
 	mVU.compileDepth =  0;
 	mVU.compileFallsThrough = false;

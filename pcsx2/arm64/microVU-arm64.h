@@ -968,8 +968,9 @@ struct microVU
 	// The code loads slot (place >> 11) + n. Kept in the pin window.
 	u64* placeSlots;
 	// VU1: budget bails VU AOT regions have taken, counted by their own code:
-	// [0] at an entry from microVU, [1] at a loop head.
-	u64 vuAotBails[2];
+	// [0] at an entry from microVU, [1] at a loop head. [2]: entries and loops that found an infinity or a NaN where
+	// the region counts on finite numbers (RegionBuilder::ComputeClean).
+	u64 vuAotBails[4];
 
 	u32 index;
 	u32 cop2;

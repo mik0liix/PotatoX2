@@ -152,6 +152,10 @@ namespace vuaot
 			std::unique_ptr<NodeLowering> low; // analysed lowering of fn (refers to fn: Nodes do not move)
 			LiveSet liveOut;
 			LiveSet liveIn;
+			LiveSet cleanIn;    // variables that are clean (CleanValues) whichever way the node is entered ...
+			LiveSet cleanCheck; // ... the ones of them an entry from microVU has to check
+			LiveSet cleanOut;   // what the node is known to leave clean
+			LiveSet cleanWant;  // loop heads: counted on though not proven; the links that cannot vouch for them check them
 			// What the node's operations and its end read of the incoming state, and what its
 			// end writes (a value that is not the variable's own incoming one). `useAll` is
 			// microVU's reading of the block; `useNoChain` leaves out a status update's read of
@@ -176,7 +180,7 @@ namespace vuaot
 			// block (bail).
 			bool checkpoint = false;
 			u32 need = 1;                  // budget that guarantees no microVU test fails before the next test
-			a64::Label bail, entryBail;
+			a64::Label bail, entryBail, entryDirty;
 			a64::Label bailSub; // the checkpoint's fused test: its cycles back on the counter, then bail
 			// The counter at the node's head is this much ahead: these cycles are already off it
 			// (PlanCycles). `out`: the same at its end, for every internal link it takes.
@@ -209,6 +213,21 @@ namespace vuaot
 			std::unique_ptr<a64::Label> label;
 		};
 		std::vector<PaidExit> paidExits_;
+		struct CleanEdge // a link into a loop that checks what the loop counts on (Node::cleanWant)
+		{
+			int from, target;
+			LiveSet vars;
+			a64::Label* to; // where the link goes when they are clean
+			std::unique_ptr<a64::Label> label;
+		};
+		std::vector<CleanEdge> cleanEdges_;
+		LiveSet EdgeCheck(int from, int target) const
+		{
+			if (!clean_ || target < 0 || target == 0x7fffffff)
+				return {};
+			return nodes_[target]->cleanWant & ~nodes_[from]->cleanOut;
+		}
+		static std::vector<int> Ways(int from, const std::vector<std::vector<int>>& succ);
 		// Loop vectorization (VuAotVec.inl): an entry into a cycle's head from outside runs the
 		// kernel first.
 		struct VecLoop
@@ -296,6 +315,7 @@ namespace vuaot
 		void FindLoops(std::vector<int>& comp, std::vector<u8>& cyclic, int& ncomp) const;
 		void ComputeDirty();
 		void ChooseNonNeg();
+		void ComputeClean();
 		// The variables some node of the region changes (exits store only their homes).
 		void ComputeRegionWritten();
 		std::vector<LiveSet> nodeWritten_;
@@ -309,6 +329,7 @@ namespace vuaot
 			return nullptr;
 		}
 		u8 nonNegLanes_[32] = {};
+		bool clean_ = false; // ComputeClean ran: Node::cleanIn holds
 		bool AccPays();
 		void DirtyIn(const std::vector<NodeLowering::ChainEffect>& eff, std::vector<u8>& in) const;
 		void Emit(const u8*& regionEnd);
@@ -317,6 +338,7 @@ namespace vuaot
 		std::vector<int> pendingJumps_; // JR nodes whose recorded targets are resolved after the static walk
 		void Jump(int from, int target, int next);
 		a64::Label* Target(int from, int target);
+		a64::Label* TargetOf(int from, int target);
 		a64::Label* LinkTarget(int map, int target);
 	};
 
@@ -1228,6 +1250,204 @@ namespace vuaot
 			t_.nonNegRegions_++;
 	}
 
+	// Per node: for each other one, how many links the shortest way from here to there takes (-1: no way).
+	std::vector<int> RegionBuilder::Ways(int from, const std::vector<std::vector<int>>& succ)
+	{
+		std::vector<int> d(succ.size(), -1), q{from};
+		d[from] = 0;
+		for (size_t k = 0; k < q.size(); k++)
+			for (const int w : succ[q[k]])
+				if (d[w] < 0)
+				{
+					d[w] = d[q[k]] + 1;
+					q.push_back(w);
+				}
+		return d;
+	}
+
+	// Which variables come into each node clean: finite and no NaN, so that the operand clamps have nothing to do. An
+	// entry from microVU checks once the ones the region counts on (and leaves for microVU's own code when one is not);
+	// past it arithmetic keeps them clean, so inside the loops nothing has to be clamped again. At the root, which has no
+	// other way in, the ones that hold finite numbers now are counted on. A value loaded from VU memory is not known
+	// clean: a loop that needs it (a matrix, once a strip) counts on it all the same, and the links into the loop check.
+	void RegionBuilder::ComputeClean()
+	{
+		using namespace ir;
+		clean_ = CleanRuleHolds(le_) && !(vuOffBits() & 67108864) && !g_cleanOff.load(std::memory_order_relaxed);
+		if (!clean_)
+			return;
+		const size_t NN = nodes_.size();
+		LiveSet track;
+		for (u32 v = var::VF(1, 0); v <= var::ACC(3); v++)
+			track.set(v);
+		track.set(var::QL0);
+		track.set(var::QL1);
+		std::vector<std::vector<int>> succ(NN);
+		std::vector<const Inst*> leave(NN, nullptr);
+		for (size_t i = 0; i < NN; i++)
+		{
+			Node& n = *nodes_[i];
+			n.cleanIn = track;
+			n.cleanCheck.reset();
+			if (n.alias)
+				continue;
+			for (const Inst& in : n.fn.insts)
+				if (in.op == Op::Leave)
+					leave[i] = &in;
+			const auto edge = [&](int t) {
+				if (t >= 0 && t != 0x7fffffff)
+					succ[i].push_back(nodes_[t]->rep);
+			};
+			if (n.br.endKind == BlockEnd::EBit)
+				continue;
+			edge(n.taken);
+			if (n.br.endKind == BlockEnd::CondBranch)
+				edge(n.fall);
+			for (const auto& j : n.jumps)
+				edge(j.second);
+		}
+		if (env_.vuState)
+		{
+			const VURegs& regs = *static_cast<const VURegs*>(env_.vuState);
+			LiveSet& root = nodes_[nodes_[0]->rep]->cleanIn;
+			for (u32 v = var::VF(1, 0); v <= var::ACC(3); v++)
+			{
+				const u32 x = v < var::ACC(0) ? regs.VF[v / 4].UL[v & 3] : regs.ACC.UL[v & 3];
+				if (((x >> 23) & 0xff) == 0xff)
+					root.reset(v);
+			}
+		}
+		// What is counted on: the incoming values arithmetic reads, here or further on.
+		std::vector<LiveSet> need(NN);
+		for (size_t i = 0; i < NN; i++)
+		{
+			if (nodes_[i]->alias)
+				continue;
+			const Function& f = nodes_[i]->fn;
+			for (const Inst& in : f.insts)
+			{
+				if (in.op != Op::Fmac && in.op != Op::Opmula && in.op != Op::Opmsub && in.op != Op::Fmac2 && in.op != Op::Move &&
+					in.op != Op::Mr32 && in.op != Op::Div)
+					continue;
+				if (const UOp u = static_cast<UOp>(in.sub);
+					in.op == Op::Fmac2 && (u == UOp::ITOF0 || u == UOp::ITOF4 || u == UOp::ITOF12 || u == UOp::ITOF15))
+					continue; // (integers)
+				for (const ValueId a : in.args)
+					if (a && f.insts[a].op == Op::LiveIn && f.insts[a].var < var::Count)
+						need[i].set(f.insts[a].var);
+			}
+		}
+		for (bool changed = true; changed;)
+		{
+			changed = false;
+			for (size_t i = NN; i-- > 0;)
+			{
+				if (nodes_[i]->alias || !leave[i])
+					continue;
+				LiveSet n = need[i];
+				for (const int t : succ[i])
+					for (u32 v = 0; v < var::Count && v < leave[i]->args.size(); v++)
+						if (need[t].test(v) && leave[i]->args[v])
+						{
+							const Inst& x = nodes_[i]->fn.insts[leave[i]->args[v]];
+							if (x.op == Op::LiveIn && x.var < var::Count)
+								n.set(x.var);
+						}
+				if (n != need[i])
+					need[i] = n, changed = true;
+			}
+		}
+		// The links a loop takes on every turn: those that close its shortest way round, or one less than twice as long.
+		// Any other (from outside, from an outer loop) comes seldom enough to check at.
+		std::vector<std::vector<int>> hot(NN); // per loop head: where such links come from
+		for (size_t t = 0; t < NN; t++)
+		{
+			if (nodes_[t]->alias || !nodes_[t]->checkpoint)
+				continue;
+			const std::vector<int> way = Ways(static_cast<int>(t), succ);
+			int least = 0x7fffffff;
+			for (int pass = 0; pass < 2; pass++)
+				for (size_t i = 0; i < NN; i++)
+				{
+					if (way[i] < 0 || std::find(succ[i].begin(), succ[i].end(), static_cast<int>(t)) == succ[i].end())
+						continue;
+					if (!pass)
+						least = std::min(least, way[i] + 1);
+					else if (way[i] + 1 < 2 * least)
+						hot[t].push_back(static_cast<int>(i));
+				}
+		}
+		std::vector<LiveSet> start(NN);
+		for (size_t i = 0; i < NN; i++)
+		{
+			start[i] = nodes_[i]->cleanIn;
+			nodes_[i]->cleanWant.reset();
+			if (!nodes_[i]->alias && nodes_[i]->checkpoint && !(vuOffBits() & 134217728))
+				nodes_[i]->cleanWant = need[i] & track;
+		}
+		std::vector<u8> val;
+	again:
+		for (size_t i = 0; i < NN; i++)
+			nodes_[i]->cleanIn = start[i];
+		for (bool changed = true; changed;)
+		{
+			changed = false;
+			for (size_t i = 0; i < NN; i++)
+			{
+				if (nodes_[i]->alias || succ[i].empty())
+					continue;
+				LiveSet out;
+				if (leave[i])
+				{
+					CleanValues(nodes_[i]->fn, nodes_[i]->cleanIn, val);
+					for (u32 v = 0; v < var::Count && v < leave[i]->args.size(); v++)
+						if (track.test(v) && leave[i]->args[v] && val[leave[i]->args[v]])
+							out.set(v);
+				}
+				nodes_[i]->cleanOut = out;
+				for (const int t : succ[i])
+				{
+					const LiveSet m = nodes_[t]->cleanIn & (out | nodes_[t]->cleanWant);
+					if (m != nodes_[t]->cleanIn)
+						nodes_[t]->cleanIn = m, changed = true;
+				}
+			}
+		}
+		// A link taken on every turn does not check: when it cannot vouch for a variable, the loop does not count on it.
+		bool less = false;
+		for (size_t i = 0; i < NN; i++)
+			for (const int t : succ[i])
+			{
+				const LiveSet miss = nodes_[t]->cleanWant & ~nodes_[i]->cleanOut;
+				if (miss.any() && std::find(hot[t].begin(), hot[t].end(), static_cast<int>(i)) != hot[t].end())
+					nodes_[t]->cleanWant &= ~miss, less = true;
+			}
+		if (less)
+			goto again;
+		for (size_t i = 0; i < NN; i++)
+			// (what nobody checks, nobody may count on)
+			nodes_[i]->cleanCheck = nodes_[i]->cleanIn = nodes_[i]->cleanIn & need[i];
+		if (std::getenv("PCSX2_VU_CLEANDUMP"))
+			for (size_t i = 0; i < NN; i++)
+			{
+				const Node& n = *nodes_[i];
+				if (n.alias)
+					continue;
+				const auto names = [](const LiveSet& l) {
+					std::string r;
+					for (u32 v = 0; v < var::Count; v++)
+						if (l.test(v))
+							r += " " + var::Name(v);
+					return r;
+				};
+				std::fprintf(stderr, "[clean] n%zu pc=%04x %s need%s | dirty%s | want%s | to", i, n.pc, n.checkpoint ? " head" : "",
+					names(need[i]).c_str(), names(need[i] & ~n.cleanIn).c_str(), names(n.cleanWant).c_str());
+				for (const int t : succ[i])
+					std::fprintf(stderr, " n%d", t);
+				std::fprintf(stderr, "\n");
+			}
+	}
+
 	void RegionBuilder::ComputeDirty()
 	{
 		const size_t NN = nodes_.size();
@@ -1730,6 +1950,20 @@ namespace vuaot
 	// the same home map, else a transfer stub; an exit's stub for from's map.
 	a64::Label* RegionBuilder::Target(int from, int target)
 	{
+		if (const LiveSet vars = EdgeCheck(from, target); vars.any())
+		{
+			for (CleanEdge& e : cleanEdges_)
+				if (e.from == from && e.target == target)
+					return e.label.get();
+			a64::Label* const to = TargetOf(from, target);
+			cleanEdges_.push_back({from, target, vars, to, std::make_unique<a64::Label>()});
+			return cleanEdges_.back().label.get();
+		}
+		return TargetOf(from, target);
+	}
+
+	a64::Label* RegionBuilder::TargetOf(int from, int target)
+	{
 		const int m = nodes_[from]->map;
 		if (target >= 0)
 			if (a64::Label* v = VecEntry(from, target))
@@ -1767,7 +2001,8 @@ namespace vuaot
 
 	void RegionBuilder::Jump(int from, int target, int next)
 	{
-		if (target >= 0 && target == next && nodes_[target]->map == nodes_[from]->map && !VecEntry(from, target))
+		if (target >= 0 && target == next && nodes_[target]->map == nodes_[from]->map && !VecEntry(from, target) &&
+			EdgeCheck(from, target).none())
 			return;
 		armAsm->B(Target(from, target));
 	}
@@ -1828,6 +2063,13 @@ namespace vuaot
 			if (!k)
 				continue;
 			VecSetBudget(k, take, need, env_.offCycles, h.pc);
+			if (clean_)
+			{
+				std::vector<std::vector<u8>> values(cyc.size());
+				for (size_t c = 0; c < cyc.size(); c++)
+					CleanValues(nodes_[nodes_[cyc[c]]->rep]->fn, nodes_[nodes_[cyc[c]]->rep]->cleanIn, values[c]);
+				VecSetClean(k, nodes_[nodes_[i]->rep]->cleanIn, std::move(values));
+			}
 			VecLoop v;
 			v.head = static_cast<int>(i);
 			v.cyc = cyc;
@@ -1867,7 +2109,7 @@ namespace vuaot
 				}
 			}
 		const s32 cyclesOff = env_.offCycles;
-		a64::Label bailEntry, bailCompile, entryBail, bailGo;
+		a64::Label bailEntry, bailCompile, entryBail, bailGo, bailDirty;
 		std::vector<a64::Label> loadAll(maps_.size()), exitAll(maps_.size());
 		// The placement's slots: two per node, in node order (the root's first),
 		// then the program.
@@ -1909,6 +2151,8 @@ namespace vuaot
 			armAsm->Cmp(W(8), r.need);
 			armAsm->B(&n.entryBail, a64::lt);
 			EmitNonNegGuard(le_.nonNegVF, nonNegLanes_, le_, &n.entryBail);
+			if (clean_)
+				EmitCleanGuard(r.cleanCheck, le_, &n.entryDirty);
 			if (acc_)
 			{
 				// microVU hands over every STATUS instance whole: the chain starts
@@ -2078,6 +2322,18 @@ namespace vuaot
 			armAsm->Add(W(kCyclesReg), W(kCyclesReg), nodes_[p.from]->out);
 			armAsm->B(LinkTarget(nodes_[p.from]->map, p.target));
 		}
+		for (CleanEdge& e : cleanEdges_)
+		{
+			// (a loop head is a checkpoint: its bail to microVU's block is what a short budget there does)
+			a64::Label bad;
+			armAsm->Bind(e.label.get());
+			EmitCleanCheck(e.vars, maps_[nodes_[e.from]->map], le_, &bad);
+			armAsm->B(e.to);
+			armAsm->Bind(&bad);
+			bailWord(*nodes_[e.target]);
+			armAsm->Adr(a64::x8, &bailDirty);
+			armAsm->B(&exitAll[nodes_[e.from]->map]);
+		}
 		// Bails: homes back to microVU's locations (from a checkpoint), then
 		// microVU's own code for the block, compiled the first time it is
 		// needed; its record holds the PC, the pipeline state and that code's
@@ -2102,6 +2358,12 @@ namespace vuaot
 			armAsm->Bind(&np->entryBail);
 			bailWord(*np);
 			armAsm->B(&entryBail);
+			if (np->entryDirty.IsLinked())
+			{
+				armAsm->Bind(&np->entryDirty);
+				bailWord(*np);
+				armAsm->B(&bailDirty);
+			}
 		}
 		// Shared: the node's bail word in w1, state in microVU's locations. A bail is
 		// counted in microVU: [0] a budget test at an entry from microVU, [1] one at a
@@ -2113,6 +2375,9 @@ namespace vuaot
 		};
 		armAsm->Bind(&entryBail);
 		countBail(0);
+		armAsm->B(&bailGo);
+		armAsm->Bind(&bailDirty);
+		countBail(2);
 		armAsm->B(&bailGo);
 		armAsm->Bind(&bailEntry);
 		countBail(1);
@@ -2369,6 +2634,7 @@ namespace vuaot
 				ScanUseDef(*np);
 		ComputeHandoffMasks();
 		ChooseNonNeg();
+		ComputeClean();
 		ComputeRegionWritten();
 		acc_ = t_.stickyAcc && !le_.dropSticky && WantsAcc();
 		for (int pass = 0; pass < 2; pass++)
@@ -2379,7 +2645,7 @@ namespace vuaot
 			{
 				if (n->alias)
 					continue;
-				n->low = NodeLowering::Check(n->fn, le_, n->clamped, &n->liveOut);
+				n->low = NodeLowering::Check(n->fn, le_, n->clamped, &n->liveOut, clean_ ? &n->cleanIn : nullptr);
 				pxAssertRel(n->low != nullptr, "vu-aot region: a lowerable node failed its analysis");
 			}
 			// (the analysis ran with the accumulators on; a region they do not pay in

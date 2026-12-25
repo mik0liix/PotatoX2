@@ -467,8 +467,29 @@ void mVUvuAotOnBodyLoaded(microVU& mVU, mVUChunkHead& head, std::unique_ptr<mVUC
 // throws away every program and region, and the next compiles are exact. Not while a program is
 // parked at a cycle-budget stop (a reset would drop the pipeline state it resumes from); the next
 // run that starts a program finds it due again.
+// The regions count on finite numbers at their entries and leave for microVU's code when they find others
+// (RegionBuilder::ComputeClean). A game that feeds its programs infinities all the time would only lose by it: more than
+// one check in 32 runs failing, over a stretch, and the regions are rebuilt with every clamp where it was.
+static void mVUvuAotCleanWatch()
+{
+	static u64 failsAt = 0, runsAt = 0;
+	const u64 fails = microVU1.vuAotBails[2];
+	if (fails < failsAt) // (counters started again)
+		failsAt = fails, runsAt = s_vuaot.dispatches;
+	if (fails - failsAt < 2048 || microVU1.resumeEntry)
+		return;
+	const u64 runs = s_vuaot.dispatches - runsAt;
+	failsAt = fails;
+	runsAt = s_vuaot.dispatches;
+	if (runs > 2048 * 32 || vuaot::g_cleanOff.exchange(true))
+		return;
+	Console.WriteLn(Color_StrongBlue, "vu-aot: this game's VU1 programs work on infinities: regions rebuilt with every clamp");
+	mVUreset(microVU1, false, /*vu1Idle=*/true);
+}
+
 void mVUvuAotRebuildIfDue()
 {
+	mVUvuAotCleanWatch();
 	if (!s_trip.rebuildDue.load(std::memory_order_acquire) || microVU1.resumeEntry)
 		return;
 	s_trip.resets.fetch_add(1, std::memory_order_relaxed);
@@ -491,6 +512,13 @@ void vuAotNoVmSettingsApplied(bool on, bool programCacheStillOn)
 // The disc details, for the tripwire's memory and for the program cache, whose packs are per title.
 void vuAotSetTitle(const std::string& serial, u32 crc)
 {
+	// (what one game did says nothing about the next: mVUvuAotCleanWatch)
+	static std::string s_was;
+	if (const std::string now = serial + ":" + std::to_string(crc); now != s_was)
+	{
+		s_was = now;
+		vuaot::g_cleanOff.store(false);
+	}
 	vuaot::live::SetTitle(serial, crc);
 	mVUProgCache::SetTitle(serial, crc);
 }
@@ -634,6 +662,7 @@ namespace vuaot::live
 		s.jumpMisses = s_vuaot.jumpMisses;
 		s.bailsEntry = microVU1.vuAotBails[0];
 		s.bailsLoopHead = microVU1.vuAotBails[1];
+		s.bailsDirty = microVU1.vuAotBails[2];
 		const mVUChunkStore::Stats cs = mVUChunkStore::GetStats();
 		s.tieredBodies = cs.tieredBodies;
 		s.tieredBodyBytes = cs.tieredCodeBytes;

@@ -301,10 +301,12 @@ namespace vuaot
 			std::vector<u32> lastUse_, posOf_;
 			std::vector<u32> leaveKs_; // the Leave's non-zero operands (most variables are untouched)
 			const LiveSet* liveOut_ = nullptr; // variables live at the node's end (null: all)
+			const LiveSet* cleanIn_ = nullptr; // variables that come in clean (null: none known)
 			Inst leave2_;                      // the Leave with dead variables zeroed (buffer from the pool)
 			bool hasLeave2_ = false;
 		public:
 			void SetLiveOut(const LiveSet* live) { liveOut_ = live; }
+			void SetCleanIn(const LiveSet* clean) { cleanIn_ = clean; }
 			// The clean-value rule (see the clamp analysis) applies in this environment.
 			static bool CleanRule(const LowerEnv& env)
 			{
@@ -717,7 +719,9 @@ namespace vuaot
 
 			void PackFlags(ValueId c, u8 mask, bool mflag, int dst, ValueId def = 0);
 			void MaxMin(int to, int from, bool isMax, int out);
+		public:
 			static int ClampType(const UpperInst& u);
+		private:
 
 			void Fmac(ValueId id);
 			void Opmul(ValueId id);
@@ -5235,7 +5239,19 @@ namespace vuaot
 			// ADD / SUB / MUL / MADD / MSUB whose operands are each clamped or clean is clean (no
 			// overflow to infinity in RZ, so no NaN either); ITOF is; ABS, MAX and MINI of clean
 			// operands are; a finite scalar constant is. Copies of clean values are (vuoff bit 4).
-			if (CleanRule(env_))
+			if (CleanRule(env_) && cleanIn_)
+			{
+				std::vector<u8> known;
+				CleanValues(f_, *cleanIn_, known);
+				// (the lanes of one register are one canonical value here: clean when every lane somebody reads is)
+				for (size_t v = 1; v < f_.insts.size(); v++)
+					if (known[v])
+						clampFixed_[canon_[v]] = 1;
+				for (size_t v = 1; v < f_.insts.size(); v++)
+					if (!known[v])
+						clampFixed_[canon_[v]] = 0;
+			}
+			else if (CleanRule(env_))
 			{
 				const auto clean = [&](ValueId a) { return !a || clampFixed_[C(a)]; };
 				const auto cleanLanes = [&](const ArgVec& args, int at) {
@@ -6118,6 +6134,144 @@ namespace vuaot
 		armAsm->Cbnz(a64::w16, bail);
 	}
 
+	std::atomic<bool> g_cleanOff{false};
+
+	bool CleanRuleHolds(const LowerEnv& env)
+	{
+		return Lowerer::CleanRule(env);
+	}
+
+	void CleanValues(const ir::Function& f, const LiveSet& in, std::vector<u8>& out)
+	{
+		out.assign(f.insts.size(), 0);
+		const auto clean = [&](ValueId a) { return !a || out[a]; };
+		const auto lanes = [&](const Inst& i, size_t at) {
+			for (size_t l = at; l < at + 4; l++)
+				if (l < i.args.size() && !clean(i.args[l]))
+					return false;
+			return true;
+		};
+		for (size_t v = 1; v < f.insts.size(); v++)
+		{
+			const Inst& i = f.insts[v];
+			bool c = false;
+			switch (i.op)
+			{
+				case Op::LiveIn:
+					c = i.var < var::Count && in.test(i.var);
+					break;
+				case Op::Const:
+					c = i.type == Type::Vec || (i.type == Type::Float && ((static_cast<u32>(i.imm) >> 23) & 0xff) != 0xff);
+					break;
+				case Op::Phi:
+					c = !i.dead && !i.args.empty();
+					for (const ValueId a : i.args)
+						c = c && a && out[a];
+					break;
+				case Op::Fmac:
+				{
+					if (i.imm & 1)
+					{
+						c = true; // doSafeSub's +0
+						break;
+					}
+					const UpperInst u = DecodeUpper(i.word);
+					const bool ft = u.form == FtForm::Reg ? lanes(i, 4) : clean(i.args[4]);
+					if (u.kind == FmacKind::Max || u.kind == FmacKind::Mini)
+					{
+						c = lanes(i, 0) && ft;
+						break;
+					}
+					const int ct = Lowerer::ClampType(u);
+					const bool acc = !(u.kind == FmacKind::Madd || u.kind == FmacKind::Msub) || lanes(i, 8);
+					c = ((ct & 2) || lanes(i, 0)) && ((ct & 1) || ft) && acc;
+					break;
+				}
+				case Op::Opmula:
+					c = lanes(i, 0) && lanes(i, 4);
+					break;
+				case Op::Opmsub:
+					c = lanes(i, 0) && lanes(i, 4) && lanes(i, 8);
+					break;
+				case Op::Fmac2:
+				{
+					const UOp op = static_cast<UOp>(i.sub);
+					c = op == UOp::ITOF0 || op == UOp::ITOF4 || op == UOp::ITOF12 || op == UOp::ITOF15 || (op == UOp::ABS && lanes(i, 0));
+					break;
+				}
+				case Op::Move:
+				case Op::Mr32:
+					c = lanes(i, 0);
+					break;
+				case Op::Div: // (a zero divisor gives the largest number)
+					c = clean(i.args[0]) && clean(i.args[1]);
+					break;
+				default:
+					break;
+			}
+			out[v] = c;
+		}
+	}
+
+	void EmitCleanGuard(const LiveSet& vars, const LowerEnv& env, a64::Label* bail)
+	{
+		static const HomeMap boundary;
+		EmitCleanCheck(vars, boundary, env, bail);
+	}
+
+	void EmitCleanCheck(const LiveSet& vars, const HomeMap& homes, const LowerEnv& env, a64::Label* bail)
+	{
+		// v1: the largest word without its sign, doubled: 0xff000000 and up is an infinity or a NaN
+		bool first = true;
+		const auto add = [&](int from, u32 lanes) {
+			const int t = first ? 1 : 0;
+			if (from != t && lanes != 15)
+				armAsm->Mov(V(t).V16B(), V(from).V16B());
+			const int src = lanes != 15 ? t : from;
+			for (int l = 0; l < 4; l++)
+				if (!((lanes >> l) & 1))
+					armAsm->Mov(V(t).V4S(), l, a64::wzr);
+			armAsm->Shl(V(t).V4S(), V(src).V4S(), 1);
+			if (!first)
+				armAsm->Umax(a64::v1.V4S(), a64::v1.V4S(), a64::v0.V4S());
+			first = false;
+		};
+		for (u32 r = 1; r <= 32; r++) // (32: ACC)
+		{
+			u32 lanes = 0;
+			for (u32 l = 0; l < 4; l++)
+				lanes |= vars.test(VecVar(r) + l) ? 1u << l : 0;
+			if (!lanes)
+				continue;
+			const int t = first ? 1 : 0;
+			const s32 at = BoundaryLoc(VecVar(r), env).off;
+			if (homes.home[VecVar(r)].kind != HomeKind::VReg)
+			{
+				armAsm->Ldr(Q(t), a64::MemOperand(xState, at));
+				add(t, lanes);
+				continue;
+			}
+			const bool w = homes.WMem(r) && (lanes & 8); // (its w lane is kept in memory)
+			if (const u32 inReg = w ? lanes & 7 : lanes)
+				add(homes.home[VecVar(r)].reg, inReg);
+			if (w)
+			{
+				const int t2 = first ? 1 : 0;
+				armAsm->Ldr(S(t2), a64::MemOperand(xState, at + 12));
+				add(t2, 15);
+			}
+		}
+		if (const u32 q = (vars.test(var::QL0) ? 1u : 0) | (vars.test(var::QL1) ? 2u : 0))
+			add(28, q);
+		if (first)
+			return;
+		armAsm->Umaxv(a64::s1, a64::v1.V4S());
+		armAsm->Fmov(a64::w16, a64::s1);
+		armAsm->Lsr(a64::w16, a64::w16, 24);
+		armAsm->Cmp(a64::w16, 0xff);
+		armAsm->B(bail, a64::eq);
+	}
+
 	struct NodeLowering::Impl
 	{
 		Lowerer lw;
@@ -6135,11 +6289,13 @@ namespace vuaot
 
 	NodeLowering::~NodeLowering() = default;
 
-	std::unique_ptr<NodeLowering> NodeLowering::Check(const ir::Function& f, const LowerEnv& env, u32 counts[33], const LiveSet* liveOut)
+	std::unique_ptr<NodeLowering> NodeLowering::Check(const ir::Function& f, const LowerEnv& env, u32 counts[33], const LiveSet* liveOut,
+		const LiveSet* cleanIn)
 	{
 		static const HomeMap boundary;
 		auto impl = std::make_unique<Impl>(f, env, boundary);
 		impl->lw.SetLiveOut(liveOut);
+		impl->lw.SetCleanIn(cleanIn);
 		std::string why;
 		if (!impl->lw.Check(why))
 			return nullptr;

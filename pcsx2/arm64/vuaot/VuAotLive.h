@@ -113,6 +113,7 @@ namespace vuaot
 			u64 bailCompiles = 0;     // regions' blocks microVU compiled at run time (budget shortfalls)
 			u64 bailsEntry = 0;       // budget bails taken by regions at an entry from microVU
 			u64 bailsLoopHead = 0;    // ... and at a loop head
+		u64 bailsDirty = 0; // an infinity or a NaN where a region counts on finite numbers
 			// Static census of the built regions' flag reads: status readers (FSAND/FSEQ/FSOR), those
 			// whose mask selects a sticky bit, regions that dropped the sticky byte, and regions that
 			// kept it because one of their own nodes reads it.

@@ -663,6 +663,22 @@ namespace vuaot
 			std::vector<std::pair<u16, Ref>> settled;
 			u8* slots = nullptr;                        // carry slots, 16 bytes each
 			int nSlots = 0;
+			// Clean values (CleanValues, VecSetClean): no operand clamp has anything to do on them.
+			LiveSet cleanIn;
+			std::vector<std::vector<u8>> cleanVal; // per node of the trip; empty: nothing is known
+			bool Clean(const Ref& r) const
+			{
+				if (cleanVal.empty())
+					return false;
+				switch (r.k)
+				{
+					case RK::In: return r.var < var::Count && cleanIn.test(r.var);
+					case RK::Op: return cleanVal[r.node][r.id] != 0;
+					case RK::Vf0: return true;
+					case RK::Const: return ((r.bits >> 23) & 0xff) != 0xff;
+					default: return false;
+				}
+			}
 		};
 
 		static bool IsLaneVar(u32 v) { return v < 132 || (v >= var::QL0 && v <= var::PL1) || v == var::I || v == var::R; }
@@ -1702,6 +1718,7 @@ namespace vuaot
 			// An invariant operand as (register, element), clamped if asked.
 			bool InvElem(const Ref& r, bool clamp, int& reg, int& elem)
 			{
+				clamp = clamp && !p_.Clean(r);
 				int g;
 				if (r.k == RK::Op)
 				{
@@ -1896,6 +1913,7 @@ namespace vuaot
 
 		int Emitter::Get(const Ref& r, bool& tmp, bool clamp)
 		{
+			clamp = clamp && !p_.Clean(r);
 			tmp = false;
 			int src = -1;
 			switch (r.k)
@@ -2114,6 +2132,7 @@ namespace vuaot
 							cl = (pos == 0 && (ct & 2)) || (pos == 1 && (ct & 1));
 						}
 						idx++;
+						cl = cl && !p.Clean(r);
 						int e, g = -1;
 						if (r.k == RK::Vf0)
 							g = 0;
@@ -2636,7 +2655,7 @@ namespace vuaot
 						const int ft = Get(RefOf(p, s.node, in.args[1], l.ftf), t2);
 						const int q = Alloc(), m = Alloc(), z = Alloc();
 						armAsm->Fdiv(V(q).V4S(), V(fs).V4S(), V(ft).V4S());
-						if (!(in.imm & 1) && env_.clampOverflow)
+						if (!(in.imm & 1) && env_.clampOverflow && !(p.Clean(RefOf(p, s.node, in.args[0], l.fsf)) && p.Clean(RefOf(p, s.node, in.args[1], l.ftf))))
 						{
 							armAsm->Fminnm(V(q).V4S(), V(q).V4S(), V(kCMax).V4S());
 							armAsm->Fmaxnm(V(q).V4S(), V(q).V4S(), V(kCMin).V4S());
@@ -3047,6 +3066,13 @@ namespace vuaot
 				break;
 		}
 		return nullptr;
+	}
+
+	void VecSetClean(VecKernel* k, const LiveSet& cleanIn, std::vector<std::vector<u8>> values)
+	{
+		vec::Plan* p = reinterpret_cast<vec::Plan*>(k);
+		p->cleanIn = cleanIn;
+		p->cleanVal = std::move(values);
 	}
 
 	void VecSetBudget(VecKernel* k, s32 tripTake, s32 maxNeed, s32 offCycles, u32 headPc)

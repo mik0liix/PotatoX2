@@ -32,6 +32,7 @@
 
 #include "VuAotIR.h"
 
+#include <atomic>
 #include <bitset>
 #include <memory>
 #include <string>
@@ -172,6 +173,8 @@ namespace vuaot
 	// Loop vectorization across iterations (VuAotVec.inl, prototype).
 	struct VecKernel;
 	VecKernel* VecPlanLoop(const std::vector<const ir::Function*>& trip, const LowerEnv& env, std::string& why);
+	// `cleanIn`: the variables clean where the loop's head is entered; `values`: CleanValues of each node of the trip.
+	void VecSetClean(VecKernel* k, const LiveSet& cleanIn, std::vector<std::vector<u8>> values);
 	void VecSetBudget(VecKernel* k, s32 tripTake, s32 maxNeed, s32 offCycles, u32 headPc);
 	bool VecEmitKernel(VecKernel* k, const LowerEnv& env, int maxBody, std::string& why);
 	// Inline, from the homes: branches to `reject` unless the budget and the loop's tests allow a
@@ -233,7 +236,9 @@ namespace vuaot
 		// `liveOut` (var::Count flags, or null for all): the variables live at
 		// the node's end; the others' final values are neither computed nor
 		// stored.
-		static std::unique_ptr<NodeLowering> Check(const ir::Function& f, const LowerEnv& env, u32 counts[33], const LiveSet* liveOut = nullptr);
+		// `cleanIn`: the variables known to come in clean (CleanValues); must outlive the result.
+		static std::unique_ptr<NodeLowering> Check(const ir::Function& f, const LowerEnv& env, u32 counts[33], const LiveSet* liveOut = nullptr,
+			const LiveSet* cleanIn = nullptr);
 		// Whether Check would succeed, without its analysis (a region decides
 		// node or exit with this, then analyses the nodes once it knows their
 		// liveness).
@@ -276,6 +281,17 @@ namespace vuaot
 	// At an entry from microVU: to `bail` if a lane of `lanes[r]` of a VF in `vfs` (bit r) holds a
 	// negative word in microVU's location (LowerEnv::nonNegVF). Uses v0, v1 and w16.
 	void EmitNonNegGuard(u32 vfs, const u8 lanes[32], const LowerEnv& env, vixl::aarch64::Label* bail);
+	// Clean values: finite, not NaN - what the operand clamp of mode 1 leaves alone. Rounding toward zero, arithmetic on
+	// clean operands is clean. Whether that rule holds in `env`; which values of `f` are clean when the variables of `in`
+	// come in clean; and the entry check of a set of variables (VF and ACC lanes in microVU's locations, Q in v28): to
+	// `bail` if one is not. Uses v0, v1 and w16.
+	bool CleanRuleHolds(const LowerEnv& env);
+	// Set when the entry checks fail too often (mVUvuAotCleanWatch): regions count on nothing from then on.
+	extern std::atomic<bool> g_cleanOff;
+	void CleanValues(const ir::Function& f, const LiveSet& in, std::vector<u8>& clean);
+	void EmitCleanGuard(const LiveSet& vars, const LowerEnv& env, vixl::aarch64::Label* bail);
+	// The same between two nodes, the variables where `homes` keeps them.
+	void EmitCleanCheck(const LiveSet& vars, const HomeMap& homes, const LowerEnv& env, vixl::aarch64::Label* bail);
 	// Moves the variables in `live` (null: all) from where `from` keeps them to
 	// where `to` does (registers, microVU's locations), and fills `to`'s clamped
 	// homes. The cycle counter and memory base are the same in every map. Uses
