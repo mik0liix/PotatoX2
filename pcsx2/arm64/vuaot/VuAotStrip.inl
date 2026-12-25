@@ -340,6 +340,10 @@ namespace strip
 		std::function<bool(int at, u32 v)> stop;
 		// The address of a load at `at` as this block can form it (0: as the copy has it).
 		std::function<ValueId(int at, const Inst& in, s32& imm)> address;
+		// What variable `v` is before node `at`, made another way (0: as the path has it).
+		std::function<ValueId(int at, u32 v)> value;
+		// A load at `at` that is not made again (0: it is).
+		std::function<ValueId(int at, const Inst& in)> loaded;
 
 		Copier(Path& path, const Function& shape)
 			: p(path)
@@ -384,6 +388,8 @@ namespace strip
 		}
 		ValueId Var(int at, u32 v)
 		{
+			if (const ValueId x = value ? value(at, v) : 0)
+				return x;
 			if (at < 0 || (stop && stop(at, v)))
 				return Live(v);
 			const ValueId a = p.leave[at]->args[v];
@@ -404,6 +410,8 @@ namespace strip
 				Inst n = i;
 				n.dead = false;
 				const bool load = i.op == Op::LoadQ || i.op == Op::LoadI;
+				if (const ValueId x = load && loaded ? loaded(at, i) : 0)
+					return done_[{at, id}] = x;
 				if (i.op == Op::StoreQ || i.op == Op::StoreI || i.op == Op::Kick || i.op == Op::Phi || i.op == Op::Leave)
 				{
 					ok = false;

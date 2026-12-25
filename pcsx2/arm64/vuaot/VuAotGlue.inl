@@ -5,13 +5,15 @@
 //
 // Glued strips. Where a strip's vertices are a function of one vertex each (VuAotStrip.inl), the way from the first
 // call of the vertex routine (the trips that prime its pipeline) to the end of its loop is replaced by a loop over that
-// function: no priming, nothing carried from trip to trip, no flags. Only while two more strips follow: those go the
-// game's way, and leave the scratch quads, the pipeline's registers and the flags behind as the game does. What the new
-// loop does not compute is followed through the region from there; if anything but the next priming could read it, the
-// strip loop is left alone.
+// function: no priming, nothing carried from trip to trip, no flags. While two more strips follow, that is all: what the
+// new loop does not compute is followed through the region from there; if anything but the next priming could read it, the
+// strip loop is left alone. The last two strips also leave behind what the game does: before the loop the primings' stores
+// into the scratch quads, after it one block that works out the pipeline's registers and the flags from the last vertices
+// (GlueLoop 7; vuoff bit 0x80000000: those two go the game's way).
 //
 //   P -> A(prime) -> ... -> B(first trip) -> C(loop) -> X     becomes
 //   P -> tests -> set-up -> V(one vertex, on itself) -> X     with A.. as the way out of every test
+//             \-> scratch -> set-up -> V -> leftovers -> X     when fewer than two strips follow
 
 namespace strip
 {
@@ -359,71 +361,84 @@ bool RegionBuilder::GlueLoop(const std::vector<int>& seg, std::string& why)
 	}
 	vtx.End(var::MEM, mem);
 	vtx.Finish(cond);
+	const Function plain = vtx.f; // (before anything is taken out of it)
 	std::vector<std::pair<u32, ValueId>> lifted; // (register, the operation of `vtx` whose value the set-up puts there)
 	strip::Lift(vtx.f, junk, lifted);
 
-	// 3. The set-up: the integers as they are when the first trip starts.
-	strip::Copier set(p, nodes_[C]->fn);
-	set.stop = [](int at, u32) { return at < 0; };
-	for (u32 v = 0; v < var::Count; v++)
-	{
-		if (v < 128 && std::any_of(lifted.begin(), lifted.end(), [&](const auto& x) { return x.first == v / 4; }))
-			continue; // (filled below)
-		if (v == var::MEM || idle.count(v) || p.Var(B - 1, v) == dag.Make(Op::LiveIn, v, "", {}))
-			continue;
-		const bool read = std::any_of(vtx.f.insts.begin(), vtx.f.insts.end(), [&](const Inst& i) { return i.op == Op::LiveIn && i.var == v; });
-		const bool plain = (read || (v >= var::VI(1) && v <= var::VI(15))) && !strip::Loads(dag, p.Var(B - 1, v), seen);
-		if (plain)
+	// 3. The set-up: the integers as they are when the first trip starts. `filled`: registers `more` gives.
+	const auto setUp = [&](const Function& body, const std::vector<std::pair<u32, ValueId>>& lifted, const std::set<u32>& filled,
+						   const std::function<void(strip::Copier&)>& more, Function& to) -> const char* {
+		strip::Copier set(p, nodes_[C]->fn);
+		set.stop = [](int at, u32) { return at < 0; };
+		for (u32 v = 0; v < var::Count; v++)
 		{
-			set.End(v, set.Var(B - 1, v));
-			if (!p.leave[B]->args[v] && !p.leave[R]->args[v])
-				junk.reset(v);
-		}
-		else if (read)
-			return no("a vertex that rests on the priming");
-	}
-	for (const u32 v : fixed)
-		set.End(v, set.Val(R, p.leave[R]->args[v]));
-	{
-		// what no trip changes, worked out once: in the order the vertex block has it
-		std::map<ValueId, ValueId> here;
-		const auto get = [&](ValueId x) -> ValueId {
-			if (!x)
-				return 0;
-			if (vtx.f.insts[x].op == Op::LiveIn)
+			if (v < 128 && filled.count(v / 4))
+				continue;
+			if (v < 128 && std::any_of(lifted.begin(), lifted.end(), [&](const auto& x) { return x.first == v / 4; }))
+				continue; // (filled below)
+			if (v == var::MEM || idle.count(v) || p.Var(B - 1, v) == dag.Make(Op::LiveIn, v, "", {}))
+				continue;
+			const bool read = std::any_of(body.insts.begin(), body.insts.end(), [&](const Inst& i) { return i.op == Op::LiveIn && i.var == v; });
+			const bool plain = (read || (v >= var::VI(1) && v <= var::VI(15))) && !strip::Loads(dag, p.Var(B - 1, v), seen);
+			if (plain)
 			{
-				// (it may read a register lifted before it)
-				for (const auto& [r, y] : lifted)
-					if (vtx.f.insts[x].var / 4 == r && vtx.f.insts[x].var < 132 && here.count(y))
-						return here[y];
-				return set.Var(B - 1, vtx.f.insts[x].var);
+				set.End(v, set.Var(B - 1, v));
+				if (!p.leave[B]->args[v] && !p.leave[R]->args[v])
+					junk.reset(v);
 			}
-			const auto it = here.find(x);
-			return it != here.end() ? it->second : 0;
-		};
-		for (const auto& [r, y] : lifted)
-		{
-			Inst n = vtx.f.insts[y];
-			for (size_t k = 0; k < n.args.size(); k++)
-				if (n.args[k] && vtx.f.insts[n.args[k]].op == Op::Const)
-				{
-					if (!here.count(n.args[k]))
-					{
-						Inst cst = vtx.f.insts[n.args[k]];
-						here[n.args[k]] = set.Add(std::move(cst));
-					}
-					n.args[k] = here[n.args[k]];
-				}
-				else
-					n.args[k] = get(n.args[k]);
-			here[y] = set.Add(std::move(n));
-			for (u32 l = 0; l < 4; l++)
-				set.End(r * 4 + l, here[y]);
+			else if (read)
+				return ("a vertex that rests on the priming");
 		}
-	}
-	if (!set.ok)
-		return no("the integers of the loop's start");
-	set.Finish(0);
+		for (const u32 v : fixed)
+			set.End(v, set.Val(R, p.leave[R]->args[v]));
+		{
+			// what no trip changes, worked out once: in the order the vertex block has it
+			std::map<ValueId, ValueId> here;
+			const auto get = [&](ValueId x) -> ValueId {
+				if (!x)
+					return 0;
+				if (body.insts[x].op == Op::LiveIn)
+				{
+					// (it may read a register lifted before it)
+					for (const auto& [r, y] : lifted)
+						if (body.insts[x].var / 4 == r && body.insts[x].var < 132 && here.count(y))
+							return here[y];
+					return set.Var(B - 1, body.insts[x].var);
+				}
+				const auto it = here.find(x);
+				return it != here.end() ? it->second : 0;
+			};
+			for (const auto& [r, y] : lifted)
+			{
+				Inst n = body.insts[y];
+				for (size_t k = 0; k < n.args.size(); k++)
+					if (n.args[k] && body.insts[n.args[k]].op == Op::Const)
+					{
+						if (!here.count(n.args[k]))
+						{
+							Inst cst = body.insts[n.args[k]];
+							here[n.args[k]] = set.Add(std::move(cst));
+						}
+						n.args[k] = here[n.args[k]];
+					}
+					else
+						n.args[k] = get(n.args[k]);
+				here[y] = set.Add(std::move(n));
+				for (u32 l = 0; l < 4; l++)
+					set.End(r * 4 + l, here[y]);
+			}
+		}
+		if (more)
+			more(set);
+		if (!set.ok)
+			return ("the integers of the loop's start");
+		set.Finish(0);
+		to = std::move(set.f);
+		return nullptr;
+	};
+	Function setFn;
+	if (const char* w = setUp(vtx.f, lifted, {}, nullptr, setFn))
+		return no(w);
 
 	strip::Renumber(vtx.f);
 
@@ -484,6 +499,7 @@ bool RegionBuilder::GlueLoop(const std::vector<int>& seg, std::string& why)
 
 	// 5. Where the strips end: the branches between the loop and the next A that can lead past it. Two more strips have
 	// to follow, so each is asked for this strip and for the next.
+	const size_t own = tests.size(); // (up to here: whether this strip goes the segment's way)
 	const size_t NN = nodes_.size();
 	const auto links = [&](int i) {
 		std::vector<int> t;
@@ -678,7 +694,387 @@ bool RegionBuilder::GlueLoop(const std::vector<int>& seg, std::string& why)
 		}
 	}
 
-	// 7. The nodes: tests in a row, the set-up, the loop.
+	// 7. The last two strips: what the game would leave behind, as a function of the vertices near the end.
+	std::string tail;
+	strip::Path deep(dag); // (long enough that no pipeline reaches back to its start)
+	constexpr int kDeep = 10;
+	for (size_t k = 0; k + 1 < seg.size(); k++)
+		deep.Push(&nodes_[seg[k]]->fn);
+	for (int k = 1; k <= kDeep; k++)
+		deep.Push(&nodes_[C]->fn);
+	const int D = B + kDeep;
+	strip::Copier scratch(p, nodes_[C]->fn), rest(deep, nodes_[C]->fn);
+	Function set2, vtx2;
+	LiveSet atOnce; // leftovers the block before the loop gives
+	// The vertices a leftover comes from may be gone by then: programs write a vertex where they read it. So the loop of
+	// these strips hands the quads it read on, in registers the game leaves junk in: a quad of the last trip, of the one
+	// before...
+	struct Quad
+	{
+		ValueId addr;
+		u32 base;
+		s32 m, imm;
+		strip::Sum last; // its address in the last trip
+		std::vector<u32> regs; // by trips back
+	};
+	std::vector<Quad> quads;
+	std::vector<u32> room;
+	for (u32 r = 1; r <= 31; r++)
+	{
+		bool ok = true;
+		for (u32 l = 0; l < 4; l++)
+			ok = ok && junk.test(r * 4 + l) && deep.Var(D, r * 4 + l) != deep.Var(B - 1, r * 4 + l) &&
+				std::none_of(plain.insts.begin(), plain.insts.end(), [&](const Inst& i) { return i.op == Op::LiveIn && i.var == r * 4 + l; });
+		if (ok)
+			room.push_back(r);
+	}
+	for (const Inst& i : plain.insts)
+		if (i.op == Op::LoadQ || i.op == Op::LoadI)
+			for (const auto& [k, id] : placed)
+				if (id == i.args[1] && std::none_of(quads.begin(), quads.end(), [&](const Quad& x) { return x.addr == id && x.imm == i.imm; }))
+				{
+					strip::Sum s = deep.SumOf(deep.Var(D - 1, k.first));
+					s.Add(step, k.second);
+					s.c += i.imm;
+					quads.push_back({id, k.first, k.second, i.imm, s, {}});
+				}
+	if (vuOffBits() & 0x80000000u)
+		tail = "off";
+	// (the same function in every trip, the first one included: then for a strip of any length)
+	for (u32 v = 0; v < var::Count && tail.empty(); v++)
+	{
+		if (!junk.test(v) || (v >= var::S(0) && v <= var::S(3)))
+			continue;
+		std::set<std::pair<std::string, std::vector<int>>> places;
+		int form = -1;
+		for (int turn = 1; turn <= 2 * (kTurns + 1); turn++) // (once to learn the vertex loads, once to compare)
+		{
+			const int t = turn % (kTurns + 1), at = B + t;
+			const Inst& in = p.fns[at]->insts[storesOf(at)[0]];
+			strip::Sum s = p.SumOf(p.Val(at, in.args[1], 0));
+			s.c += in.imm;
+			std::map<int, int> done;
+			strip::Leaves l;
+			l.known = &places;
+			const int e = strip::Relative(p, p.Var(at, v), s, step, t, done, l);
+			places.insert(l.places.begin(), l.places.end());
+			if (turn <= kTurns + 1)
+				continue;
+			if (form < 0)
+				form = e;
+			else if (e != form && strip::Loads(dag, p.Var(at, v), seen))
+				tail = "a leftover that depends on the strip's length: " + var::Name(v);
+		}
+	}
+	if (tail.empty())
+	{
+		// the primings' stores
+		scratch.stop = [](int at, u32) { return at < 0; };
+		std::vector<Inst> early;
+		for (int at = 0; at < B; at++)
+			for (const ValueId v : storesOf(at))
+			{
+				Inst n = p.fns[at]->insts[v];
+				ArgVec a;
+				a.push_back(0);
+				for (size_t k = 1; k < n.args.size(); k++)
+					a.push_back(n.args[k] ? scratch.Val(at, n.args[k]) : 0);
+				n.args = std::move(a);
+				early.push_back(std::move(n));
+			}
+		ValueId m = scratch.Live(var::MEM);
+		for (Inst& n : early)
+		{
+			n.args[0] = m;
+			m = scratch.Add(std::move(n));
+		}
+		scratch.End(var::MEM, m);
+		// ... and what they leave that no trip changes any more
+		for (u32 v = 0; v < var::Count; v++)
+			if (junk.test(v) && !(v >= var::S(0) && v <= var::S(3)) && deep.Var(D, v) == deep.Var(B - 1, v))
+			{
+				atOnce.set(v);
+				scratch.End(v, scratch.Var(B - 1, v));
+			}
+		scratch.Finish(0);
+		if (!scratch.ok)
+			tail = "the primings' stores";
+	}
+	if (tail.empty())
+	{
+		// Integers without a load: a register the loop leaves right, some steps and a constant away from it.
+		std::map<std::pair<u32, s32>, ValueId> stepped;
+		const auto place = [&](const strip::Sum& want, s32& c) -> ValueId {
+			s32 best = 0x7fffffff, steps = 0;
+			u32 base = 0;
+			for (u32 v = var::VI(1); v <= var::VI(15); v++)
+			{
+				if (junk.test(v))
+					continue;
+				strip::Sum away = want;
+				away.Add(deep.SumOf(deep.Var(D, v)), -1);
+				s32 m = 0;
+				if (!away.part.empty())
+				{
+					if (!stepVar || step.part.size() != 1 || away.part.size() != 1 || away.part.begin()->first != step.part.begin()->first ||
+						away.part.begin()->second % step.part.begin()->second)
+						continue;
+					m = away.part.begin()->second / step.part.begin()->second;
+				}
+				if (std::abs(m) > kDeep || std::abs(away.c) > 1023 || std::abs(m) * 4096 + std::abs(away.c) >= best)
+					continue;
+				best = std::abs(m) * 4096 + std::abs(away.c);
+				base = v;
+				steps = m;
+				c = away.c;
+			}
+			if (best == 0x7fffffff)
+				return 0;
+			ValueId a = rest.Live(base);
+			for (s32 k = 1; k <= std::abs(steps); k++)
+			{
+				const s32 at = steps > 0 ? k : -k;
+				ValueId& to = stepped[{base, at}];
+				if (!to)
+				{
+					Inst i;
+					i.op = Op::IAlu;
+					i.type = Type::Int;
+					i.sub = static_cast<u16>(steps > 0 ? LOp::IADD : LOp::ISUB);
+					i.args.push_back(a);
+					i.args.push_back(rest.Live(stepVar));
+					to = rest.Add(std::move(i));
+				}
+				a = to;
+			}
+			return a;
+		};
+		std::string lost;
+		rest.address = [&](int at, const Inst& in, s32& imm) -> ValueId {
+			strip::Sum s = deep.SumOf(deep.Val(at, in.args[1], 0));
+			s.c += in.imm;
+			const ValueId a = place(s, imm);
+			if (!a)
+				rest.ok = false, lost += " (address)";
+			return a;
+		};
+		rest.loaded = [&](int at, const Inst& in) -> ValueId {
+			strip::Sum s = deep.SumOf(deep.Val(at, in.args[1], 0));
+			s.c += in.imm;
+			for (Quad& x : quads)
+				for (u32 back = 0; back < 4; back++)
+				{
+					strip::Sum d = x.last;
+					d.Add(step, -static_cast<s32>(back));
+					d.Add(s, -1);
+					if (!d.part.empty() || d.c)
+						continue;
+					while (x.regs.size() <= back)
+					{
+						if (room.empty())
+						{
+							rest.ok = false, lost += " (no register to hand a vertex on)";
+							return 0;
+						}
+						x.regs.push_back(room.back());
+						room.pop_back();
+					}
+					Inst v;
+					v.op = Op::Move;
+					v.type = Type::Vec;
+					v.sub = static_cast<u16>(LOp::MOVE);
+					v.mask = 15;
+					v.pc = in.pc;
+					for (u32 l = 0; l < 4; l++)
+						v.args.push_back(rest.Live(x.regs[back] * 4 + l));
+					const ValueId whole = rest.Add(std::move(v));
+					if (in.op == Op::LoadQ)
+						return whole;
+					Inst n; // ILW: the low half of a lane
+					n.op = Op::Mtir;
+					n.type = Type::Int;
+					n.sub = static_cast<u16>(LOp::MTIR);
+					n.pc = in.pc;
+					n.word = 0x800003fcu | (static_cast<u32>(in.mask & 8 ? 0 : in.mask & 4 ? 1 : in.mask & 2 ? 2 : 3) << 21);
+					n.args.push_back(whole);
+					return rest.Add(std::move(n));
+				}
+			return 0;
+		};
+		rest.value = [&](int at, u32 v) -> ValueId {
+			if (at < 0 || !((v >= var::VI(1) && v <= var::VI(15)) || v == var::VIBACKUP) || strip::Loads(dag, deep.Var(at, v), seen) || ((!junk.test(v) || atOnce.test(v)) && deep.Var(at, v) == deep.Var(D, v)))
+				return 0;
+			s32 c = 0;
+			const ValueId a = place(deep.SumOf(deep.Var(at, v)), c);
+			if (!a || !c)
+				return a;
+			Inst i;
+			i.op = Op::IAlu;
+			i.type = Type::Int;
+			i.sub = static_cast<u16>(c > 0 ? LOp::IADDIU : LOp::ISUBIU);
+			i.imm = std::abs(c);
+			i.args.push_back(a);
+			return rest.Add(std::move(i));
+		};
+		rest.stop = [&](int at, u32 v) {
+			// as it is after the loop: what the segment leaves alone or the loop gives
+			if ((!junk.test(v) || atOnce.test(v)) && deep.Var(at, v) == deep.Var(D, v))
+				return true;
+			if (v >= var::S(0) && v <= var::S(3))
+				return true; // (an older status gives only its sticky half: see 6)
+			if (at >= B)
+				return false;
+			rest.ok = false, lost += " " + var::Name(v);
+			return true;
+		};
+		for (u32 v = 0; v < var::Count && rest.ok; v++)
+			if (junk.test(v) && !atOnce.test(v))
+			{
+				if (v < var::S(0) || v > var::S(3))
+				{
+					rest.End(v, rest.Var(D, v));
+					continue;
+				}
+				// the update that made this status, through the nodes that only hand it on
+				int at = D;
+				u32 x = v;
+				while (at >= B)
+				{
+					const ValueId a = deep.leave[at]->args[x];
+					const Inst& i = deep.fns[at]->insts[a];
+					if (a && i.op != Op::LiveIn)
+						break;
+					if (a)
+						x = i.var;
+					at--;
+				}
+				if (at < B)
+					rest.ok = false, lost += " " + var::Name(v);
+				else
+					rest.End(v, rest.Val(at, deep.leave[at]->args[x]));
+			}
+		rest.Finish(0);
+		if (!rest.ok)
+			tail = "leftovers from before the last vertices:" + lost;
+		else
+		{
+			// the vertex block that hands them on
+			vtx2 = plain;
+			LiveSet spare = junk & ~atOnce;
+			std::set<u32> held;
+			int body = -1, entry = -1;
+			for (size_t b = 0; b < vtx2.blocks.size(); b++)
+				if (vtx2.blocks[b].node >= 0)
+					body = static_cast<int>(b);
+			for (const Inst& i : vtx2.insts)
+				if (i.op == Op::LiveIn)
+					entry = i.block;
+			const auto give = [&](u32 v, ValueId x) {
+				for (Inst& i : vtx2.insts)
+					if (i.op == Op::Leave)
+						i.args[v] = x;
+				vtx2.leaveArgs.push_back(v);
+			};
+			ValueId memory = 0;
+			for (size_t i = 1; i < vtx2.insts.size(); i++)
+				if (vtx2.insts[i].op == Op::LiveIn && vtx2.insts[i].var == var::MEM)
+					memory = static_cast<ValueId>(i);
+			for (const Quad& x : quads)
+				for (size_t k = 0; k < x.regs.size(); k++)
+				{
+					held.insert(x.regs[k]);
+					for (u32 l = 0; l < 4; l++)
+						spare.reset(x.regs[k] * 4 + l);
+					if (!k)
+					{
+						Inst n;
+						n.op = Op::LoadQ;
+						n.type = Type::Vec;
+						n.sub = static_cast<u16>(LOp::LQ);
+						n.mask = 15;
+						n.imm = x.imm;
+						n.pc = nodes_[C]->pc;
+						n.block = body;
+						n.args.push_back(memory);
+						n.args.push_back(x.addr);
+						vtx2.insts.push_back(std::move(n));
+						const ValueId id = static_cast<ValueId>(vtx2.insts.size() - 1);
+						auto& list = vtx2.blocks[body].insts;
+						list.insert(std::find_if(list.begin(), list.end(), [&](ValueId v) { return vtx2.insts[v].op == Op::StoreQ; }), id);
+						for (u32 l = 0; l < 4; l++)
+							give(x.regs[0] * 4 + l, id);
+						continue;
+					}
+					for (u32 l = 0; l < 4; l++)
+					{
+						Inst n;
+						n.op = Op::LiveIn;
+						n.type = Type::Vec;
+						n.var = x.regs[k - 1] * 4 + l;
+						n.lane = static_cast<u8>(l);
+						n.block = entry;
+						vtx2.insts.push_back(std::move(n));
+						const ValueId id = static_cast<ValueId>(vtx2.insts.size() - 1);
+						vtx2.blocks[entry].insts.push_back(id);
+						give(x.regs[k] * 4 + l, id);
+					}
+				}
+			std::sort(vtx2.leaveArgs.begin(), vtx2.leaveArgs.end());
+			std::vector<std::pair<u32, ValueId>> lifted2;
+			strip::Lift(vtx2, spare, lifted2);
+			// before the first trip they are the quads its priming read
+			const auto before = [&](strip::Copier& s) {
+				for (const Quad& x : quads)
+					for (size_t k = 0; k + 1 < x.regs.size(); k++)
+					{
+						const s32 m = x.m - static_cast<s32>(k) - 1;
+						ValueId at = s.Var(B - 1, x.base);
+						s32 imm = x.imm;
+						if (step.part.empty())
+							imm += m * step.c;
+						else
+							for (s32 i = 0; i < std::abs(m); i++)
+							{
+								Inst n;
+								n.op = Op::IAlu;
+								n.type = Type::Int;
+								n.sub = static_cast<u16>(m > 0 ? LOp::IADD : LOp::ISUB);
+								n.args.push_back(at);
+								n.args.push_back(s.Var(B - 1, stepVar));
+								at = s.Add(std::move(n));
+							}
+						Inst n;
+						n.op = Op::LoadQ;
+						n.type = Type::Vec;
+						n.sub = static_cast<u16>(LOp::LQ);
+						n.mask = 15;
+						n.imm = imm;
+						n.pc = nodes_[C]->pc;
+						n.args.push_back(s.Live(var::MEM));
+						n.args.push_back(at);
+						const ValueId id = s.Add(std::move(n));
+						for (u32 l = 0; l < 4; l++)
+							s.End(x.regs[k] * 4 + l, id);
+						if (!step.part.empty() && !stepVar)
+							s.ok = false;
+					}
+			};
+			if (const char* w = setUp(vtx2, lifted2, held, before, set2))
+				tail = std::string("the last strips' set-up: ") + w;
+			for (const Inst& i : set2.insts)
+				if (i.op == Op::LiveIn && i.var < var::Count && atOnce.test(i.var))
+					tail = "a leftover of the primings the set-up still reads as it was";
+			strip::Renumber(vtx2);
+			if (tail.empty() && (!NodeLowering::Lowerable(set2, le_) || !NodeLowering::Lowerable(vtx2, le_)))
+				tail = "the last strips' loop does not lower";
+			strip::Renumber(scratch.f);
+			strip::Renumber(rest.f);
+			if (tail.empty() && (!NodeLowering::Lowerable(scratch.f, le_) || !NodeLowering::Lowerable(rest.f, le_)))
+				tail = "the leftovers do not lower";
+		}
+	}
+
+	// 8. The nodes: tests in a row, the set-up, the loop.
 	const auto add = [&](ir::Function f, BlockEnd end, u32 kind, u32 cycles) {
 		auto n = std::make_unique<Node>();
 		n->pc = nodes_[C]->pc;
@@ -703,7 +1099,7 @@ bool RegionBuilder::GlueLoop(const std::vector<int>& seg, std::string& why)
 			return no("a test that does not lower");
 		(void)t;
 	}
-	if (!NodeLowering::Lowerable(set.f, le_) || !NodeLowering::Lowerable(vtx.f, le_))
+	if (!NodeLowering::Lowerable(setFn, le_) || !NodeLowering::Lowerable(vtx.f, le_))
 		return no("the loop does not lower");
 	for (Test& t : tests)
 	{
@@ -715,13 +1111,32 @@ bool RegionBuilder::GlueLoop(const std::vector<int>& seg, std::string& why)
 	nodes_[first]->instead = A;
 	nodes_[A]->primes = true;
 	nodes_[A]->checkpoint = true; // (where a value that is not clean leaves for microVU's code)
-	const int s = add(std::move(set.f), BlockEnd::Branch, 0, cycles);
+	const int s = add(std::move(setFn), BlockEnd::Branch, 0, cycles);
 	nodes_[s]->taken = s + 1;
 	const int v = add(std::move(vtx.f), BlockEnd::CondBranch, nodes_[C]->br.branchKind, nodes_[C]->br.cycles);
 	nodes_[v]->taken = v;
 	nodes_[v]->fall = X;
+	int last = v;
+	if (tail.empty())
+	{
+		const int s0 = add(std::move(scratch.f), BlockEnd::Branch, 0, 0);
+		const int s1 = add(std::move(set2), BlockEnd::Branch, 0, cycles);
+		const int v1 = add(std::move(vtx2), BlockEnd::CondBranch, nodes_[C]->br.branchKind, nodes_[C]->br.cycles);
+		last = add(std::move(rest.f), BlockEnd::Branch, 0, 0);
+		nodes_[s0]->taken = s1;
+		nodes_[s1]->taken = v1;
+		nodes_[v1]->taken = v1;
+		nodes_[v1]->fall = last;
+		nodes_[last]->taken = X;
+		for (size_t k = own; k < tests.size(); k++)
+		{
+			Node& n = *nodes_[first + static_cast<int>(k)];
+			(n.taken == A ? n.taken : n.fall) = s0;
+			n.other = s0;
+		}
+	}
 	if (const char* e = std::getenv("PCSX2_VU_GLUEDUMP"); e && *e == '2')
-		for (int i = first; i <= v; i++)
+		for (int i = first; i <= last; i++)
 		{
 			std::fprintf(stderr, "[glue] made n%d taken %d fall %d\n", i, nodes_[i]->taken, nodes_[i]->fall);
 			VecDumpNodeFn(nodes_[i]->fn, stderr);
@@ -767,7 +1182,7 @@ bool RegionBuilder::GlueLoop(const std::vector<int>& seg, std::string& why)
 			if (j.second == A)
 				j.second = first, ways++;
 	}
-	why = "glued: " + std::to_string(tests.size()) + " tests, " + std::to_string(nodes_[v]->fn.insts.size()) + " operations a vertex, " + std::to_string(ways) + " ways in";
+	why = "glued: " + std::to_string(tests.size()) + " tests, " + std::to_string(nodes_[v]->fn.insts.size()) + " operations a vertex, " + std::to_string(ways) + " ways in, the last strips: " + (tail.empty() ? "glued" : tail);
 	return ways != 0;
 }
 

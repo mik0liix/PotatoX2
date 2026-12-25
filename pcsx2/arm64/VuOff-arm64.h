@@ -52,6 +52,8 @@
 //      from values the loop never changes.
 // 33554432 vu-aot's four-trip loops ask the C++ helper at every entry how many groups may run, also where the
 //      loop's own code can tell.
+// 268435456 vu-aot leaves strip loops as the program has them (VuAotGlue.inl).
+// 0x80000000 vu-aot sends the last two strips of a glued run the program's own way.
 inline u32 vuOffBits()
 {
 	static const u32 s_bits = [] {
