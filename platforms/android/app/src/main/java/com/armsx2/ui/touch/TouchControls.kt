@@ -81,6 +81,7 @@ object TouchControls {
     private const val KEY_ANALOG_EXTRA_ANGLE = "touch.analogExtraAngle"
     private const val KEY_GRID_SNAP = "touch.gridSnap"
     private const val KEY_VIS_MODE = "touch.visibilityMode"
+    private const val KEY_VIS_CHOSEN = "touch.visibilityChosen"
     private const val KEY_TOUCH_PLAYER = "touch.player"
     // One-shot 2.4.7 defaults migration for EXISTING users (saved prefs/layouts
     // predate the default changes, so the new defaults wouldn't otherwise apply).
@@ -485,16 +486,17 @@ object TouchControls {
         macroPressureHeld.clear()
     }
 
-    /** On-screen touch controls visibility. 0 = Off, never shown (for physical-controls devices
-     *  like the RP6); 1..10 = auto-hide after that many seconds of no touch; 11 = Auto, shown
-     *  unless a gamepad is connected (the default): on a handheld ([autoFollowsGamepad]) they stay
+    /** On-screen touch controls visibility. 0 = Off, never shown (the default; a device that has only
+     *  its touch screen to play with is asked at the first game, [askForTouchButtons]);
+     *  1..10 = auto-hide after that many seconds of no touch; 11 = Auto, shown
+     *  unless a gamepad is connected: on a handheld ([autoFollowsGamepad]) they stay
      *  hidden with one connected and a touch does not bring them back, so its screen is not covered
      *  by buttons it has in hardware; elsewhere a pad's first press hides them and a touch brings
      *  them back; 12 = Always, shown even with a gamepad connected. Persisted.
      *
      *  Always exists for people who play with a controller AND touch buttons at once. Whether the
      *  pad is drawn right now is [padShown], not this value alone. */
-    val visibilityMode = mutableIntStateOf(VISIBILITY_AUTO)
+    val visibilityMode = mutableIntStateOf(VISIBILITY_OFF)
     const val VISIBILITY_OFF = 0
     const val VISIBILITY_AUTO = 11
     const val VISIBILITY_ALWAYS = 12
@@ -548,6 +550,29 @@ object TouchControls {
     fun padShown(): Boolean = when {
         sideBySideVR.value -> false
         else -> padShownForMode()
+    }
+
+    /** Nothing is to be drawn over the game: the controls are Off, or on Auto and a gamepad's press has hidden
+     *  them ([onControllerInputDetected]) until the screen is touched. Compose state, as [padShown]. */
+    fun nothingOverGame(): Boolean = visibilityMode.intValue == VISIBILITY_OFF ||
+        (visibilityMode.intValue == VISIBILITY_AUTO && !visible.value)
+
+    /** The visibility was picked by the player, not left at the default. */
+    private var visibilityChosen = false
+
+    /** With the controls Off by default, a phone without a gamepad would start a game with nothing to play it
+     *  with: ask once. Never on a TV or with a gamepad at hand, and not again after an answer. */
+    fun askForTouchButtons(context: android.content.Context) {
+        if (visibilityChosen || visibilityMode.intValue != VISIBILITY_OFF ||
+            !context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_TOUCHSCREEN) ||
+            com.armsx2.input.PadRouter.hasPhysicalGamepad()
+        ) return
+        com.armsx2.ui.common.GlobalConfirm.ask(
+            title = com.armsx2.i18n.I18n.get("pad.onScreenControls.ask.title"),
+            message = com.armsx2.i18n.I18n.get("pad.onScreenControls.ask.message"),
+            confirmLabel = com.armsx2.i18n.I18n.get("pad.onScreenControls.ask.yes"),
+            onDismiss = { setVisibilityMode(VISIBILITY_OFF) },
+        ) { setVisibilityMode(VISIBILITY_AUTO) }
     }
 
     private fun padShownForMode(): Boolean = when (visibilityMode.intValue) {
@@ -998,7 +1023,10 @@ object TouchControls {
         analogExtraDistance.floatValue =
             MainActivityRuntime.prefs.getFloat(KEY_ANALOG_EXTRA_DIST, 0.35f).coerceIn(0.1f, 1.5f)
         gridSnap.value = MainActivityRuntime.prefs.getBoolean(KEY_GRID_SNAP, false)
-        visibilityMode.intValue = MainActivityRuntime.prefs.getInt(KEY_VIS_MODE, 11).coerceIn(0, VISIBILITY_ALWAYS)
+        // Auto used to be the default and was saved with everything else, so on its own it is no choice.
+        val savedMode = MainActivityRuntime.prefs.getInt(KEY_VIS_MODE, VISIBILITY_AUTO).coerceIn(0, VISIBILITY_ALWAYS)
+        visibilityChosen = MainActivityRuntime.prefs.getBoolean(KEY_VIS_CHOSEN, savedMode != VISIBILITY_AUTO)
+        visibilityMode.intValue = if (visibilityChosen) savedMode else VISIBILITY_OFF
         touchPlayer.intValue = MainActivityRuntime.prefs.getInt(KEY_TOUCH_PLAYER, 0).coerceIn(0, 1)
         if (visibilityMode.intValue == 0) visible.value = false
         refreshGamepadConnected()
@@ -1104,6 +1132,7 @@ object TouchControls {
                 .putBoolean(KEY_FULL_HALF_KEEP_LEFT, fullHalfKeepLeftStick.value)
                 .putBoolean(KEY_GRID_SNAP, gridSnap.value)
                 .putInt(KEY_VIS_MODE, visibilityMode.intValue)
+                .putBoolean(KEY_VIS_CHOSEN, visibilityChosen)
                 .putInt(KEY_TOUCH_PLAYER, touchPlayer.intValue)
                 .putBoolean(KEY_PAUSE_TAP_REVEAL, pauseTapToReveal.value)
         }
@@ -1113,6 +1142,7 @@ object TouchControls {
     /** Set the on-screen controls visibility mode (see [visibilityMode]). */
     fun setVisibilityMode(mode: Int) {
         visibilityMode.intValue = mode.coerceIn(0, VISIBILITY_ALWAYS)
+        visibilityChosen = true
         // Reflect immediately: Never hides; any other mode shows.
         visible.value = visibilityMode.intValue != 0
         interactionTick.intValue++

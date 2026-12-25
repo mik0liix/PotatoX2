@@ -113,6 +113,9 @@ fun TouchControlsOverlay() {
     val gameSerial = MainActivityRuntime.currentGame.value?.serial?.takeIf { it.isNotEmpty() }
         ?: InGameOverlay.currentSerial.value
     val skinCtx = LocalContext.current
+    LaunchedEffect(MainActivityRuntime.eState.value) {
+        if (MainActivityRuntime.eState.value == EmuState.RUNNING) TouchControls.askForTouchButtons(skinCtx)
+    }
     // Feed the orientation to TouchControls so it reads/writes the right layout. Set
     // BEFORE applyForSerial (below), and part of that effect's key list, so rotating the
     // device re-applies the orientation's own layout — landscape and portrait no longer
@@ -1242,10 +1245,11 @@ private fun PauseWidget(cfg: TouchButtonCfg, edit: Boolean) {
         val opacity = TouchControls.opacity.floatValue
         // Drawn unless the user picked tap-to-reveal, or disabled the widget outright — a disabled
         // pause is treated as hidden-but-tappable rather than gone, so it can't strand you. Also
-        // not drawn while a gamepad is attached: its Back button opens the menu, and the glyph is
-        // only in the way. The corner still answers a tap or long-press either way.
+        // not drawn while a gamepad is attached, with the controls Off, or once a gamepad's press has
+        // hidden them (a touch brings both back): its Back button opens the menu, and the glyph is only in the
+        // way. The corner still answers a tap or long-press either way.
         val alwaysVisible = cfg.enabled && !TouchControls.pauseTapToReveal.value &&
-            !TouchControls.gamepadConnected.value
+            !TouchControls.gamepadConnected.value && !TouchControls.nothingOverGame()
         var revealed by remember { mutableStateOf(false) }
         LaunchedEffect(revealed) {
             if (revealed) {

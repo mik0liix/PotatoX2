@@ -144,6 +144,15 @@ class EmulationSurface(context: Context) :
     }
 
     /**
+     * Puts the game over the app's own window, which then drops out of the picture: the system would otherwise
+     * blend that window, transparent or not, onto every frame. Nothing the window draws is seen meanwhile.
+     * A live surface can be reordered from Android 11 on.
+     */
+    fun setOverWindow(over: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) setZOrderOnTop(over)
+    }
+
+    /**
      * Low Latency Mode asks Android 11+ for a high-refresh mode which is an
      * integer multiple of the emulated game's nominal rate. Thus ~60 fps picks
      * 120 Hz and PAL 50 fps prefers 100 Hz, while a 90 Hz-only panel falls back

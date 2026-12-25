@@ -3269,6 +3269,15 @@ open class MainActivityRuntime : ComponentActivity() {
                         eState.value == EmuState.RUNNING || eState.value == EmuState.PAUSED
                     surface.value?.setGameActive(gameActive)
                 }
+                // On-screen controls Off and no menu open: the game is all there is to show.
+                val onlyGame = eState.value == EmuState.RUNNING && !WindowImpl.frontendCovers &&
+                    com.armsx2.ui.touch.TouchControls.visibilityMode.intValue ==
+                        com.armsx2.ui.touch.TouchControls.VISIBILITY_OFF &&
+                    !com.armsx2.ui.touch.TouchControls.editMode.value &&
+                    com.armsx2.OverlayRepo.activeBitmap() == null
+                androidx.compose.runtime.LaunchedEffect(onlyGame, surface.value) {
+                    surface.value?.setOverWindow(onlyGame)
+                }
                 WindowImpl.Window {
                     if (surface.value != null) {
                         // Keep focus on the SurfaceView while gameplay is active.
