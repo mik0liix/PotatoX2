@@ -666,6 +666,7 @@ namespace vuaot
 			// Clean values (CleanValues, VecSetClean): no operand clamp has anything to do on them.
 			LiveSet cleanIn;
 			std::vector<std::vector<u8>> cleanVal; // per node of the trip; empty: nothing is known
+			std::vector<std::vector<u8>> floatOrd; // FloatOrdered, likewise
 			bool Clean(const Ref& r) const
 			{
 				if (cleanVal.empty())
@@ -2540,6 +2541,14 @@ namespace vuaot
 								case FmacKind::Max:
 								case FmacKind::Mini:
 								{
+									if (!p.floatOrd.empty() && p.floatOrd[s.node][s.id] && p.Clean(fsR) && p.Clean(ftR))
+									{
+										if (u.kind == FmacKind::Max)
+											armAsm->Fmaxnm(V(dst).V4S(), V(fs).V4S(), V(ft).V4S());
+										else
+											armAsm->Fminnm(V(dst).V4S(), V(fs).V4S(), V(ft).V4S());
+										break;
+									}
 									// sign-magnitude order as signed integers (Lowerer::MaxMin); dst = fs > ft ? fs : ft
 									const int b = Alloc();
 									armAsm->Sshr(V(dst).V4S(), V(fs).V4S(), 31);
@@ -2604,6 +2613,21 @@ namespace vuaot
 								{
 									armAsm->Ldr(V(x), a64::MemOperand(xGlob, G(ftoi[kk])));
 									armAsm->Fmul(V(x).V4S(), V(fs).V4S(), V(x).V4S());
+								}
+								if (p.Clean(RefOf(p, s.node, in.args[k], k)) && !p.floatOrd.empty()) // (never a NaN: saturation is all there is)
+								{
+									if (fb)
+										armAsm->Fcvtzs(V(dst).V4S(), V(x).V4S(), fb);
+									else
+										armAsm->Fcvtzs(V(dst).V4S(), V(x).V4S());
+									if (scaled)
+										Free(x);
+									Free(nn);
+									Free(sat);
+									if (t1)
+										Free(fs);
+									Def(s.node, s.id, k, dst);
+									continue;
 								}
 								if (absReg_ < 0)
 								{
@@ -3073,6 +3097,10 @@ namespace vuaot
 		vec::Plan* p = reinterpret_cast<vec::Plan*>(k);
 		p->cleanIn = cleanIn;
 		p->cleanVal = std::move(values);
+		p->floatOrd.clear();
+		if (!(vuOffBits() & 536870912))
+			for (const ir::Function* f : p->fns)
+				FloatOrdered(*f, p->floatOrd.emplace_back());
 	}
 
 	void VecSetBudget(VecKernel* k, s32 tripTake, s32 maxNeed, s32 offCycles, u32 headPc)

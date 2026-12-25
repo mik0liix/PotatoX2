@@ -168,9 +168,13 @@ namespace strip
 			Sum s;
 			if (!e)
 				return s;
+			if (n.op == Op::Const)
+			{
+				s.c = Imm(n);
+				return s;
+			}
 			if (n.op == Op::IConst)
 			{
-				s.c = 0;
 				s.part[e] = 1;
 				return s;
 			}
@@ -210,6 +214,21 @@ namespace strip
 			}
 			return d.Make(Op::Link, 1, t, std::move(a)); // (Link with key 1: a sum)
 		}
+		// Known return address. A jump through a register is no riddle when the program put the address there itself on the
+		// way: BAL and JALR leave a link, and a routine may add to it (coroutines that return into each other's middle do).
+		// Whatever moves the value about in between, its expression is still one link and a constant. The micro-memory
+		// address it comes to, for code compiled at `rootPC`; ~0: not known. Of use wherever a return point is shared by
+		// several callers: the callers seen from it are many, the one that is running is one.
+		u32 Target(int e, u32 rootPC)
+		{
+			const Sum s = SumOf(e);
+			if (s.part.size() != 1 || s.part.begin()->second != 1)
+				return ~0u;
+			const Dag::Node n = d.nodes[s.part.begin()->first];
+			if (n.op != Op::Link || n.key)
+				return ~0u;
+			return static_cast<u32>((((rootPC / 8 + Imm(n)) & 0x7ff) + 2 + s.c) * 8) & 0x3ff8;
+		}
 		static s32 Imm(const Dag::Node& n)
 		{
 			const char* p = n.tag.c_str();
@@ -228,6 +247,8 @@ namespace strip
 		std::set<u32> vars; // variables from before the path
 		std::set<std::string> vertex, fixed; // loads at a distance from the store; other loads
 		int flags = 0, ops = 0;
+		std::set<std::pair<std::string, std::vector<int>>> places; // the vertex loads' addresses, as of trip 0
+		const std::set<std::pair<std::string, std::vector<int>>>* known = nullptr; // ... and those of the other trips
 	};
 	// `step`: how far the store moves from trip to trip.
 	inline int Relative(Path& p, int e, const Sum& at, const Sum& step, int turn, std::map<int, int>& done, Leaves& l)
@@ -267,8 +288,11 @@ namespace strip
 				where += "*" + std::to_string(x);
 				roots.push_back(k);
 			}
+			// (a load the priming made before the first step: known by the later trips' doing the same)
+			moves = moves || (l.known && l.known->count({where, roots}));
 			if (moves)
 			{
+				l.places.insert({where, roots});
 				l.vertex.insert(where);
 				r = p.d.Make(n.op, 2, n.tag + "@" + where, std::move(roots));
 			}
@@ -305,7 +329,189 @@ namespace strip
 				return std::string(OpName(x.op)) + " > " + Part(d, x.args[k], y.args[k], depth + 1);
 		return "same";
 	}
+	// Copies operations of a path into one new block. Values from before the path's node `from` come in as variables.
+	class Copier
+	{
+	public:
+		Path& p;
+		Function f;
+		bool ok = true;
+		// What variable `v` is before node `at`, when it is not to be followed further back (0: follow it).
+		std::function<bool(int at, u32 v)> stop;
+		// The address of a load at `at` as this block can form it (0: as the copy has it).
+		std::function<ValueId(int at, const Inst& in, s32& imm)> address;
+
+		Copier(Path& path, const Function& shape)
+			: p(path)
+			, f(shape)
+		{
+			// (the blocks as BuildNodeLocal lays them out, emptied)
+			for (size_t b = 0; b < f.blocks.size(); b++)
+			{
+				if (f.blocks[b].node >= 0)
+					block_ = static_cast<int>(b);
+				f.blocks[b].insts.clear();
+				f.blocks[b].phis.clear();
+			}
+			for (const Inst& i : shape.insts)
+				if (i.op == Op::LiveIn && i.block >= 0)
+					entry_ = i.block;
+			f.insts.assign(1, Inst());
+			f.leaveArgs.clear();
+			f.end = {};
+			f.statusHeadOut = f.statusHead;
+			ends_.assign(var::Count + 2, 0);
+		}
+		ValueId Add(Inst in)
+		{
+			const bool live = in.op == Op::LiveIn;
+			in.block = live && entry_ >= 0 ? entry_ : block_;
+			f.insts.push_back(std::move(in));
+			const ValueId id = static_cast<ValueId>(f.insts.size() - 1);
+			f.blocks[f.insts[id].block].insts.push_back(id);
+			return id;
+		}
+		ValueId Live(u32 v)
+		{
+			if (const auto it = live_.find(v); it != live_.end())
+				return it->second;
+			Inst in;
+			in.op = Op::LiveIn;
+			in.type = v < 132 ? Type::Vec : v == var::MEM ? Type::Mem : (v >= var::QL0 && v <= var::R) ? Type::Float : Type::Int;
+			in.var = v;
+			in.lane = v < 132 ? static_cast<u8>(v & 3) : 0;
+			return live_[v] = Add(in);
+		}
+		ValueId Var(int at, u32 v)
+		{
+			if (at < 0 || (stop && stop(at, v)))
+				return Live(v);
+			const ValueId a = p.leave[at]->args[v];
+			return a ? Val(at, a) : Var(at - 1, v);
+		}
+		ValueId Val(int at, ValueId id)
+		{
+			if (!id || !ok)
+				return 0;
+			if (const auto it = done_.find({at, id}); it != done_.end())
+				return it->second;
+			const Inst& i = p.fns[at]->insts[id];
+			ValueId r;
+			if (i.op == Op::LiveIn)
+				r = i.var == var::MEM ? Live(var::MEM) : Var(at - 1, i.var);
+			else
+			{
+				Inst n = i;
+				n.dead = false;
+				const bool load = i.op == Op::LoadQ || i.op == Op::LoadI;
+				if (i.op == Op::StoreQ || i.op == Op::StoreI || i.op == Op::Kick || i.op == Op::Phi || i.op == Op::Leave)
+				{
+					ok = false;
+					return 0;
+				}
+				ArgVec a;
+				for (size_t k = 0; k < i.args.size(); k++)
+				{
+					if (load && k == 0)
+						a.push_back(Live(var::MEM));
+					else if (const ValueId x = load && k == 1 && address ? address(at, i, n.imm) : 0)
+						a.push_back(x);
+					else
+						a.push_back(Val(at, i.args[k]));
+				}
+				n.args = std::move(a);
+				r = ok ? Add(std::move(n)) : 0;
+			}
+			return done_[{at, id}] = r;
+		}
+		void End(u32 v, ValueId x) { ends_[v] = x; }
+		// The block's end: what it leaves, then its condition.
+		void Finish(ValueId cond)
+		{
+			ends_[var::Count] = cond;
+			for (u32 v = 0; v < ends_.size(); v++)
+				if (ends_[v])
+					f.leaveArgs.push_back(v);
+			Inst l;
+			l.op = Op::Leave;
+			l.type = Type::None;
+			for (const ValueId x : ends_)
+				l.args.push_back(x);
+			Add(std::move(l));
+			f.blocks[block_].term = Term::Exit;
+		}
+
+	private:
+		int block_ = 0, entry_ = -1;
+		std::map<u32, ValueId> live_;
+		std::map<std::pair<int, ValueId>, ValueId> done_;
+		std::vector<ValueId> ends_;
+	};
+
+	// Whether an expression reads memory.
+	inline bool Loads(const Dag& d, int e, std::map<int, bool>& seen)
+	{
+		if (!e)
+			return false;
+		if (const auto it = seen.find(e); it != seen.end())
+			return it->second;
+		bool r = d.nodes[e].op == Op::LoadQ || d.nodes[e].op == Op::LoadI;
+		for (const int a : d.nodes[e].args)
+			r = r || Loads(d, a, seen);
+		return seen[e] = r;
+	}
+
+	// Which lanes of a block's values rest on the variables of `in` (a scalar: any bit).
+	inline std::vector<u8> Rests(const Function& f, const LiveSet& in)
+	{
+		std::vector<u8> t(f.insts.size(), 0);
+		const auto lane = [&](ValueId a, int l) -> bool { return a && (f.insts[a].type == Type::Vec ? (t[a] >> l) & 1 : t[a] != 0); };
+		for (size_t v = 1; v < f.insts.size(); v++)
+		{
+			const Inst& i = f.insts[v];
+			u8 r = 0;
+			switch (i.op)
+			{
+				case Op::LiveIn:
+					r = i.var < var::Count && in.test(i.var) ? 15 : 0;
+					break;
+				case Op::Fmac:
+				{
+					if (i.imm & 1)
+						break;
+					const UpperInst u = DecodeUpper(i.word);
+					for (int l = 0; l < 4; l++)
+						if (((i.mask >> (3 - l)) & 1) && (lane(i.args[l], l) || (u.form == FtForm::Reg ? lane(i.args[4 + l], l) : lane(i.args[4], i.lane)) ||
+															 (i.args.size() > 11 && lane(i.args[8 + l], l))))
+							r |= 1 << l;
+					break;
+				}
+				case Op::Move:
+				case Op::Fmac2:
+					for (int l = 0; l < 4; l++)
+						r |= lane(i.args[l], l) ? 1 << l : 0;
+					break;
+				case Op::Mr32:
+					for (int l = 0; l < 4; l++)
+						r |= lane(i.args[(l + 1) & 3], (l + 1) & 3) ? 1 << l : 0;
+					break;
+				case Op::LoadQ:
+				case Op::LoadI:
+					r = lane(i.args[1], 0) ? 15 : 0; // (what memory holds is looked at where it is stored)
+					break;
+				default:
+					for (size_t k = 0; k < i.args.size(); k++)
+						if (!(k == 0 && i.args[k] && f.insts[i.args[k]].type == Type::Mem))
+							r |= i.args[k] && t[i.args[k]] ? 15 : 0;
+					break;
+			}
+			t[v] = r;
+		}
+		return t;
+	}
 } // namespace strip
+
+#include "VuAotGlue.inl"
 
 void RegionBuilder::ReportStrips()
 {

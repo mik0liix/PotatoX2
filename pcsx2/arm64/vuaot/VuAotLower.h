@@ -289,6 +289,10 @@ namespace vuaot
 	// Set when the entry checks fail too often (mVUvuAotCleanWatch): regions count on nothing from then on.
 	extern std::atomic<bool> g_cleanOff;
 	void CleanValues(const ir::Function& f, const LiveSet& in, std::vector<u8>& clean);
+	// MAX and MINI compare as signed magnitudes. On clean operands that is the floating-point order, but for a denormal:
+	// FMAXNM / FMINNM flush it. Which of them (per value: 1) go only to arithmetic, conversions and dividers, which flush
+	// it anyway: those can be the one instruction.
+	void FloatOrdered(const ir::Function& f, std::vector<u8>& only);
 	void EmitCleanGuard(const LiveSet& vars, const LowerEnv& env, vixl::aarch64::Label* bail);
 	// The same between two nodes, the variables where `homes` keeps them.
 	void EmitCleanCheck(const LiveSet& vars, const HomeMap& homes, const LowerEnv& env, vixl::aarch64::Label* bail);

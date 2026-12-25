@@ -675,6 +675,15 @@ namespace vuaot
 			void Schedule();
 			static u32 Latency(const Inst& in);
 			ValueId SingleSource(const ArgVec& args, size_t off) const;
+			// Whether the lanes read at `off` are clean, one register or a mix.
+			bool LanesClean(const ArgVec& args, size_t off) const
+			{
+				for (size_t l = off; l < off + 4 && l < args.size(); l++)
+					if (args[l] && !(C(args[l]) < clampFixed_.size() && clampFixed_[C(args[l])]))
+						return false;
+				return cleanIn_ != nullptr;
+			}
+			std::vector<u8> floatOrdered_; // FloatOrdered
 			void ClampedOperands(ValueId id, std::vector<ValueId>& out) const;
 			template <typename F>
 			int ClampOperand(ValueId c, F fetch, int* lane = nullptr);
@@ -2586,7 +2595,7 @@ namespace vuaot
 			(void)opClamp;
 			const u32 l0 = vLock_;
 			int fs;
-			if (step || (ct & 2))
+			if (step || ((ct & 2) && !LanesClean(in.args, 0)))
 			{
 				fs = ClampOperand(SingleSource(in.args, 0), [&] { return VecOperand(in.args, 0); });
 				KeepOnly(l0, fs);
@@ -2726,6 +2735,14 @@ namespace vuaot
 							armAsm->Smax(V(d).V4S(), V(fs).V4S(), V(ft).V4S());
 						else
 							armAsm->Smin(V(d).V4S(), V(fs).V4S(), V(ft).V4S());
+					}
+					else if (id < floatOrdered_.size() && floatOrdered_[id] && LanesClean(in.args, 0) &&
+							 (u.form == FtForm::Reg ? LanesClean(in.args, 4) : C(in.args[4]) < clampFixed_.size() && clampFixed_[C(in.args[4])]))
+					{
+						if (isMax)
+							armAsm->Fmaxnm(V(d).V4S(), V(fs).V4S(), V(ft).V4S());
+						else
+							armAsm->Fminnm(V(d).V4S(), V(fs).V4S(), V(ft).V4S());
 					}
 					else
 						MaxMin(fs, ft, isMax, d);
@@ -5243,6 +5260,8 @@ namespace vuaot
 			{
 				std::vector<u8> known;
 				CleanValues(f_, *cleanIn_, known);
+				if (!env_.softwareFlush && !(vuOffBits() & 536870912))
+					FloatOrdered(f_, floatOrdered_);
 				// (the lanes of one register are one canonical value here: clean when every lane somebody reads is)
 				for (size_t v = 1; v < f_.insts.size(); v++)
 					if (known[v])
@@ -6210,6 +6229,28 @@ namespace vuaot
 					break;
 			}
 			out[v] = c;
+		}
+	}
+
+	void FloatOrdered(const ir::Function& f, std::vector<u8>& only)
+	{
+		only.assign(f.insts.size(), 0);
+		const auto order = [&](ValueId v) {
+			if (f.insts[v].op != Op::Fmac || (f.insts[v].imm & 1))
+				return false;
+			const FmacKind k = DecodeUpper(f.insts[v].word).kind;
+			return k == FmacKind::Max || k == FmacKind::Mini;
+		};
+		for (size_t v = 1; v < f.insts.size(); v++)
+			only[v] = order(static_cast<ValueId>(v));
+		for (size_t v = 1; v < f.insts.size(); v++)
+		{
+			const Inst& i = f.insts[v];
+			const bool flushes = (i.op == Op::Fmac && !order(static_cast<ValueId>(v))) || i.op == Op::Div || i.op == Op::Opmula || i.op == Op::Opmsub ||
+				(i.op == Op::Fmac2 && static_cast<UOp>(i.sub) >= UOp::FTOI0 && static_cast<UOp>(i.sub) <= UOp::FTOI15);
+			if (!flushes)
+				for (const ValueId a : i.args)
+					only[a] = 0;
 		}
 	}
 

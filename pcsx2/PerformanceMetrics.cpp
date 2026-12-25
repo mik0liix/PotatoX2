@@ -327,6 +327,7 @@ extern std::mutex g_vk_driver_text_mutex;
 extern std::string g_vk_driver_text;
 extern std::atomic<u64> g_strip_fuse_runs[2]; // GSStripFuse.cpp
 #if defined(__aarch64__)
+u64 vuAotDirtyEntries(); // arm64/vuaot/microVU_VuAot-arm64.inl
 extern std::atomic<u32> g_vuSpecRuns, g_vuSpecMade, g_vuSpecMissed; // arm64/vuaot/microVU_Spec-arm64.inl
 #endif
 extern std::atomic<u64> g_pair_draws[3]; // GSPairDraw.cpp
@@ -440,6 +441,8 @@ static void PerfFileAppendWindow(const char* line)
 		// VU1 runs of a program specialised on its list in the window / runs of such an interpreter as it is / programs made since the start.
 		s_perffile_pending += fmt::format(" spec={}/{}/{}", g_vuSpecRuns.exchange(0, std::memory_order_relaxed), g_vuSpecMissed.exchange(0, std::memory_order_relaxed),
 			g_vuSpecMade.load(std::memory_order_relaxed));
+		// Checks for finite numbers that failed since the start (mVUvuAotCleanWatch gives them up past one in 32 runs).
+		s_perffile_pending += fmt::format(" dirty={}", vuAotDirtyEntries());
 #endif
 		// Draws of such runs taken without Draw(), and those that needed it after all.
 		static u64 s_last_skip[2] = {};

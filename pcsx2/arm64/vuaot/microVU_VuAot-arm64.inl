@@ -470,6 +470,8 @@ void mVUvuAotOnBodyLoaded(microVU& mVU, mVUChunkHead& head, std::unique_ptr<mVUC
 // The regions count on finite numbers at their entries and leave for microVU's code when they find others
 // (RegionBuilder::ComputeClean). A game that feeds its programs infinities all the time would only lose by it: more than
 // one check in 32 runs failing, over a stretch, and the regions are rebuilt with every clamp where it was.
+u64 vuAotDirtyEntries() { return microVU1.vuAotBails[2]; }
+
 static void mVUvuAotCleanWatch()
 {
 	static u64 failsAt = 0, runsAt = 0;

@@ -15,10 +15,14 @@
 #include "vixl/aarch64/disasm-aarch64.h"
 
 #include <algorithm>
+#include <array>
+#include <functional>
+#include <map>
 #include <cstdio>
 #include <bitset>
 #include <cstring>
 #include <set>
+#include <tuple>
 #include <unordered_map>
 
 namespace vuaot
@@ -33,6 +37,7 @@ namespace vuaot
 		// state a bail compiles from, the jump cache of its JR/JALR), then the
 		// address of microVU's own code for the block once a bail has compiled it.
 		constexpr s32 kBailSlot = 8;
+		constexpr s32 kGlueBudget = 16384; // cycles a glued strip has to find on the counter
 		constexpr int kMemBaseReg = 27;
 		// Past the first 14 the homes come out of the lowering's pool (v13/v14 stay with the sticky
 		// accumulators): RegionTier::maxVHomes decides how many.
@@ -127,6 +132,8 @@ namespace vuaot
 		}
 	} // namespace
 
+	void VecDumpNodeFn(const ir::Function& f, FILE* out);
+
 	class RegionBuilder
 	{
 	public:
@@ -192,6 +199,13 @@ namespace vuaot
 			// and nothing else: the region's analyses and its code see only its representative.
 			int rep = 0;
 			bool alias = false;
+			// Made by GlueStrips, not a block of the program: no entry from microVU, no bail, no code range of its own.
+			bool made = false;
+			int other = -1; // a test before a glued loop: the game's own way
+			// The game's own way beside a glued loop: its priming trips read what the strip before left in the pipeline, numbers
+			// or not. It counts on nothing.
+			bool primes = false;
+			int instead = -1; // short of kGlueBudget cycles, the run goes to this node
 		};
 		struct Exit
 		{
@@ -317,6 +331,8 @@ namespace vuaot
 		void ChooseNonNeg();
 		void ComputeClean();
 		void ReportStrips(); // VuAotStrip.inl
+		void GlueStrips(); // VuAotGlue.inl
+		bool GlueLoop(const std::vector<int>& seg, std::string& why);
 		// The variables some node of the region changes (exits store only their homes).
 		void ComputeRegionWritten();
 		std::vector<LiveSet> nodeWritten_;
@@ -1031,12 +1047,12 @@ namespace vuaot
 					observe[i] = 1;
 					obsMask[i] |= KeyMask(exits_[-t - 1]->key, true);
 				}
-				else if (nodes_[t]->checkpoint)
+				else if (nodes_[t]->checkpoint || nodes_[t]->instead >= 0)
 				{
 					// the bail sees what microVU's block needs; the run that does not bail
 					// goes on into the node, so its uses count too
 					observe[i] = 1;
-					obsMask[i] |= nodes_[t]->bailMask;
+					obsMask[i] |= nodes_[nodes_[t]->instead >= 0 ? nodes_[t]->instead : t]->bailMask;
 					succ[i].push_back(t);
 				}
 				else
@@ -1270,8 +1286,7 @@ namespace vuaot
 
 	// Which variables come into each node clean: finite and no NaN, so that the operand clamps have nothing to do. An
 	// entry from microVU checks once the ones the region counts on (and leaves for microVU's own code when one is not);
-	// past it arithmetic keeps them clean, so inside the loops nothing has to be clamped again. At the root, which has no
-	// other way in, the ones that hold finite numbers now are counted on. A value loaded from VU memory is not known
+	// past it arithmetic keeps them clean, so inside the loops nothing has to be clamped again. A value loaded from VU memory is not known
 	// clean: a loop that needs it (a matrix, once a strip) counts on it all the same, and the links into the loop check.
 	void RegionBuilder::ComputeClean()
 	{
@@ -1298,8 +1313,9 @@ namespace vuaot
 				if (in.op == Op::Leave)
 					leave[i] = &in;
 			const auto edge = [&](int t) {
-				if (t >= 0 && t != 0x7fffffff)
-					succ[i].push_back(nodes_[t]->rep);
+				if (t < 0 || t == 0x7fffffff)
+					return;
+				succ[i].push_back(nodes_[t]->rep);
 			};
 			if (n.br.endKind == BlockEnd::EBit)
 				continue;
@@ -1309,17 +1325,9 @@ namespace vuaot
 			for (const auto& j : n.jumps)
 				edge(j.second);
 		}
-		if (env_.vuState)
-		{
-			const VURegs& regs = *static_cast<const VURegs*>(env_.vuState);
-			LiveSet& root = nodes_[nodes_[0]->rep]->cleanIn;
-			for (u32 v = var::VF(1, 0); v <= var::ACC(3); v++)
-			{
-				const u32 x = v < var::ACC(0) ? regs.VF[v / 4].UL[v & 3] : regs.ACC.UL[v & 3];
-				if (((x >> 23) & 0xff) == 0xff)
-					root.reset(v);
-			}
-		}
+		// Nothing at the root: a program starts with whatever the one before left in the registers, and mostly loads its
+		// own numbers before it uses any. Its loops check what they need, once it is there.
+		nodes_[nodes_[0]->rep]->cleanIn.reset();
 		// What is counted on: the incoming values arithmetic reads, here or further on.
 		std::vector<LiveSet> need(NN);
 		for (size_t i = 0; i < NN; i++)
@@ -1350,7 +1358,9 @@ namespace vuaot
 				LiveSet n = need[i];
 				for (const int t : succ[i])
 					for (u32 v = 0; v < var::Count && v < leave[i]->args.size(); v++)
-						if (need[t].test(v) && !leave[i]->args[v])
+						if (t == nodes_[i]->other)
+							break; // (a glued loop's way out asks nothing of the way in)
+						else if (need[t].test(v) && !leave[i]->args[v])
 							n.set(v);
 						else if (need[t].test(v))
 						{
@@ -1387,7 +1397,9 @@ namespace vuaot
 		{
 			start[i] = nodes_[i]->cleanIn;
 			nodes_[i]->cleanWant.reset();
-			if (!nodes_[i]->alias && nodes_[i]->checkpoint && !(vuOffBits() & 134217728))
+			// (or the first test before a glued loop, which has the game's own way to fall back on)
+			if (!nodes_[i]->alias && ((nodes_[i]->checkpoint && !nodes_[i]->primes) || nodes_[i]->instead >= 0) &&
+				!(vuOffBits() & 134217728))
 				nodes_[i]->cleanWant = need[i] & track;
 		}
 		std::vector<u8> val;
@@ -2114,12 +2126,13 @@ namespace vuaot
 				}
 			}
 		const s32 cyclesOff = env_.offCycles;
-		a64::Label bailEntry, bailCompile, entryBail, bailGo, bailDirty;
+		a64::Label bailEntry, bailCompile, entryBail, bailGo, bailDirty, entryDirty;
 		std::vector<a64::Label> loadAll(maps_.size()), exitAll(maps_.size());
 		// The placement's slots: two per node, in node order (the root's first),
 		// then the program.
 		for (auto& np : nodes_)
-			np->slot = env_.addNodeSlots(env_.vuIndex, np->blk);
+			if (!np->made)
+				np->slot = env_.addNodeSlots(env_.vuIndex, np->blk);
 		const u32 programSlot = env_.addProgramSlot(env_.vuIndex);
 		// w1 = the node's first slot number, and above it the node's distance
 		// from the root in pairs: what the bail needs to find the node's block
@@ -2143,6 +2156,8 @@ namespace vuaot
 		{
 			Node& n = *nodes_[i];
 			Node& r = *nodes_[n.rep];
+			if (n.made)
+				continue;
 			n.entry = armGetCurrentCodePointer();
 			{
 				vixl::ExactAssemblyScope scope(armAsm, 12);
@@ -2198,6 +2213,11 @@ namespace vuaot
 			// them: SUBS, then less than zero (a stricter test than `need`, which only sends a
 			// run to microVU's block a little earlier). vuoff bit 512: CMP, branch, SUB.
 			const s32 take = static_cast<s32>(n.br.cycles) + n.out - n.paid;
+			if (n.instead >= 0)
+			{
+				armAsm->Cmp(wc, kGlueBudget);
+				armAsm->B(&nodes_[n.instead]->head, a64::lt);
+			}
 			const bool fused = n.checkpoint && take > 0 && n.need <= static_cast<u32>(take) && take < 4096 && !(vuOffBits() & 512);
 			if (fused)
 			{
@@ -2335,7 +2355,8 @@ namespace vuaot
 			EmitCleanCheck(e.vars, maps_[nodes_[e.from]->map], le_, &bad);
 			armAsm->B(e.to);
 			armAsm->Bind(&bad);
-			bailWord(*nodes_[e.target]);
+			// (before a glued loop: the bail of the game's own way, which counts on clean values as well)
+			bailWord(*nodes_[nodes_[e.target]->instead >= 0 ? nodes_[e.target]->instead : e.target]);
 			armAsm->Adr(a64::x8, &bailDirty);
 			armAsm->B(&exitAll[nodes_[e.from]->map]);
 		}
@@ -2360,6 +2381,8 @@ namespace vuaot
 		}
 		for (auto& np : nodes_)
 		{
+			if (np->made)
+				continue;
 			armAsm->Bind(&np->entryBail);
 			bailWord(*np);
 			armAsm->B(&entryBail);
@@ -2367,7 +2390,7 @@ namespace vuaot
 			{
 				armAsm->Bind(&np->entryDirty);
 				bailWord(*np);
-				armAsm->B(&bailDirty);
+				armAsm->B(&entryDirty);
 			}
 		}
 		// Shared: the node's bail word in w1, state in microVU's locations. A bail is
@@ -2381,6 +2404,8 @@ namespace vuaot
 		armAsm->Bind(&entryBail);
 		countBail(0);
 		armAsm->B(&bailGo);
+		armAsm->Bind(&entryDirty);
+		countBail(3); // (at an entry)
 		armAsm->Bind(&bailDirty);
 		countBail(2);
 		armAsm->B(&bailGo);
@@ -2634,6 +2659,7 @@ namespace vuaot
 		if (t_.merge)
 			MergeVariants();
 		PlanCycles();
+		GlueStrips();
 		for (auto& np : nodes_)
 			if (!np->alias)
 				ScanUseDef(*np);
@@ -2723,9 +2749,11 @@ namespace vuaot
 		}
 		pxAssertRel(start == env_.blockEntry(env_.rootBlock), "vu-aot region: the root entry is not where microVU expects it");
 		for (size_t i = 1; i < nodes_.size(); i++)
-			env_.setBlockEntry(nodes_[i]->blk, nodes_[i]->entry);
+			if (!nodes_[i]->made)
+				env_.setBlockEntry(nodes_[i]->blk, nodes_[i]->entry);
 		for (const auto& n : nodes_)
-			env_.addRange(env_.vuIndex, n->pc, n->br.pcs.back());
+			if (!n->made)
+				env_.addRange(env_.vuIndex, n->pc, n->br.pcs.back());
 		if (t_.dump)
 		{
 			std::printf("[vuaot region] root %04x: %zu nodes, %zu exits, %zu bytes\n", nodes_[0]->pc, nodes_.size(), exits_.size(),
