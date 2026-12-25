@@ -747,6 +747,14 @@ float trunc_fma(float a, float b, float c) { return trunc(a * b + c); }
 #define PS_STENCIL_COUNTER 0
 #endif
 
+// The texture is the pass's own depth at this pixel, taken from tile memory (GSDeviceVK::DrawReadsPassDepth).
+#ifndef PS_TEX_IS_DS
+#define PS_TEX_IS_DS 0
+#endif
+#ifndef DEPTH_INPUT_INDEX
+#define DEPTH_INPUT_INDEX 0
+#endif
+
 #define SW_BLEND (PS_BLEND_A || PS_BLEND_B || PS_BLEND_D)
 #define SW_BLEND_NEEDS_RT (SW_BLEND && (PS_BLEND_A == 1 || PS_BLEND_B == 1 || PS_BLEND_C == 1 || PS_BLEND_D == 1))
 #define SW_AD_TO_HW (PS_BLEND_C == 1 && PS_A_MASKED)
@@ -965,10 +973,15 @@ HCOL vec4 ps_color_pair(); // ps_color() of the second texture: a copy made by G
 			RTP vec4 sample_from_rt() { return subpassLoad(RtSampler); }
 			#endif
 		#elif (PS_FEEDBACK_LOOP_IS_NEEDED_DEPTH && !PS_ROV_DEPTH)
-			layout(input_attachment_index = 0, set = 1, binding = 4) uniform subpassInput DepthSampler;
+			layout(input_attachment_index = DEPTH_INPUT_INDEX, set = 1, binding = 4) uniform subpassInput DepthSampler;
 			float sample_from_depth() { return subpassLoad(DepthSampler).r; }
 		#endif
 	#endif
+#endif
+
+#if PS_TEX_IS_DS
+layout(input_attachment_index = DEPTH_INPUT_INDEX, set = 1, binding = 4) uniform subpassInput DepthSampler;
+float sample_from_depth() { return subpassLoad(DepthSampler).r; }
 #endif
 
 #if PS_DATE > 0
@@ -1372,6 +1385,8 @@ vec4 fetch_c(ivec2 uv)
 {
 #if PS_TEX_IS_FB
 	return sample_from_rt();
+#elif PS_TEX_IS_DS
+	return vec4(sample_from_depth(), 0.0f, 0.0f, 1.0f);
 #else
 	return texelFetch(Texture, uv, 0);
 #endif

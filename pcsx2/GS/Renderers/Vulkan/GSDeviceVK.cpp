@@ -2998,7 +2998,7 @@ VkRenderPass GSDeviceVK::CreateCachedRenderPass(RenderPassCacheKey requested)
 	if (key.depth_format != VK_FORMAT_UNDEFINED)
 	{
 		const VkImageLayout layout =
-			key.depth_sampling ?
+			(key.depth_sampling || m_depth_in_tile) ?
 				((m_features.depth_feedback && UseFeedbackLoopLayout()) ?
 					VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT :
 					VK_IMAGE_LAYOUT_GENERAL) :
@@ -3011,16 +3011,20 @@ VkRenderPass GSDeviceVK::CreateCachedRenderPass(RenderPassCacheKey requested)
 		depth_reference.layout = layout;
 		depth_reference_ptr = &depth_reference;
 
-		if (key.depth_sampling)
+		if (key.depth_sampling || m_depth_in_tile)
 		{
 			if (!UseFeedbackLoopLayout())
 			{
+				// Colour is input 0 and depth input 1 in every pass, whether colour is read or not, so that one
+				// shader fits them all (tfx.glsl DEPTH_INPUT_INDEX).
+				if (m_depth_in_tile && num_subpass_inputs == 0)
+					input_reference[num_subpass_inputs++] = {VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_UNDEFINED};
 				input_reference[num_subpass_inputs].attachment = num_attachments;
 				input_reference[num_subpass_inputs].layout = layout;
 				num_subpass_inputs++;
 			}
 
-			if (self_dependency)
+			if (self_dependency || m_depth_in_tile)
 			{
 				// don't need the framebuffer-local dependency when we have rasterization order attachment access
 				subpass_dependency[num_subpass_dependencies].srcSubpass = 0;
@@ -5036,6 +5040,23 @@ void GSDeviceVK::ResolveFeatureTable()
 	// 384 MHz): the factor in the primary alpha, fixed-function, for the mixes that need no second pass costs
 	// 0.32 ms a frame less; at most 3/255 apart from the blend shader's rounding, in no frame more.
 	m_features.src1_blend_in_shader = m_features.dual_source_blend && IsDeviceMaliSX2() && IsDeviceMali();
+
+	// The depth buffer readable inside its own pass, for every pass: games turn depth into fog by reading it as a
+	// texture over the whole screen, which otherwise ends the scene's pass and loads everything back three times over.
+	// Only on malisx2, where the layout and the extra input reference are known to change nothing for the other draws
+	// and the tile read waits for the pixel's older fragments by itself. debug.armsx2.tiledepth 0: off.
+	m_depth_in_tile = IsDeviceMaliSX2() && m_features.framebuffer_fetch && m_features.texture_barrier &&
+		UseInputAttachmentDescriptors() && !m_features.depth_feedback;
+	if (const char* e = std::getenv("DEBUG_ARMSX2_TILEDEPTH"); e && e[0] == '0')
+		m_depth_in_tile = false;
+#ifdef __ANDROID__
+	{
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.tiledepth", v) > 0 && v[0] == '0')
+			m_depth_in_tile = false;
+	}
+#endif
+	Console.WriteLn("VK: a pass's own depth is read from tile memory: %s", m_depth_in_tile ? "yes" : "no");
 #if defined(__ANDROID__)
 	// Bench switch (adb shell setprop debug.armsx2.nodualsrc 1): the same as gsrunner -no-dual-source, read when the
 	// device is created -- on malisx2 (Bifrost) a SRC1 factor is a blend shader, not fixed-function blending.
@@ -6985,6 +7006,7 @@ static void AddShaderHeader(std::stringstream& ss, bool nonuniform)
 
 	if (!features.texture_barrier)
 		ss << "#define DISABLE_TEXTURE_BARRIER 1\n";
+	ss << "#define DEPTH_INPUT_INDEX " << (dev->ReadsDepthInTile() ? 1 : 0) << "\n";
 	if (features.texture_barrier && dev->UseFeedbackLoopLayout())
 		ss << "#define HAS_FEEDBACK_LOOP_LAYOUT 1\n";
 	if (features.rov)
@@ -8964,6 +8986,7 @@ std::string GSDeviceVK::BuildTFXFragmentSource(const GSHWDrawConfig::PSSelector&
 	AddMacro(ss, "PS_PABE", sel.pabe);
 	AddMacro(ss, "PS_SCANMSK", sel.scanmsk);
 	AddMacro(ss, "PS_TEX_IS_FB", sel.tex_is_fb);
+	AddMacro(ss, "PS_TEX_IS_DS", sel.tex_is_ds);
 	AddMacro(ss, "PS_NO_COLOR", sel.no_color);
 	AddMacro(ss, "PS_NO_COLOR1", sel.no_color1);
 	AddMacro(ss, "PS_BLEND_FACTOR_IN_ALPHA", sel.blend_factor_in_alpha);
@@ -9355,7 +9378,7 @@ std::string GSDeviceVK::GetTFXPipelineKeyFingerprint() const
 	   << m_features.provoking_vertex_last << m_features.texture_barrier << m_features.rov
 	   << m_features.primitive_id << m_features.vs_expand << m_optional_extensions.vk_ext_line_rasterization
 	   << m_optional_extensions.vk_ext_roaa_depth << UseFeedbackLoopLayout() << m_declare_loop_per_draw
-	   << m_broken_colormask_with_depth << ' ';
+	   << m_broken_colormask_with_depth << m_depth_in_tile << ' ';
 	for (const GSTexture::Format fmt : {GSTexture::Format::Color, GSTexture::Format::ColorHQ,
 			 GSTexture::Format::ColorHDR, GSTexture::Format::ColorClip, GSTexture::Format::DepthStencil,
 			 GSTexture::Format::PrimID})
@@ -11526,6 +11549,46 @@ static bool HalfOutBlendOk(const GSHWDrawConfig::BlendState& bs)
 
 
 
+// Whether the draw's texture is the depth buffer of the open pass, on the pass's render target, and every pixel reads the
+// texel at its own place: a full-screen depth fog's first step. Then DoRenderHW reads it from tile memory. The draw
+// neither tests nor writes depth itself.
+bool GSDeviceVK::DrawReadsPassDepth(const GSHWDrawConfig& config)
+{
+	if (!m_depth_in_tile || !InRenderPass() || !config.tex || config.tex != m_current_depth_target || config.ds ||
+		!config.rt || config.rt != m_current_render_target || g_gs_device->GetColorClipTexture())
+		return false;
+
+	const GSHWDrawConfig::PSSelector& ps = config.ps;
+	if ((ps.depth_fmt != 1 && ps.depth_fmt != 2) || ps.channel || ps.region_rect || ps.wms >= 2 || ps.wmt >= 2 ||
+		ps.tales_of_abyss_hle || ps.urban_chaos_hle || ps.pair || ps.date || ps.sprite_ramp || ps.colclip_hw || ps.tcoffsethack ||
+		ps.IsFeedbackLoopDepth() || ps.HasColorROV() || ps.HasDepthROV() || !config.vs.fst || !config.vs.tme ||
+		config.alpha_second_pass.enable || config.blend_multi_pass.enable ||
+		config.destination_alpha != GSHWDrawConfig::DestinationAlphaMode::Off || config.tex_hazard != GSHWDrawConfig::TEX_HAZARD_NONE ||
+		config.topology != GSHWDrawConfig::Topology::Triangle || config.nverts == 0 || config.nverts > 256)
+		return false;
+
+	const GSVector2i size = config.rt->GetSize();
+	if (config.tex->GetSize() != size || config.tex->GetState() != GSTexture::State::Dirty)
+		return false;
+
+	// Native scale: a sixteenth of a pixel per coordinate step. X0/Y0 is the coordinate of the first pixel's centre.
+	const float sx = 2.0f / static_cast<float>(size.x << 4), sy = 2.0f / static_cast<float>(size.y << 4);
+	if (config.cb_vs.vertex_scale.x != sx || config.cb_vs.vertex_scale.y != sy)
+		return false;
+	const float x0 = (1.0f / static_cast<float>(size.x) - 1.0f + config.cb_vs.vertex_offset.x) / sx;
+	const float y0 = (1.0f / static_cast<float>(size.y) - 1.0f + config.cb_vs.vertex_offset.y) / sy;
+	for (u32 i = 0; i < config.nverts; i++)
+	{
+		const GSVertex& v = config.verts[i];
+		// From 0 to 15 sixteenths past the pixel is the same texel.
+		const float du = static_cast<float>(v.U) - (static_cast<float>(v.XYZ.X) - x0);
+		const float dv = static_cast<float>(v.V) - (static_cast<float>(v.XYZ.Y) - y0);
+		if (!(du > -0.1f && du < 15.0f && dv > -0.1f && dv < 15.0f))
+			return false;
+	}
+	return true;
+}
+
 void GSDeviceVK::DoRenderHW(GSHWDrawConfig& config)
 {
 	H16Stat(config);
@@ -11751,6 +11814,14 @@ void GSDeviceVK::DoRenderHW(GSHWDrawConfig& config)
 		g_gs_device->GetColorClipTexture() != nullptr);
 	if (m_run_snapshot.tex && !snapshot_live)
 		DropRunSnapshot();
+
+	// The texture is the open pass's own depth: read it in the pass instead of ending it.
+	if (DrawReadsPassDepth(config))
+	{
+		config.tex = nullptr;
+		config.ps.tex_is_ds = 1;
+		PSSetShaderResource(TFX_TEXTURE_TEXTURE, nullptr, false);
+	}
 
 	const GSVector2i rtsize(config.rt ? config.rt->GetSize() : config.ds->GetSize());
 	GSTextureVK* draw_rt = config.ps.HasColorROV() ? nullptr : static_cast<GSTextureVK*>(config.rt);
@@ -12152,7 +12223,7 @@ void GSDeviceVK::DoRenderHW(GSHWDrawConfig& config)
 		PSSetShaderResource(TFX_TEXTURE_RT, nullptr, false);
 	}
 	
-	if (pipe.IsDepthFeedbackLoop() && draw_ds)
+	if ((pipe.IsDepthFeedbackLoop() || pipe.ps.tex_is_ds) && draw_ds)
 	{
 		pxAssertMsg(m_features.texture_barrier, "Texture barriers enabled");
 		PSSetShaderResource(TFX_TEXTURE_DEPTH, draw_ds, false);
@@ -12270,6 +12341,18 @@ void GSDeviceVK::DoRenderHW(GSHWDrawConfig& config)
 		{
 			BeginRenderPass(rp, render_area);
 		}
+	}
+
+	// Orders the depth the pass wrote before the read (malisx2 records nothing for it: its tile read waits anyway).
+	if (pipe.ps.tex_is_ds)
+	{
+		VkImageMemoryBarrier barrier = GetDepthStencilBufferFeedbackBarrier(draw_ds);
+		barrier.dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
+		if (m_emitter)
+			m_emitter->RecordOpen();
+		vkCmdPipelineBarrier(GetCurrentCommandBuffer(),
+			VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+			VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_DEPENDENCY_BY_REGION_BIT, 0, nullptr, 0, nullptr, 1, &barrier);
 	}
 
 	// Nothing may render outside the render area. drawarea already bounds the geometry, so this only turns a wrong

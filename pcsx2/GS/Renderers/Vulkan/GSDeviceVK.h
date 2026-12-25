@@ -170,6 +170,8 @@ public:
 	// match. Mali and PowerVR get real input-attachment descriptors; Adreno keeps the sampled-image
 	// descriptor it has always had (it flickers with input-attachment descriptors, EmuCoreX
 	// 30b09c8). Used by the set layout and by every write, which must agree.
+	/// Every pass with a depth buffer can read it at the pixel being drawn, from tile memory.
+	__fi bool ReadsDepthInTile() const { return m_depth_in_tile; }
 	__fi bool UseInputAttachmentDescriptors() const
 	{
 		return m_features.texture_barrier && !UseFeedbackLoopLayout() && (IsDeviceMali() || IsDevicePowerVR());
@@ -1382,6 +1384,8 @@ private:
 	// Which bindings/state has to be updated before the next draw.
 	u32 m_dirty_flags = 0;
 	FeedbackLoopFlag m_current_framebuffer_feedback_loop = FeedbackLoopFlag_None;
+	bool m_depth_in_tile = false;
+	bool DrawReadsPassDepth(const GSHWDrawConfig& config);
 	bool m_warned_slow_spin = false;
 
 	VkBuffer m_index_buffer = VK_NULL_HANDLE;

@@ -904,6 +904,9 @@ struct alignas(16) GSHWDrawConfig
 				// Two textures in one draw (GSPairDraw.cpp): 1 = the texture minus the second one, 2 = plus. The second is
 				// bound at the palette's slot and read by a copy of this shader's own texture read (GeneratePairSource).
 				u32 pair : 2;
+				// Set by the Vulkan device, not the renderer: the texture is the open pass's depth buffer, read at the
+				// pixel being drawn, so it comes from tile memory (GSDeviceVK::DrawReadsPassDepth).
+				u32 tex_is_ds : 1;
 			};
 
 			struct

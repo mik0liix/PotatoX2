@@ -52,6 +52,9 @@ static VkImageLayout GetVkImageLayout(GSTextureVK::Layout layout)
 		VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, // ComputeReadOnly
 		VK_IMAGE_LAYOUT_GENERAL, // General
 	}};
+	// A depth buffer its own pass may read as an input attachment (GSDeviceVK::ReadsDepthInTile).
+	if (layout == GSTextureVK::Layout::DepthStencilAttachment && GSDeviceVK::GetInstance()->ReadsDepthInTile())
+		return VK_IMAGE_LAYOUT_GENERAL;
 	return (layout == GSTextureVK::Layout::FeedbackLoop && GSDeviceVK::GetInstance()->UseFeedbackLoopLayout()) ?
 	           VK_IMAGE_LAYOUT_ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT :
 	           s_vk_layout_mapping[static_cast<u32>(layout)];
@@ -147,6 +150,8 @@ bool GSTextureVK::AllocateImage(Usage usage, Format format, VkFormat vk_format, 
 	if (IsDepthStencil(usage))
 	{
 		ici.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+		if (GSDeviceVK::GetInstance()->ReadsDepthInTile())
+			ici.usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
 		vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
 	}
 
