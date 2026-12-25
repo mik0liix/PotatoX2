@@ -18,6 +18,7 @@
 #if defined(__ANDROID__)
 #include <sched.h>
 #include <sys/syscall.h>
+#include <sys/system_properties.h>
 #include <unistd.h>
 #endif
 
@@ -60,11 +61,9 @@ namespace {
 
 		std::shared_ptr<oboe::AudioStream> m_stream;
 
-		// Performance mode the stream is (re)opened with. Starts at LowLatency;
-		// Initialize() downgrades it to None if the device refuses the fast path
-		// (some Adreno/AAudio devices fail requestStart() with ErrorDisconnected
-		// at boot). onError()'s reopen then reuses whatever mode actually worked.
-		oboe::PerformanceMode m_perf_mode = oboe::PerformanceMode::LowLatency;
+		// Performance mode the stream is (re)opened with; Initialize() settles it, and
+		// onError()'s reopen then reuses whatever mode actually worked.
+		oboe::PerformanceMode m_perf_mode = oboe::PerformanceMode::None;
 
 		// Affinity pin latch. Oboe spawns its own audio data thread; we don't
 		// see its TID until the callback fires the first time. After the
@@ -176,23 +175,33 @@ bool OboeAudioStream::Initialize(bool stretch_enabled)
 	}};
 	BaseInitialize(sample_readers[static_cast<size_t>(m_parameters.expansion_mode)], stretch_enabled);
 
+	// The system's normal mixer path is the first choice. The low-latency path hands the sound over in bursts of
+	// about 2 ms, so the system wakes some 500 times a second for as long as the game runs, on the little cores the
+	// emulator's own threads use (43% of a core on a T618, against nothing with the game closed), while the ring this
+	// stream drains holds tens of milliseconds anyway. OutputLatencyMinimal still asks for the low-latency path.
+	//
 	// Resilient open: some devices (seen on Adreno/AAudio) refuse a low-latency /
 	// fast-path output stream at boot and fail requestStart() with
 	// ErrorDisconnected — the audio device was reclaimed the instant we tried to
 	// start it. Rather than fall straight to permanent silent null output, retry,
-	// and if the fast path keeps failing drop to the most compatible
-	// PerformanceMode::None (shared slow-path) stream before giving up.
-	static constexpr oboe::PerformanceMode kModes[] = {
-		oboe::PerformanceMode::LowLatency,
-		oboe::PerformanceMode::None,
+	// then try the other mode before giving up.
+	bool low_latency = m_parameters.minimal_output_latency;
+#if defined(__ANDROID__)
+	char prop[PROP_VALUE_MAX] = {};
+	if (__system_property_get("debug.armsx2.audiofast", prop) > 0)
+		low_latency = (prop[0] == '1');
+#endif
+	const oboe::PerformanceMode modes[] = {
+		low_latency ? oboe::PerformanceMode::LowLatency : oboe::PerformanceMode::None,
+		low_latency ? oboe::PerformanceMode::None : oboe::PerformanceMode::LowLatency,
 	};
-	// Recording compatible: start at None. LowLatency lets AAudio take Qualcomm's MMAP fast
+	// Recording compatible: None only. LowLatency lets AAudio take Qualcomm's MMAP fast
 	// path, which writes past the mixer that AudioPlaybackCapture taps: the game is audible on
 	// the device and missing from a screen recording, with no error anywhere, and whether MMAP
 	// is granted varies per run. None keeps the stream on the mixer, which is capturable.
 	if (m_parameters.android_recording_compatible)
 		Console.WriteLn("(Oboe) Recording compatible: opening with performance mode None.");
-	for (const oboe::PerformanceMode mode : kModes)
+	for (const oboe::PerformanceMode mode : modes)
 	{
 		if (mode == oboe::PerformanceMode::LowLatency && m_parameters.android_recording_compatible)
 			continue;
@@ -201,7 +210,7 @@ bool OboeAudioStream::Initialize(bool stretch_enabled)
 		{
 			if (Open() && Start())
 			{
-				if (mode != oboe::PerformanceMode::LowLatency || attempt != 0)
+				if (mode != modes[0] || attempt != 0)
 					Console.WriteLn("(Oboe) Audio stream opened with performance mode %d (attempt %d).",
 						static_cast<int>(mode), attempt);
 				return true;
@@ -249,7 +258,9 @@ bool OboeAudioStream::Open()
 	// No fixed callback size: Oboe's block adapter would drain 2048 frames (~43 ms) from a ring
 	// that targets 50 ms in one go, and Bluetooth routes pull in irregular bursts, so two such
 	// drains close together run the ring dry. Native bursts drain it as the device consumes.
-	builder.setBufferCapacityInFrames(2048 * 2);
+	// The normal path asks for half its capacity at a time, so there the capacity is the size of those bursts too:
+	// about one mixer period (20 ms). The system raises it where a route needs more.
+	builder.setBufferCapacityInFrames(m_perf_mode == oboe::PerformanceMode::LowLatency ? 2048 * 2 : 2048);
 	builder.setDataCallback(this);
 	builder.setErrorCallback(this);
 
@@ -268,6 +279,13 @@ bool OboeAudioStream::Open()
 		m_stream.reset();
 		return false;
 	}
+	// The normal path starts with its whole capacity queued, which is all delay; two bursts are enough to keep it fed.
+	const int32_t burst = m_stream->getFramesPerBurst();
+	if (m_stream->getPerformanceMode() != oboe::PerformanceMode::LowLatency && burst > 0)
+		m_stream->setBufferSizeInFrames(burst * 2);
+	Console.WriteLn("(Oboe) Stream open: performance mode %d, burst %d, buffer %d of %d frames.",
+		static_cast<int>(m_stream->getPerformanceMode()), burst, m_stream->getBufferSizeInFrames(),
+		m_stream->getBufferCapacityInFrames());
 	return true;
 }
 
