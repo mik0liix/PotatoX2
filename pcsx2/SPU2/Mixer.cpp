@@ -1058,6 +1058,15 @@ static void MixVoiceBlock(uint coreidx, uint voiceidx, u32 samples, s32 (*RESTRI
 				cur.Step(core, vc, voiceidx);
 			else if (still && !slides && cur.sp < 0x1000)
 				break;
+			else if (!mod && !slides && fixed_pitch > 0 && cur.sp < 0x1000)
+			{
+				// Nothing happens until so many samples are used up that the next word is due: go there at once.
+				const s32 due = (std::min(static_cast<s32>(cur.write - cur.read) - 12, 1024) << 12) - cur.sp;
+				const u32 n = std::min<u32>((due + fixed_pitch - 1) / fixed_pitch, samples - k);
+				cur.Consume(static_cast<s32>(n) * fixed_pitch);
+				k += n - 1;
+				continue;
+			}
 			cur.Consume(pitch(k));
 		}
 	}
