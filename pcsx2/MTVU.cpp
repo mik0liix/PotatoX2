@@ -328,6 +328,52 @@ void VU_Thread::Reset()
 	vu1Thread.mtvuInterrupts = 0;
 }
 
+std::atomic<u32> g_every_particle{0}; // Potato mode: over 1, only every n-th particle is computed
+
+namespace
+{
+	// For one run of God of War II's particle program: it walks its list from TOP+21.x to TOP+21.y by the step in
+	// TOP+22.w, so a longer step leaves particles out. Both words are put back after the run: the list may be used again.
+	class FewerParticles
+	{
+	public:
+		FewerParticles(u32 every, u32 top)
+		{
+			// the loads of the end, the start and the step, and the loop's end
+			const u32* const code = reinterpret_cast<const u32*>(VU1.Micro);
+			if (code[0x20 / 4] != 0x090a6015u || code[0x28 / 4] != 0x08896015u || code[0x30 / 4] != 0x08286016u ||
+				code[0x498 / 4] != 0x800852b0u || code[0x4a8 / 4] != 0x520a4f7bu)
+				return;
+			const auto at = [](u32 quad, u32 comp) { return reinterpret_cast<u16*>(VU1.Mem + (quad & 0x3ff) * 16 + comp * 4); };
+			const u32 from = *at(top + 21, 0), to = *at(top + 21, 1), step = *at(top + 22, 3);
+			const u32 count = (step && to > from && (to - from) % step == 0) ? (to - from) / step : 0;
+			if (count < 4)
+				return; // a few are likely one large thing each
+			m_cell[0] = at(top + 21, 1);
+			m_cell[1] = at(top + 22, 3);
+			m_put[1] = static_cast<u16>(step * every);
+			m_put[0] = static_cast<u16>(from + (count + every - 1) / every * m_put[1]);
+			for (int i = 0; i < 2; i++)
+			{
+				m_was[i] = *m_cell[i];
+				*m_cell[i] = m_put[i];
+			}
+		}
+		~FewerParticles()
+		{
+			for (int i = 0; i < 2; i++)
+				if (m_cell[i] && *m_cell[i] == m_put[i])
+					*m_cell[i] = m_was[i];
+		}
+		FewerParticles(const FewerParticles&) = delete;
+		FewerParticles& operator=(const FewerParticles&) = delete;
+
+	private:
+		u16* m_cell[2] = {};
+		u16 m_was[2] = {}, m_put[2] = {};
+	};
+} // namespace
+
 void VU_Thread::ExecuteRingBuffer()
 {
 	Threading::SetNameOfCurrentThread("MTVU");
@@ -388,7 +434,13 @@ void VU_Thread::ExecuteRingBuffer()
 						break;
 					}
 					CpuVU1->SetStartPC(VU1.VI[REG_TPC].UL << 3);
-					CpuVU1->Execute(vu1RunCycles);
+					if (const u32 every = g_every_particle.load(std::memory_order_relaxed); every > 1) [[unlikely]]
+					{
+						const FewerParticles fewer(every, vifRegs.top);
+						CpuVU1->Execute(vu1RunCycles);
+					}
+					else
+						CpuVU1->Execute(vu1RunCycles);
 					gifUnit.gifPath[GIF_PATH_1].FinishGSPacketMTVU();
 					semaXGkick.Post(); // Tell MTGS a path1 packet is complete
 					vuCycles[vuCycleIdx].store(VU1.cycle, std::memory_order_release);

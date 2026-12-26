@@ -42,6 +42,7 @@ extern std::atomic<u32> g_drop_frames, g_drop_dropped; // MTGS.cpp
 extern bool g_state_keep_code; // SaveState.cpp
 extern int g_ee_taken; // Counters.cpp
 extern u32 g_vu1_programs; // MTVU.cpp
+extern std::atomic<u32> g_every_particle; // MTVU.cpp
 
 namespace PotatoMode
 {
@@ -67,7 +68,10 @@ namespace PotatoMode
 		};
 
 		constexpr float kScales[] = {1.0f, 0.75f, 0.625f, 0.5f}; // whole 64ths, others leave seams; coarser hurts the eyes
-		constexpr int kLowest = 3;
+		// The mildest that holds is taken. Fewer frames come before a coarser picture than 75%: they spare the GPU as much, and
+		// what a coarse picture has lost (a thin sword is there or it is not) nothing brings back.
+		constexpr Level kSteps[] = {{1.0f, false}, {0.75f, false}, {1.0f, true}, {0.75f, true}, {0.625f, true}, {0.5f, true}};
+		constexpr int kStepCount = static_cast<int>(std::size(kSteps));
 		constexpr size_t kMoments = 5;
 		constexpr int kWarm = 40, kTimed = 120, kWindow = 15;
 
@@ -96,9 +100,9 @@ namespace PotatoMode
 		bool s_again = false; // the trial that ran was the second look at settings that nearly held
 		bool s_near = false; // the one that ended missed by little
 		bool s_first = false; // the first run only fills the caches and is not judged
+		bool s_refill = false; // VU1's programs were just compiled anew (OverrideConfig): that run is not judged either
 		double s_gpu_ms = 0.0; // of a frame in the trial that ended, 0 when the device does not tell
-		int s_blur_lo = 0, s_blur_hi = 0; // the search among kScales
-		enum class Search { LowestAlone, Blur, DropAlone, DropBlur } s_search;
+		int s_step = 0; // of kSteps, the one tried
 		double s_at[kWarm + kTimed + 1];
 		Common::Timer s_timer;
 		u32 s_frames0, s_dropped0;
@@ -360,6 +364,12 @@ namespace PotatoMode
 				Begin(s_level);
 				return;
 			}
+			if (std::exchange(s_refill, false))
+			{
+				s_try--;
+				Begin(s_level);
+				return;
+			}
 			if (s_near && !s_again)
 			{
 				s_again = true;
@@ -374,60 +384,25 @@ namespace PotatoMode
 				return;
 			}
 			s_moment = 0;
-			const auto blur = [&](bool drop) {
-				const int mid = (s_blur_lo + s_blur_hi) / 2;
-				if (s_blur_lo >= s_blur_hi)
-					Finish({kScales[s_blur_hi], drop}, true);
-				else
-					Begin({kScales[mid], drop});
-			};
-			switch (s_search)
+			if (ok)
 			{
-				case Search::LowestAlone: // is a coarser picture enough at all?
-					if (ok)
-					{
-						s_search = Search::Blur;
-						s_blur_lo = 0;
-						s_blur_hi = kLowest;
-						blur(false);
-					}
-					else
-					{
-						s_search = Search::DropAlone;
-						Begin({1.0f, true});
-					}
-					break;
-				case Search::DropAlone:
-					if (ok)
-						Finish({1.0f, true}, true);
-					else if (s_gpu_ms > 0.0 && s_gpu_ms < FrameMs() * 1.05)
-						Finish({1.0f, true}, false); // every other frame gives the GPU nearly two: the CPU is what is slow, a coarser picture would be for nothing
-					else
-					{
-						s_search = Search::DropBlur;
-						s_blur_lo = 1;
-						s_blur_hi = kLowest;
-						Begin({kScales[kLowest], true});
-					}
-					break;
-				case Search::Blur:
-				case Search::DropBlur:
-				{
-					const bool drop = s_search == Search::DropBlur;
-					if (drop && !ok && s_level.scale == kScales[kLowest])
-					{
-						Finish(s_level, false);
-						break;
-					}
-					const int at = static_cast<int>(std::find(std::begin(kScales), std::end(kScales), s_level.scale) - std::begin(kScales));
-					if (ok)
-						s_blur_hi = at;
-					else
-						s_blur_lo = at + 1;
-					blur(drop);
-					break;
-				}
+				Finish(s_level, true);
+				return;
 			}
+			// The GPU had time to spare: the CPU is what is slow, and a coarser picture would be for nothing.
+			const bool gpu_waits = s_gpu_ms > 0.0 && s_gpu_ms < FrameMs() * (s_level.drop ? 1.05 : 0.95);
+			do
+				s_step++;
+			while (gpu_waits && s_step < kStepCount && kSteps[s_step].scale < s_level.scale);
+			if (gpu_waits && s_step < kStepCount && s_level.drop) // (only coarser ones are left, or as coarse)
+				s_step = kStepCount;
+			if (s_step < kStepCount)
+			{
+				s_refill = kSteps[s_step].drop != s_level.drop;
+				Begin(kSteps[s_step]);
+			}
+			else
+				Finish(s_level, false);
 		}
 
 		void Start()
@@ -473,11 +448,12 @@ namespace PotatoMode
 			s_ask = false;
 			s_paces = false;
 			s_clock = {};
-			s_search = Search::LowestAlone;
+			s_step = 0;
+			s_refill = false;
 			s_phase = Phase::Trial;
 			SPU2::SetOutputMuted(true);
 			s_setting_up.store(true, std::memory_order_relaxed);
-			Begin({kScales[kLowest], false});
+			Begin(kSteps[0]);
 		}
 
 		// A second in a row under the full speed: its state is kept if it is among the worst.
@@ -600,8 +576,22 @@ namespace PotatoMode
 	void OverrideConfig()
 	{
 		s_wanted = Host::GetBoolSettingValue("EmuCore", "PotatoMode", false);
-		if (s_enabled && (s_phase == Phase::Trial || s_phase == Phase::Play))
+		const bool runs = s_enabled && (s_phase == Phase::Trial || s_phase == Phase::Play);
+		if (runs)
 			EmuConfig.GS.UpscaleMultiplier = std::min(EmuConfig.GS.UpscaleMultiplier, s_level.scale);
+
+		// Where the game cannot have all its frames, VU1 does less for each. GoW2, RG405M held to 1.23 GHz: every second
+		// particle -2.5% of a frame (7 rounds), VU results that overflow left as they are -1.1% (3 of 3 pairs). The EE's
+		// arithmetic stays exact: the game's logic runs on it.
+		const bool less = runs && s_level.drop;
+		g_every_particle.store(less ? 2 : 0, std::memory_order_relaxed);
+		if (less)
+		{
+			EmuConfig.Cpu.Recompiler.vu0Overflow = EmuConfig.Cpu.Recompiler.vu1Overflow = false;
+			// The EE may be one frame further ahead of the GS, so a burst of drawing holds it up less: -2.3% (7 rounds).
+			// Costs up to a frame of input lag, only while the GS is behind.
+			EmuConfig.GS.VsyncQueueSize = std::max(EmuConfig.GS.VsyncQueueSize, 3);
+		}
 	}
 
 	void OnGameChanged()
