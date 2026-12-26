@@ -161,6 +161,8 @@ public class NativeApp {
 	// the frame deadline instead of the DVFS governor under-clocking emulation. Applies live;
 	// no-op below API 33. Persisted app-side (pref "ui.adpf") and re-applied at startup.
 	public static native void setAdpfEnabled(boolean enabled);
+	/** The core's on-screen messages: its English texts and the same in the app's language. */
+	public static native void setCoreTexts(String[] english, String[] texts);
 
 	/**
 	 * Push one EmuCore setting into the base settings layer. Mirrors

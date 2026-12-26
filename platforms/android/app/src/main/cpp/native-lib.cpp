@@ -1,3 +1,4 @@
+#include <unordered_map>
 #include <jni.h>
 #include <android/native_window_jni.h>
 #include <android/log.h>
@@ -5849,6 +5850,38 @@ Java_kr_co_iefriends_pcsx2_NativeApp_usbKeyboardKey(JNIEnv*, jclass, jint p_port
     return JNI_TRUE;
 }
 
+// The core's messages in the app's language (I18n.tellCore), by their English text.
+static std::mutex s_core_texts_mutex;
+static std::unordered_map<std::string, std::string> s_core_texts;
+
+extern "C"
+JNIEXPORT void JNICALL
+Java_kr_co_iefriends_pcsx2_NativeApp_setCoreTexts(JNIEnv* env, jclass, jobjectArray english, jobjectArray texts) {
+    const auto holes = [](const std::string& s) {
+        size_t n = 0;
+        for (size_t at = s.find("{}"); at != std::string::npos; at = s.find("{}", at + 2))
+            n++;
+        return n;
+    };
+    std::unordered_map<std::string, std::string> table;
+    const jsize count = std::min(env->GetArrayLength(english), env->GetArrayLength(texts));
+    for (jsize i = 0; i < count; i++) {
+        const auto from = static_cast<jstring>(env->GetObjectArrayElement(english, i));
+        const auto to = static_cast<jstring>(env->GetObjectArrayElement(texts, i));
+        std::string key = GetJavaString(env, from), text = GetJavaString(env, to);
+        // a text that lost a place for a number would throw where it is formatted
+        if (!text.empty() && text != key && holes(key) == holes(text))
+            table.emplace(std::move(key), std::move(text));
+        env->DeleteLocalRef(from);
+        env->DeleteLocalRef(to);
+    }
+    {
+        std::lock_guard lock(s_core_texts_mutex);
+        s_core_texts = std::move(table);
+    }
+    Host::ClearTranslationCache();
+}
+
 s32 Host::Internal::GetTranslatedStringImpl(
         const std::string_view context, const std::string_view msg, char* tbuf, size_t tbuf_space)
 {
@@ -5857,6 +5890,13 @@ s32 Host::Internal::GetTranslatedStringImpl(
     else if (msg.empty())
         return 0;
 
+    {
+        std::lock_guard lock(s_core_texts_mutex);
+        if (const auto it = s_core_texts.find(std::string(msg)); it != s_core_texts.end() && it->second.size() <= tbuf_space) {
+            std::memcpy(tbuf, it->second.data(), it->second.size());
+            return static_cast<s32>(it->second.size());
+        }
+    }
     std::memcpy(tbuf, msg.data(), msg.size());
     return static_cast<s32>(msg.size());
 }

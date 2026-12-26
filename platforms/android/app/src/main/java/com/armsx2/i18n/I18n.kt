@@ -7,6 +7,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.armsx2.runtime.MainActivityRuntime
+import kr.co.iefriends.pcsx2.NativeApp
 import org.json.JSONObject
 import androidx.core.content.edit
 
@@ -103,6 +104,15 @@ object I18n {
         if (code != "en") ensureLoaded(context, code)
         selected = selection
         current = code
+        tellCore()
+    }
+
+    /** The emulator core's own on-screen messages (keys "core.*"): its English text -> this language's. */
+    private fun tellCore() {
+        val keys = EN.keys.filter { it.startsWith("core.") }
+        runCatching {
+            NativeApp.setCoreTexts(keys.map { EN.getValue(it) }.toTypedArray(), keys.map { get(it) }.toTypedArray())
+        }
     }
 
     private fun resolveSystemLanguage(context: Context): String {
@@ -1540,6 +1550,13 @@ private val BASE_EN: Map<String, String> = mapOf(
     "perf.speedhackProfile.help" to "Tap a preset. Optimal = safe for most games. Fast = aggressive speedhacks + native resolution for low-end devices; may glitch some. Low-End = Fast plus every cheap GPU lever (native res, min blending, no mipmaps/palette-conv, partial texture preload) with MTVU auto-set from your CPU. Tweaking any setting un-highlights the presets (custom).",
     "perf.speedhackProfile.label" to "Speedhack Profile",
     "perf.speedhackProfile.lowEnd" to "Low-End",
+    "core.potato.setup" to "Setting up for this device... {}",
+    "core.potato.ready" to "Ready: picture {}%{}",
+    "core.potato.fewer" to ", fewer frames when late",
+    "core.potato.skipped" to ", late frames skipped",
+    "core.potato.tooSlow" to "This device cannot hold the game's full speed. The fastest settings are on.",
+    "core.potato.hint" to "Potato mode: turn it off and on again in a heavy place to set it up for this game.",
+    "core.potato.hardcore" to "Not available in hardcore mode.",
     "perf.potatoMode.label" to "Potato mode",
     "perf.potatoMode.description" to "For weak devices. Turn it on in the heaviest place: it sets itself up for that spot in about 20 seconds. The picture may get coarser, late frames are skipped.",
     "perf.autoTune.label" to "Automatic Performance Tuning",
