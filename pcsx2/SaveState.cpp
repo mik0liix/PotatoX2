@@ -54,6 +54,10 @@ using namespace R5900;
 
 static tlbs s_tlb_backup[std::size(tlb)];
 
+// Set while a state of the very session that runs is put back: the recompiled code stays, and only the memory that differs
+// is written, which drops the code made from it the way the game's own writes do.
+bool g_state_keep_code = false;
+
 static void PreLoadPrep()
 {
 	// ensure everything is in sync before we start overwriting stuff.
@@ -63,6 +67,15 @@ static void PreLoadPrep()
 
 	// backup current TLBs, since we're going to overwrite them all
 	std::memcpy(s_tlb_backup, tlb, sizeof(s_tlb_backup));
+
+	if (g_state_keep_code)
+	{
+		// The generated code is left through its safe exit, as a reset does, and entered again with the state's registers.
+		Cpu->ExitExecution();
+		CpuVU0->Clear(0, VU0_PROGSIZE);
+		CpuVU1->Clear(0, VU1_PROGSIZE);
+		return;
+	}
 
 	// clear protected pages, since we don't want to fault loading EE memory
 	mmap_ResetBlockTracking();
@@ -535,7 +548,24 @@ protected:
 bool MemorySavestateEntry::FreezeIn(zip_file_t* zf) const
 {
 	const u32 expectedSize = GetDataSize();
-	const s64 bytesRead = zip_fread(zf, GetDataPtr(), expectedSize);
+	std::unique_ptr<u8[]> kept;
+	if (g_state_keep_code)
+		kept = std::make_unique_for_overwrite<u8[]>(expectedSize);
+	const s64 bytesRead = zip_fread(zf, kept ? kept.get() : GetDataPtr(), expectedSize);
+	if (kept)
+	{
+		u8* const to = GetDataPtr();
+		const bool iop = to == iopMem->Main;
+		for (u32 at = 0; at < bytesRead; at += 1024)
+		{
+			const u32 n = std::min<u32>(1024, static_cast<u32>(bytesRead) - at);
+			if (std::memcmp(to + at, kept.get() + at, n) == 0)
+				continue;
+			std::memcpy(to + at, kept.get() + at, n); // a protected page of EE memory faults and drops its code
+			if (iop)
+				psxCpu->Clear(at, n / 4);
+		}
+	}
 	if (bytesRead != static_cast<s64>(expectedSize))
 	{
 		Console.WriteLn(Color_Yellow, " '%s' is incomplete (expected 0x%x bytes, loading only 0x%x bytes)",

@@ -87,6 +87,12 @@ bool MTGSLagOn() { return MTGSLag::s_on; }
 #include <thread>
 #include <vector>
 
+// Dropped frames (GS.cpp)
+extern std::atomic<int> g_drop_level;
+extern std::atomic<u32> g_drop_sent;
+extern std::atomic<u8> g_drop_bits[64];
+extern u32 g_drop_read;
+
 // Uncomment this to enable profiling of the GS RingBufferCopy function.
 //#define PCSX2_GSRING_SAMPLING_STATS
 
@@ -244,6 +250,7 @@ void MTGS::ThreadEntryPoint()
 		std::memcpy(RingBuffer.Regs, PS2MEM_GS, sizeof(PS2MEM_GS));
 		const bool opened = GSopen(EmuConfig.GS, EmuConfig.GS.Renderer, RingBuffer.Regs,
 			VMManager::GetEffectiveVSyncMode(), VMManager::ShouldAllowPresentThrottle());
+		g_drop_read = g_drop_sent.load(std::memory_order_relaxed);
 		s_open_flag.store(opened, std::memory_order_release);
 
 		// notify emu thread that we finished opening (or failed)
@@ -285,7 +292,7 @@ void MTGS::ResetGS(bool hardware_reset)
 	}
 
 	MTGS_LOG("MTGS: Sending Reset...");
-	SendSimplePacket(Command::Reset, static_cast<int>(hardware_reset), 0, 0);
+	SendSimplePacket(Command::Reset, static_cast<int>(hardware_reset), static_cast<int>(g_drop_sent.load(std::memory_order_relaxed)), 0);
 
 	if (hardware_reset)
 		SetEvent();
@@ -308,8 +315,38 @@ struct RingCmdPacket_Vsync
 	u32 pad[3];
 };
 
+std::atomic<u32> g_drop_frames{0}, g_drop_dropped{0}; // the game's frames, and those dropped
+extern float g_limiter_late; // VMManager.cpp: frames behind the limiter at the last vsync start (less than 0: ahead)
+bool g_drop_vu = false; // EE thread: VU1 programs started now belong to a dropped frame
+
+static void DecideDrop()
+{
+	static u64 shown[2];
+	static u32 still = 0;
+	static bool work = false, shows = false;
+	const int level = g_drop_level.load(std::memory_order_relaxed);
+	const u64 now[2] = {*reinterpret_cast<u64*>(PS2MEM_GS + 0x70), *reinterpret_cast<u64*>(PS2MEM_GS + 0x90)};
+	const bool flip = now[0] != shown[0] || now[1] != shown[1];
+	still = flip ? 0 : still + 1;
+	shown[0] = now[0];
+	shown[1] = now[1];
+	if (flip || still > 8) // (a game that never turns buffers: every vsync is a frame)
+	{
+		shows = work;
+		// Never two in a row; level 3 only when the game is behind its time.
+		work = level > 0 && !work && (level < 3 || g_limiter_late > 0.0f);
+		g_drop_frames.fetch_add(1, std::memory_order_relaxed);
+		g_drop_dropped.fetch_add(work, std::memory_order_relaxed);
+	}
+	g_drop_vu = work && level > 1;
+	const u32 n = g_drop_sent.load(std::memory_order_relaxed);
+	g_drop_bits[n & 63].store((work ? 1 : 0) | (shows ? 2 : 0), std::memory_order_relaxed);
+	g_drop_sent.store(n + 1, std::memory_order_release);
+}
+
 void MTGS::PostVsyncStart(bool registers_written)
 {
+	DecideDrop();
 	// Optimization note: Typically regset1 isn't needed.  The regs in that area are typically
 	// changed infrequently, usually during video mode changes.  However, on modern systems the
 	// 256-byte copy is only a few dozen cycles -- executed 60 times a second -- so probably
@@ -754,6 +791,8 @@ void MTGS::MainLoop()
 						case Command::Reset:
 							MTGS_LOG("(MTGS Packet Read) ringtype=Reset");
 							GSreset(tag.data[0] != 0);
+							if (tag.data[0] != 0) // vsyncs were thrown away with the ring
+								g_drop_read = static_cast<u32>(tag.data[1]);
 							break;
 
 						case Command::SoftReset:

@@ -126,6 +126,7 @@ set(pcsx2Sources
 	Patch.cpp
 	Pcsx2Config.cpp
 	PerformanceMetrics.cpp
+	PotatoMode.cpp
 	PerGameOverrides.cpp
 	PrecompiledHeader.cpp
 	R3000A.cpp
@@ -240,6 +241,7 @@ set(pcsx2Headers
 	no-jit-improvements.h
 	Patch.h
 	PerformanceMetrics.h
+	PotatoMode.h
 	PerGameOverrides.h
 	PrecompiledHeader.h
 	R3000A.h

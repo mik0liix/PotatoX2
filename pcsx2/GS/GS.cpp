@@ -780,6 +780,15 @@ void GSgifTransfer3(u8* mem, u32 size)
 // setFrameSkip, read on the GS thread in GSRenderer::VSync. Relaxed atomic — a
 // stale read at most mis-skips a single frame, which is harmless.
 static std::atomic<u32> s_manual_frameskip{0};
+// Potato mode: frames of the game that are not drawn and not shown (1: every other), nor their VU1 programs run (2: every
+// other, 3: only where the game is behind its time).
+// A frame ends where the game turns its display to another buffer. The EE thread decides at its vsync (MTGS::PostVsyncStart)
+// and leaves the decision here for the same vsync of the thread that draws; VU1 gets it with each program.
+std::atomic<int> g_drop_level{0};
+std::atomic<u32> g_drop_sent{0};
+std::atomic<u8> g_drop_bits[64]{}; // by vsync: 1 the work after it is dropped, 2 what it shows was
+u32 g_drop_read = 0;
+bool g_drop_now = false;
 void GSSetManualFrameSkip(u32 frames)
 {
 	s_manual_frameskip.store(frames, std::memory_order_relaxed);

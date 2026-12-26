@@ -1,0 +1,32 @@
+// SPDX-FileCopyrightText: 2026 ARMSX2 Contributors
+// SPDX-License-Identifier: GPL-3.0+
+
+// Maximum performance mode for a device that cannot hold a game's speed ("Potato mode"). Off by default, and while it is
+// off nothing here runs but one test of a flag per vsync.
+//
+// Turned on, it takes the worst moments the player went through since it was first on (or the present one, when there is
+// none yet), plays each again with coarser and coarser settings, and keeps the mildest that holds the game's full speed
+// on all of them. The player is put back where they were. While the game then runs, a frame that comes late is not drawn,
+// and a place that is still slow is remembered for the next setup.
+//
+// Everything here is the CPU thread's, but for IsSettingUp().
+
+#pragma once
+
+namespace PotatoMode
+{
+	/// Bench: on whatever the setting (EmuCore/PotatoMode) says. The setup starts at the next vsync.
+	void Force(bool on);
+
+	/// While the moments are played over: the player's presses are not for the game. Any thread.
+	bool IsSettingUp();
+
+	/// Once per vsync, where the state may be saved and loaded.
+	void OnVSync();
+
+	/// After the configuration was rebuilt from the settings, their lock free: reads the switch, puts the mode's values over.
+	void OverrideConfig();
+
+	/// Another game, or none: forgets the moments.
+	void OnGameChanged();
+} // namespace PotatoMode

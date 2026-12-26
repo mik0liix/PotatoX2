@@ -18,6 +18,7 @@
 #include "pcsx2/IopThread/OwnerAsserts.h"
 #include "pcsx2/VMManager.h"
 #include "pcsx2/SaveState.h"
+#include "pcsx2/PotatoMode.h"
 #include "pcsx2/AutoTune/AutoTuneApplier.h" // per-game auto-tune record: read, reset, write back
 #include "pcsx2/CDVD/CDVDcommon.h"
 #include "pcsx2/CDVD/IsoReader.h" // ISO extraction for host: quick-loading setups
@@ -1807,6 +1808,8 @@ static void ArcadeInputReset() {
 }
 
 static void applyPadButton(u32 port, jint p_key, jint p_range, jboolean p_keyPressed) {
+    if (p_keyPressed && PotatoMode::IsSettingUp()) // the same moment is played again and again: a press would change it
+        return;
     PadDualshock2::Inputs _key;
     switch (p_key) {
         case 19: _key = PadDualshock2::Inputs::PAD_UP; break;

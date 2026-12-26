@@ -37,6 +37,7 @@
 #include "PINE.h"
 #include "Patch.h"
 #include "PerformanceMetrics.h"
+#include "PotatoMode.h"
 #include "PerGameOverrides.h"
 #include "R3000A.h"
 #include "R5900.h"
@@ -1174,6 +1175,7 @@ void VMManager::ApplySettings()
 	EmuConfig = Pcsx2Config();
 	EmuConfig.CopyRuntimeConfig(old_config);
 	LoadSettings();
+	PotatoMode::OverrideConfig();
 	CheckForConfigChanges(old_config);
 	if (s_emulation_only_mode.load(std::memory_order_acquire))
 		ReleaseNonEssentialRuntimeResources(s_emulation_only_release_flags.load(std::memory_order_acquire));
@@ -1211,6 +1213,7 @@ void VMManager::ApplyCoreSettings()
 		EECycleRate::LogResolvedEligibility();
 	}
 
+	PotatoMode::OverrideConfig();
 	CheckForConfigChanges(old_config);
 	if (s_emulation_only_mode.load(std::memory_order_acquire))
 		ReleaseNonEssentialRuntimeResources(s_emulation_only_release_flags.load(std::memory_order_acquire));
@@ -1631,6 +1634,7 @@ void VMManager::UpdateDiscDetails(bool booting)
 
 	// A trial of the previous game must not reach the settings that are about to be applied.
 	AutoTune::OnGameChanged();
+	PotatoMode::OnGameChanged();
 	UpdateGameSettingsLayer();
 	ApplySettings();
 
@@ -2547,6 +2551,7 @@ void VMManager::Shutdown(bool save_resume_state)
 
 	// Empties and removes auto-tune's trial layer before anything below applies settings.
 	AutoTune::OnVMShutdown();
+	PotatoMode::OnGameChanged();
 
 	PerformanceMetrics::LogSessionSummary();
 	EECycleRateSampler::OnVMShutdown();
@@ -3251,6 +3256,8 @@ void VMManager::ResetFrameLimiter()
 	s_limiter_frame_start = GetCPUTicks();
 }
 
+extern std::atomic<int> g_drop_level;
+float g_limiter_late = 0.0f;
 void VMManager::Internal::Throttle(bool vsync_start)
 {
 	WAITMAP_SCOPE();
@@ -3293,8 +3300,11 @@ void VMManager::Internal::Throttle(bool vsync_start)
 		lateness = EECycleRateLateness::Late;
 	EECycleRateSampler::OnSegmentThrottled(segment_ticks, static_cast<u64>(s_limiter_ticks_per_frame), !vsync_start, lateness);
 
-	// If frame ran too long...
-	if (sDeltaTime >= s_limiter_ticks_per_frame)
+	if (vsync_start)
+		g_limiter_late = static_cast<float>(static_cast<double>(sDeltaTime) / s_limiter_ticks_per_frame);
+
+	// If frame ran too long... (frames dropped when late win a short delay back: it is not written off before three frames)
+	if (sDeltaTime >= s_limiter_ticks_per_frame * (g_drop_level.load(std::memory_order_relaxed) >= 3 ? 3 : 1))
 	{
 		// ... Fudge the next frame start over a bit. Prevents fast forward zoomies.
 		s_limiter_frame_start += (sDeltaTime / s_limiter_ticks_per_frame) * s_limiter_ticks_per_frame;
@@ -4180,6 +4190,21 @@ void VMManager::Internal::VSyncOnCPUThread()
 void VMManager::Internal::PollInputOnCPUThread()
 {
 	Host::PumpMessagesOnCPUThread();
+#if defined(__ANDROID__)
+	{
+		// Bench: debug.armsx2.potato 1 turns the maximum performance mode on, anything else off again.
+		static int poll = 0;
+		static bool set = false;
+		if (poll++ % 30 == 0)
+		{
+			char v[PROP_VALUE_MAX] = {};
+			__system_property_get("debug.armsx2.potato", v);
+			if (std::exchange(set, v[0] == '1') != (v[0] == '1'))
+				PotatoMode::Force(v[0] == '1');
+		}
+	}
+#endif
+	PotatoMode::OnVSync();
 	InputManager::PollSources();
 	Autosave::OnPollInput();
 

@@ -59,6 +59,13 @@ fun PerformanceTab(state: MutableState<Settings>) {
         ) { apply(s.copy(emuCore = s.emuCore.copy(autoTune = it))) }
         AutoTuneSection(state)
         SettingsDivider()
+        ToggleRow(
+            label = str("perf.potatoMode.label"),
+            value = s.emuCore.potatoMode,
+            description = str("perf.potatoMode.description"),
+            field = "potatoMode",
+        ) { apply(s.copy(emuCore = s.emuCore.copy(potatoMode = it))) }
+        SettingsDivider()
         if (remember { com.armsx2.ui.common.systemBoostsColors() }) {
             ActionRow(
                 controllerId = "performance.displayColours",

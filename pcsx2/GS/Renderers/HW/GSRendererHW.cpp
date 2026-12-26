@@ -281,6 +281,7 @@ void GSRendererHW::UpdateSettings(const Pcsx2Config::GSOptions& old_config)
 	m_state_caps = -1;
 }
 
+extern bool g_drop_now;
 void GSRendererHW::VSync(u32 field, bool registers_written, bool idle_frame)
 {
 	{
@@ -4489,7 +4490,7 @@ void GSRendererHW::Draw()
 	m_cached_ctx.FRAME = context->FRAME;
 	m_cached_ctx.ZBUF = context->ZBUF;
 
-	if (IsBadFrame())
+	if (IsBadFrame() || g_drop_now)
 	{
 		GL_INS("HW: Warning skipping a draw call (%lld)", s_n);
 		return;

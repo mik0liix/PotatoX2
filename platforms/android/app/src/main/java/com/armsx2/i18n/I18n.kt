@@ -1540,6 +1540,8 @@ private val BASE_EN: Map<String, String> = mapOf(
     "perf.speedhackProfile.help" to "Tap a preset. Optimal = safe for most games. Fast = aggressive speedhacks + native resolution for low-end devices; may glitch some. Low-End = Fast plus every cheap GPU lever (native res, min blending, no mipmaps/palette-conv, partial texture preload) with MTVU auto-set from your CPU. Tweaking any setting un-highlights the presets (custom).",
     "perf.speedhackProfile.label" to "Speedhack Profile",
     "perf.speedhackProfile.lowEnd" to "Low-End",
+    "perf.potatoMode.label" to "Potato mode",
+    "perf.potatoMode.description" to "For a device that cannot keep a game at full speed. Turn it on in the heaviest place: it tries settings for a few seconds and keeps the mildest that hold the speed. The picture may get blurry and late frames are skipped.",
     "perf.autoTune.label" to "Automatic Performance Tuning",
     "perf.autoTune.description" to "When a game keeps missing frames, tries performance settings one at a time and keeps the ones that help, saved per game.",
     "autotune.changes.title" to "Changed by automatic performance tuning",

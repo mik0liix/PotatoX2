@@ -378,6 +378,15 @@ void VU_Thread::ExecuteRingBuffer()
 					vuFBRST = Read();
 					if (addr != -1)
 						VU1.VI[REG_TPC].UL = addr & 0x7FF;
+					if (vuFBRST & (1u << 31)) [[unlikely]] // a dropped frame's: nothing sent, the time it took as the last one
+					{
+						vuFBRST &= ~(1u << 31);
+						gifUnit.gifPath[GIF_PATH_1].FinishGSPacketMTVU();
+						semaXGkick.Post();
+						vuCycles[vuCycleIdx].store(vuCycles[(vuCycleIdx + 3) & 3].load(std::memory_order_relaxed), std::memory_order_release);
+						vuCycleIdx = (vuCycleIdx + 1) & 3;
+						break;
+					}
 					CpuVU1->SetStartPC(VU1.VI[REG_TPC].UL << 3);
 					CpuVU1->Execute(vu1RunCycles);
 					gifUnit.gifPath[GIF_PATH_1].FinishGSPacketMTVU();
@@ -833,6 +842,9 @@ void VU_Thread::WaitVU()
 	EECycleRateSampler::EndVU1Wait(wait_begin);
 }
 
+extern bool g_drop_vu; // MTGS.cpp
+static constexpr u32 kDropProgram = 1u << 31; // in the FBRST word: a program of a dropped frame
+
 void VU_Thread::ExecuteVU(u32 vu_addr, u32 vif_top, u32 vif_itop, u32 fbrst)
 {
 	MTVU_LOG("MTVU - ExecuteVU!");
@@ -845,7 +857,7 @@ void VU_Thread::ExecuteVU(u32 vu_addr, u32 vif_top, u32 vif_itop, u32 fbrst)
 	Write(vu_addr);
 	Write(vif_top);
 	Write(vif_itop);
-	Write(fbrst);
+	Write((fbrst & ~kDropProgram) | (g_drop_vu ? kDropProgram : 0));
 	CommitWritePos();
 	gifUnit.TransferGSPacketData(GIF_TRANS_MTVU, NULL, 0);
 	KickStart();
