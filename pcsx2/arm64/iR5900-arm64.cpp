@@ -1981,7 +1981,7 @@ static void emitCycleUpdateAndEventCheck()
 // (emitColdPcStub), and a block removed since its link was made is entered at
 // its entry stub (BASEBLOCKEX::entry_stub), which stores the block's own pc.
 // DEBUG_ARMSX2_COLDPC=0 / debug.armsx2.coldpc=0: the pc stored on every tail.
-// Bits (test aid): 1 SetBranchImm, 2 the JAL tail, 4 the short block tail, 8 a JR $ra return (stores pc only on a miss or an event; the call landings get stubs); any of them adds the entry stubs.
+// Bits (test aid): 1 SetBranchImm, 2 the JAL tail, 4 the short block tail, 8 a JR $ra return (stores pc only on a miss or an event; the call landings get stubs), 16 a superblock's side exits; any of them adds the entry stubs.
 static u32 recColdPcBits()
 {
 	static const u32 s_bits = [] {
@@ -1992,11 +1992,11 @@ static u32 recColdPcBits()
 		if (__system_property_get("debug.armsx2.coldpc", v) > 0)
 			return static_cast<u32>(std::strtoul(v, nullptr, 0));
 #endif
-		return 15u;
+		return 31u;
 	}();
 	return s_bits;
 }
-static bool recColdPcOn(u32 bit = 15) { return (recColdPcBits() & bit) != 0; }
+static bool recColdPcOn(u32 bit = 31) { return (recColdPcBits() & bit) != 0; }
 // DEBUG_ARMSX2_BLOCKPAD=<n> (test aid): n nops before every block's entry, to move the layout alone.
 static u32 recBlockPad()
 {
@@ -2019,14 +2019,14 @@ static void emitColdPcStub(u32 target, bool event)
 }
 
 // emitCycleUpdateAndEventCheck with the due branch to `stub`.
-static void emitCycleUpdateAndEventCheckTo(a64::Label* stub)
+static void emitCycleUpdateAndEventCheckTo(a64::Label* stub, EeChargeSite site = EeChargeSite::BlockTail)
 {
 	const u32 cycles = scaleblockcycles_clear(EeChargeForm::AddImm12);
 	if (cycles != 0)
 		armAsm->Adds(RECCYCLE, RECCYCLE, cycles);
 	else
 		armAsm->Cmp(RECCYCLE, 0);
-	recEeNoteChargeSite(EeChargeSite::BlockTail);
+	recEeNoteChargeSite(site);
 	armAsm->B(stub, a64::ge);
 }
 
@@ -2957,6 +2957,16 @@ static void recEmitSideExitTail(u32 imm, bool cut = false)
 	// A zero target is legal and reachable here — see SetBranchImm.
 
 	iFlushCall(FLUSH_EVERYTHING);
+
+	// A side exit is as likely as not a branch that is taken all the time (God of War II: 8% of the EE thread went through
+	// these). The shared stub costs it a call, a return and a store of the pc; the tail other blocks have costs neither.
+	if (!cut && recColdPcOn(16))
+	{
+		a64::Label stub;
+		emitCycleUpdateAndEventCheckTo(&stub, EeChargeSite::SuperblockExit);
+		emitColdPcLink(imm, &stub, true);
+		return;
+	}
 
 	armAsm->Mov(RWSCRATCH, imm);
 	armAsm->Mov(RWARG2, scaleblockcycles_clear(EeChargeForm::MovzImm16));
