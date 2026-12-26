@@ -5,6 +5,7 @@
 
 #include "GS/Renderers/Common/GSRenderer.h"
 #include "GS/Renderers/Common/GSFastList.h"
+#include "GS/Renderers/HW/GSPageList.h"
 #include "GS/Renderers/Common/GSDirtyRect.h"
 #include "GS/Renderers/Common/GSTargetSizePolicy.h"
 #include "GS/Renderers/HW/GSAlphaKnownBits.h"
@@ -584,7 +585,7 @@ public:
 			std::vector<Source*>::const_iterator end() const { return v.end(); }
 		};
 		SourceSet m_surfaces;
-		std::array<FastList<Source*>, GS_MAX_PAGES> m_map;
+		std::array<GSPageList<Source>, GS_MAX_PAGES> m_map;
 		/// One bit per page: set while m_map[page] holds a source. Kept by Add, RemoveAt and RemoveAll, the
 		/// only writers of m_map.
 		std::array<u64, GS_MAX_PAGES / 64> m_page_used = {};

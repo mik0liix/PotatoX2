@@ -772,6 +772,7 @@ set(pcsx2GSHeaders
 	GS/Renderers/HW/GSSpriteEdgeSnap.h
 	GS/Renderers/HW/GSTexelAddressedDraw.h
 	GS/Renderers/HW/GSTextureCache.h
+	GS/Renderers/HW/GSPageList.h
 	GS/Renderers/HW/GSHashPlate.h
 	GS/Renderers/HW/GSTextureReplacements.h
 	GS/Renderers/HW/GSTextureUpscaleSupport.h

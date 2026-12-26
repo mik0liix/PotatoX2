@@ -1260,7 +1260,7 @@ GSVector4i GSTextureCache::TranslateAlignedRectByPage(Target* t, u32 sbp, u32 sp
 
 __ri static GSTextureCache::Source* FindSourceInMap(const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA,
 	const GSLocalMemory::psm_t& psm_s, const u32* clut, const GSTexture* gpu_clut, const GSVector2i& compare_lod,
-	const GSTextureCache::SourceRegion& region, u32 fixed_tex0, FastList<GSTextureCache::Source*>& map, const GIFRegCLAMP& CLAMP, GSVector4i read_area)
+	const GSTextureCache::SourceRegion& region, u32 fixed_tex0, GSPageList<GSTextureCache::Source>& map, const GIFRegCLAMP& CLAMP, GSVector4i read_area)
 {
 	GSTextureCache::Source* best_s = nullptr;
 
@@ -10286,7 +10286,7 @@ void GSTextureCache::SourceMap::RemoveAll()
 
 	m_surfaces.clear();
 
-	for (FastList<Source*>& item : m_map)
+	for (GSPageList<Source>& item : m_map)
 	{
 		item.clear();
 	}
