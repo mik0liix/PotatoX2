@@ -572,6 +572,13 @@ void GSClut::GetAlphaMinMax32(int& amin_out, int& amax_out)
 
 void GSClut::WriteCLUT_T32_I8_CSM1(const u32* RESTRICT src, u16* RESTRICT clut, u16 offset)
 {
+#ifdef ARCH_ARM64
+	// The palette was written a moment ago by another core or lies in memory: its lines are asked for all at once, not
+	// one after another as the loop comes to them.
+	for (u32 i = 0; i < 256; i += 16)
+		__builtin_prefetch(src + i, 0, 3);
+#endif
+
 	// This is required when CSA is offset from the base of the CLUT so we point to the right data
 	for (int i = offset; i < 16; i++)
 	{
