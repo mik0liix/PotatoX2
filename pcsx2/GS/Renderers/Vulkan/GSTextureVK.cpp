@@ -12,6 +12,11 @@
 #include "common/Console.h"
 #include "common/BitUtils.h"
 
+#ifdef __ANDROID__
+#include <cstdlib>
+#include <sys/system_properties.h>
+#endif
+
 VkFramebuffer GSTextureVK::CreateNullFramebuffer(u32 w, u32 h)
 {
 	const VkRenderPass rp = GSDeviceVK::GetInstance()->GetRenderPass(
@@ -133,6 +138,21 @@ bool GSTextureVK::AllocateImage(Usage usage, Format format, VkFormat vk_format, 
 			VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_R };
 		vci.components = r8_swizzle;
 	}
+
+#ifdef __ANDROID__
+	// Plain full-colour textures are created as colour attachments on malisx2, which then compresses them
+	// (AFBC, lossless): drawing reads less memory. An upload becomes a small render pass in the driver.
+	// debug.armsx2.texafbc N: only from N texels a side on; 0: off.
+	static const int compress_from = [] {
+		char v[PROP_VALUE_MAX] = {};
+		return (__system_property_get("debug.armsx2.texafbc", v) > 0) ? std::atoi(v) : 1;
+	}();
+	if (compress_from > 0 && GSDeviceVK::GetInstance()->IsDeviceMaliSX2() && usage == Usage::Texture && format == Format::Color && levels == 1 &&
+		width >= compress_from && height >= compress_from)
+	{
+		ici.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+	}
+#endif
 
 	if (IsRenderTarget(usage))
 	{
