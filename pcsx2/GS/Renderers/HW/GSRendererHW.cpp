@@ -12272,8 +12272,9 @@ bool GSRendererHW::IsFastStencilShadowDraw() const
 bool GSRendererHW::CanUseTexIsFB(const GSTextureCache::Target* rt, const GSTextureCache::Source* tex,
 	const TextureMinMaxResult& tmm)
 {
-	// Minimum blending -> we can't use tex-is-fb.
-	if (GSConfig.AccurateBlendingUnit == AccBlendLevel::Minimum)
+	// Minimum blending -> no tex-is-fb, except where the target is read in the tile: there the read is the cheap road, and
+	// without it the draw pays a copy of the target and a render pass break.
+	if (GSConfig.AccurateBlendingUnit == AccBlendLevel::Minimum && !g_gs_device->Features().framebuffer_fetch)
 	{
 		GL_CACHE("HW: Disabling tex-is-fb due to minimum blending.");
 		return false;
