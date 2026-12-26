@@ -322,7 +322,7 @@ bool g_drop_vu = false; // EE thread: VU1 programs started now belong to a dropp
 static void DecideDrop()
 {
 	static u64 shown[2];
-	static u32 still = 0;
+	static u32 still = 0, held = 0;
 	static bool work = false, shows = false;
 	const int level = g_drop_level.load(std::memory_order_relaxed);
 	const u64 now[2] = {*reinterpret_cast<u64*>(PS2MEM_GS + 0x70), *reinterpret_cast<u64*>(PS2MEM_GS + 0x90)};
@@ -330,7 +330,11 @@ static void DecideDrop()
 	still = flip ? 0 : still + 1;
 	shown[0] = now[0];
 	shown[1] = now[1];
-	if (flip || still > 8) // (a game that never turns buffers: every vsync is a frame)
+	// A game that never turns buffers (God of War II) shows no border: a vsync is one, unless what it draws is still on its
+	// way. Half a frame must not be dropped, the other half would be seen alone. (Not for ever: a channel may never rest.)
+	const bool on_its_way = !flip && level > 0 && held < 3 && (vif1ch.chcr.STR || gifch.chcr.STR);
+	held = on_its_way ? held + 1 : 0;
+	if ((flip || still > 8) && !on_its_way)
 	{
 		shows = work;
 		// Never two in a row; level 3 only when the game is behind its time.

@@ -843,6 +843,7 @@ void VU_Thread::WaitVU()
 }
 
 extern bool g_drop_vu; // MTGS.cpp
+u32 g_vu1_programs = 0; // EE thread: started so far, a measure of how many frames the game made
 static constexpr u32 kDropProgram = 1u << 31; // in the FBRST word: a program of a dropped frame
 
 void VU_Thread::ExecuteVU(u32 vu_addr, u32 vif_top, u32 vif_itop, u32 fbrst)
@@ -857,6 +858,7 @@ void VU_Thread::ExecuteVU(u32 vu_addr, u32 vif_top, u32 vif_itop, u32 fbrst)
 	Write(vu_addr);
 	Write(vif_top);
 	Write(vif_itop);
+	g_vu1_programs++;
 	Write((fbrst & ~kDropProgram) | (g_drop_vu ? kDropProgram : 0));
 	CommitWritePos();
 	gifUnit.TransferGSPacketData(GIF_TRANS_MTVU, NULL, 0);

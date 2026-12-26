@@ -523,6 +523,8 @@ static __fi void eeScheduleForIop(s32 skew)
 
 // Shared portion of the branch test, called from both the Interpreter
 // and the recompiler.
+extern u32 g_ee_take_now; // Counters.cpp
+
 template <IopThreadMode M>
 __fi void _cpuEventTest_Shared()
 {
@@ -589,6 +591,11 @@ __fi void _cpuEventTest_Shared()
 	{
 		rcntUpdate<M>();
 		_cpuTestPERF();
+		if (g_ee_take_now != 0) [[unlikely]]
+		{
+			cpuRegs.cycle += g_ee_take_now;
+			g_ee_take_now = 0;
+		}
 	}
 
 	_cpuTestTIMR();

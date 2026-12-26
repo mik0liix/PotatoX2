@@ -681,6 +681,9 @@ __fi void rcntUpdate_vSync()
 	}
 }
 
+int g_ee_taken = 0; // percent of the EE's time taken from it (PotatoMode.cpp): its clock moves on and nothing runs
+u32 g_ee_take_now = 0; // cycles to take once this event test has seen to the counters
+
 template <IopThreadMode M>
 __fi void rcntUpdate_hScanline()
 {
@@ -694,6 +697,8 @@ __fi void rcntUpdate_hScanline()
 		// Setup the hRender's start and end cycle information:
 		hsyncCounter.startCycle += vSyncInfo.hBlank; // start  (absolute cycle value)
 		hsyncCounter.deltaCycles = vSyncInfo.hRender; // endpoint (delta from start value)
+		if (g_ee_taken != 0) [[unlikely]] // a line at a time: always less than the next event is away
+			g_ee_take_now = static_cast<u32>((vSyncInfo.hRender + vSyncInfo.hBlank) * g_ee_taken / 100);
 		if (!GSSMODE1reg.SINT)
 		{
 			rcntEndGate(false, hsyncCounter.startCycle);

@@ -3301,10 +3301,13 @@ void VMManager::Internal::Throttle(bool vsync_start)
 	EECycleRateSampler::OnSegmentThrottled(segment_ticks, static_cast<u64>(s_limiter_ticks_per_frame), !vsync_start, lateness);
 
 	if (vsync_start)
+	{
 		g_limiter_late = static_cast<float>(static_cast<double>(sDeltaTime) / s_limiter_ticks_per_frame);
+		PotatoMode::OnLimiter(g_limiter_late);
+	}
 
-	// If frame ran too long... (frames dropped when late win a short delay back: it is not written off before three frames)
-	if (sDeltaTime >= s_limiter_ticks_per_frame * (g_drop_level.load(std::memory_order_relaxed) >= 3 ? 3 : 1))
+	// If frame ran too long... (Potato mode wins a short delay back: it is not written off before three frames)
+	if (sDeltaTime >= s_limiter_ticks_per_frame * ((g_drop_level.load(std::memory_order_relaxed) >= 3 || PotatoMode::IsPacing()) ? 3 : 1))
 	{
 		// ... Fudge the next frame start over a bit. Prevents fast forward zoomies.
 		s_limiter_frame_start += (sDeltaTime / s_limiter_ticks_per_frame) * s_limiter_ticks_per_frame;

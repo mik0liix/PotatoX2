@@ -9,6 +9,7 @@
 #include "IopThread/IopThreadVm.h"
 #include "MTGS.h"
 #include "MTVU.h"
+#include "Memory.h"
 #include "PerformanceMetrics.h"
 #include "SIO/Sio.h"
 #include "SPU2/spu2.h"
@@ -25,6 +26,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <memory>
 #include <thread>
 #include <utility>
@@ -38,6 +40,8 @@
 extern std::atomic<int> g_drop_level; // GS.cpp
 extern std::atomic<u32> g_drop_frames, g_drop_dropped; // MTGS.cpp
 extern bool g_state_keep_code; // SaveState.cpp
+extern int g_ee_taken; // Counters.cpp
+extern u32 g_vu1_programs; // MTVU.cpp
 
 namespace PotatoMode
 {
@@ -46,7 +50,7 @@ namespace PotatoMode
 		struct Level
 		{
 			float scale; // of the PS2's own resolution, times 64 a whole number: games draw in strips of 64 pixels
-			bool drop; // late frames are not drawn
+			bool drop; // help when the game is late: fewer frames of its own (s_paces), else late frames are not drawn
 		};
 
 		struct Moment
@@ -99,6 +103,79 @@ namespace PotatoMode
 		Common::Timer s_timer;
 		u32 s_frames0, s_dropped0;
 
+		// The game's own frame rate. Many games measure the time a frame took and move that far, as they had to on a PS2 that
+		// was too slow for a scene. Such a game is given less of the EE's time while it is late: it computes fewer frames,
+		// all of them seen, instead of frames thrown away after the EE has done its share. A game that moves one fixed step a
+		// frame would run in slow motion, so the setup asks the game (Clock). GoW2, RG405M held to 1.23 GHz, 6 runs each:
+		// skipping 33 of 60 frames seen, the EE 14.2 ms a vsync, slowest quarter second 83% speed; pacing 36, 9.5 ms, 93%.
+		constexpr int kTake = 65, kTakeMost = 70, kTakeLeast = 45; // percent; under the least nothing changes
+		constexpr int kRest = 120, kRestMost = 1200; // vsyncs without a late one before time is given back
+		bool s_paces = false; // this game knows how
+		bool s_pacing = false;
+		int s_hold = 0, s_rest = kRest, s_given_back = 0;
+		int s_late_run = 0; // vsyncs late one after another
+
+		void Pace(bool on, int taken)
+		{
+			s_pacing = on;
+			g_ee_taken = on ? taken : 0;
+			s_hold = 0;
+			s_rest = kRest;
+			s_given_back = kRest;
+			s_late_run = 0;
+		}
+
+		// How far the game's own time gets: words of its memory with a float that grew evenly over an untouched run.
+		struct Clock
+		{
+			struct Word
+			{
+				u32 at;
+				float from, all;
+			};
+			std::vector<float> seen[2];
+			std::vector<Word> words;
+			u32 programs0 = 0, programs = 0;
+
+			static const float* Now() { return reinterpret_cast<const float*>(eeMem->Main); }
+
+			void Look(int n) { seen[n].assign(Now(), Now() + Ps2MemSize::MainRam / 4); }
+
+			void Learn()
+			{
+				words.clear();
+				const float* const now = Now();
+				for (u32 i = 0; i < seen[0].size(); i++)
+				{
+					const float a = seen[0][i], b = seen[1][i], c = now[i], all = c - a;
+					if (!std::isfinite(a) || !std::isfinite(b) || !std::isfinite(c) || std::abs(c) > 1e6f || std::abs(all) < 1e-2f || std::abs(all) > 1e5f)
+						continue;
+					if (std::abs((b - a) - all * 0.5f) <= std::abs(all) * 0.02f)
+						words.push_back({i, a, all});
+				}
+				for (std::vector<float>& s : seen)
+					std::vector<float>().swap(s);
+			}
+
+			// 1: as far as in the untouched run
+			double Read(size_t* count) const
+			{
+				std::vector<float> got;
+				for (const Word& w : words)
+				{
+					const float r = (Now()[w.at] - w.from) / w.all;
+					if (r > -1.0f && r < 3.0f)
+						got.push_back(r);
+				}
+				*count = got.size();
+				if (got.empty())
+					return 0.0;
+				std::nth_element(got.begin(), got.begin() + got.size() / 2, got.end());
+				return got[got.size() / 2];
+			}
+		} s_clock;
+		bool s_ask = false; // the run that is on asks the game whether it knows how
+
 		// The watch over the game
 		double s_ring[60];
 		u32 s_ring_n = 0;
@@ -113,7 +190,8 @@ namespace PotatoMode
 		void Put(Level level)
 		{
 			s_level = level;
-			g_drop_level.store(level.drop ? 3 : 0, std::memory_order_relaxed);
+			g_drop_level.store(level.drop && !s_paces ? 3 : 0, std::memory_order_relaxed);
+			Pace(level.drop && s_paces, kTake);
 			VMManager::ApplySettings(); // OverrideConfig puts the scale over the user's
 		}
 
@@ -182,6 +260,7 @@ namespace PotatoMode
 			ini.Load();
 			ini.SetFloatValue(serial.c_str(), "Scale", level.scale);
 			ini.SetBoolValue(serial.c_str(), "SkipLate", level.drop);
+			ini.SetBoolValue(serial.c_str(), "FewerFrames", s_paces);
 			Error error;
 			if (!ini.Save(&error))
 				Console.WriteLn(fmt::format("POTATO choice not saved: {}", error.GetDescription()));
@@ -194,6 +273,7 @@ namespace PotatoMode
 			if (serial.empty() || !ini.Load() || !ini.GetFloatValue(serial.c_str(), "Scale", &level.scale))
 				return false;
 			ini.GetBoolValue(serial.c_str(), "SkipLate", &level.drop);
+			ini.GetBoolValue(serial.c_str(), "FewerFrames", &s_paces);
 			// Only a step of ours: the file can be edited by hand.
 			return std::find(std::begin(kScales), std::end(kScales), level.scale) != std::end(kScales);
 		}
@@ -201,7 +281,8 @@ namespace PotatoMode
 		void PlayWith(Level level)
 		{
 			Put(level);
-			g_drop_level.store(3, std::memory_order_relaxed); // in play a late frame is skipped whatever was chosen
+			g_drop_level.store(s_paces ? 0 : 3, std::memory_order_relaxed); // in play a late game is helped whatever was chosen
+			Pace(s_paces, 0);
 			s_phase = Phase::Play;
 			s_ring_n = 0;
 			s_since_taken.Reset();
@@ -229,8 +310,8 @@ namespace PotatoMode
 			SPU2::SetOutputMuted(false);
 			s_setting_up.store(false, std::memory_order_relaxed);
 			s_ring_n = 0;
-			Console.WriteLn(fmt::format("POTATO done: scale {} drop {} holds {} after {} trials on {} moments", level.scale, level.drop, holds, s_try, s_moments.size()));
-			Say(holds ? fmt::format(TRANSLATE_FS("PotatoMode", "Ready: picture {}%{}"), static_cast<int>(level.scale * 100.0f), level.drop ? TRANSLATE_STR("PotatoMode", ", late frames skipped") : "") :
+			Console.WriteLn(fmt::format("POTATO done: scale {} drop {} paces {} holds {} after {} trials on {} moments", level.scale, level.drop, s_paces, holds, s_try, s_moments.size()));
+			Say(holds ? fmt::format(TRANSLATE_FS("PotatoMode", "Ready: picture {}%{}"), static_cast<int>(level.scale * 100.0f), level.drop ? (s_paces ? TRANSLATE_STR("PotatoMode", ", fewer frames when late") : TRANSLATE_STR("PotatoMode", ", late frames skipped")) : "") :
 						TRANSLATE_STR("PotatoMode", "This device cannot hold the game's full speed. The fastest settings are on."),
 				6.0f);
 		}
@@ -257,7 +338,25 @@ namespace PotatoMode
 		{
 			if (std::exchange(s_first, false))
 			{
+				// The untouched run is known: the same again with less of the EE's time.
 				s_try = 0;
+				s_ask = true;
+				if (Begin(s_level))
+					Pace(true, kTake);
+				s_pacing = false; // not by the limiter: as much all the way
+				return;
+			}
+			if (std::exchange(s_ask, false))
+			{
+				size_t count = 0;
+				const double got = s_clock.Read(&count);
+				const double frames = s_clock.programs ? static_cast<double>(g_vu1_programs - s_clock.programs0) / s_clock.programs : 1.0;
+				s_paces = count >= 20 && got >= 0.9 && frames <= 0.85;
+				Console.WriteLn(fmt::format("POTATO the game's clock: {:.3f} of the way ({} words) with {:.2f} of the frames -> {}", got, count, frames,
+					s_paces ? "it can make fewer" : "late ones are skipped"));
+				s_clock = {};
+				s_try = 0;
+				s_near = false;
 				Begin(s_level);
 				return;
 			}
@@ -337,7 +436,7 @@ namespace PotatoMode
 			{
 				Level level = {1.0f, true};
 				const bool chosen = LoadChoice(level);
-				Console.WriteLn(fmt::format("POTATO game starts, {} scale {} drop {}", chosen ? "chosen before:" : "nothing chosen yet:", level.scale, level.drop));
+				Console.WriteLn(fmt::format("POTATO game starts, {} scale {} drop {} paces {}", chosen ? "chosen before:" : "nothing chosen yet:", level.scale, level.drop, s_paces));
 				if (!chosen)
 					Say(TRANSLATE_STR("PotatoMode", "Potato mode: turn it off and on again in a heavy place to set it up for this game."), 8.0f);
 				PlayWith(level);
@@ -371,6 +470,9 @@ namespace PotatoMode
 			s_moment = 0;
 			s_try = 0;
 			s_first = true;
+			s_ask = false;
+			s_paces = false;
+			s_clock = {};
 			s_search = Search::LowestAlone;
 			s_phase = Phase::Trial;
 			SPU2::SetOutputMuted(true);
@@ -427,6 +529,41 @@ namespace PotatoMode
 		return s_setting_up.load(std::memory_order_relaxed);
 	}
 
+	bool IsPacing()
+	{
+		return s_pacing;
+	}
+
+	void OnLimiter(float late)
+	{
+		if (!s_pacing)
+			return;
+		// Late: at once as much as halves the frames. Given back slowly, and after longer each time it proves too early, so
+		// that a heavy fight stays even and a light place gets all its frames.
+		// A single vsync a little late is nothing, the pictures that wait for the screen cover it.
+		const bool giving_back = g_ee_taken > 0 && s_hold == 0;
+		s_late_run = late > 0.0f ? s_late_run + 1 : 0;
+		if (late > 0.5f || s_late_run >= 6)
+		{
+			s_late_run = 0;
+			if (giving_back || (g_ee_taken == 0 && s_given_back < kRest))
+				s_rest = std::min(s_rest * 2, kRestMost);
+			else if (g_ee_taken == 0)
+				s_rest = kRest;
+			g_ee_taken = g_ee_taken < kTake ? kTake : std::min(g_ee_taken + 1, kTakeMost);
+			s_hold = s_rest;
+		}
+		else if (s_hold > 0)
+			s_hold--;
+		else if (g_ee_taken == 0)
+			s_given_back = std::min(s_given_back + 1, kRest);
+		else if (late < -0.3f && --g_ee_taken < kTakeLeast)
+		{
+			g_ee_taken = 0;
+			s_given_back = 0;
+		}
+	}
+
 	void Force(bool on)
 	{
 		s_forced = on;
@@ -444,6 +581,9 @@ namespace PotatoMode
 		const bool trial = s_phase == Phase::Trial;
 		s_phase = Phase::Off;
 		s_setting_up.store(false, std::memory_order_relaxed);
+		s_paces = s_ask = false;
+		s_clock = {};
+		Pace(false, 0);
 		if (!VMManager::HasValidVM())
 			return;
 		Put({1.0f, false});
@@ -470,6 +610,9 @@ namespace PotatoMode
 			Settle(*m);
 		s_moments.clear();
 		s_here.reset();
+		s_paces = s_ask = false;
+		s_clock = {};
+		Pace(false, 0);
 		if (s_setting_up.exchange(false))
 		{
 			SPU2::SetOutputMuted(false);
@@ -503,6 +646,18 @@ namespace PotatoMode
 				{
 					s_frames0 = g_drop_frames.load();
 					s_dropped0 = g_drop_dropped.load();
+				}
+				if (s_first || s_ask)
+				{
+					if (s_frame == kWarm)
+						s_clock.programs0 = g_vu1_programs;
+					if (s_first && (s_frame == kWarm || s_frame == kWarm + kTimed / 2))
+						s_clock.Look(s_frame == kWarm ? 0 : 1);
+					if (s_first && s_frame == kWarm + kTimed)
+					{
+						s_clock.programs = g_vu1_programs - s_clock.programs0;
+						s_clock.Learn();
+					}
 				}
 				if (s_frame++ == kWarm + kTimed)
 					Next(Holds());
