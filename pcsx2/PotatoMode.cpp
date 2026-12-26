@@ -76,6 +76,7 @@ namespace PotatoMode
 		};
 
 		bool s_enabled = false;
+		std::atomic<bool> s_on{false}; // s_enabled for the other threads
 		bool s_wanted = false, s_forced = false;
 		std::atomic<bool> s_setting_up{false};
 		bool s_boot = true; // no vsync of this game yet: what was chosen for it before is used, there is nothing to measure
@@ -416,6 +417,11 @@ namespace PotatoMode
 		}
 	} // namespace
 
+	bool IsOn()
+	{
+		return s_on.load(std::memory_order_relaxed);
+	}
+
 	bool IsSettingUp()
 	{
 		return s_setting_up.load(std::memory_order_relaxed);
@@ -429,6 +435,7 @@ namespace PotatoMode
 	static void SetEnabled(bool enabled)
 	{
 		s_enabled = enabled;
+		s_on.store(enabled, std::memory_order_relaxed);
 		if (enabled)
 		{
 			s_phase = Phase::Start;

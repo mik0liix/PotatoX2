@@ -9,7 +9,7 @@
 // on all of them. The player is put back where they were. While the game then runs, a frame that comes late is not drawn,
 // and a place that is still slow is remembered for the next setup.
 //
-// Everything here is the CPU thread's, but for IsSettingUp().
+// Everything here is the CPU thread's, but for IsOn() and IsSettingUp().
 
 #pragma once
 
@@ -17,6 +17,9 @@ namespace PotatoMode
 {
 	/// Bench: on whatever the setting (EmuCore/PotatoMode) says. The setup starts at the next vsync.
 	void Force(bool on);
+
+	/// Any thread.
+	bool IsOn();
 
 	/// While the moments are played over: the player's presses are not for the game. Any thread.
 	bool IsSettingUp();

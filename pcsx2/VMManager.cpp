@@ -5617,6 +5617,7 @@ static struct
 	u64 own = 0; // one fast core: the owner's alone in mode 1
 	int mode = 0;
 	int owner = -1;
+	bool both = false; // Potato mode: the EE and VU1 both keep to the fast tier, the judge rests
 	IopThread::PrimeArbiter arbiter;
 	// The result judge (UpdateNarrowTierLocked): a trial of two owners, A B B A, or a hold.
 	bool trial = false;
@@ -5679,7 +5680,7 @@ static void ApplyNarrowOwnerLocked(int owner)
 	const auto mask_for = [&](int who) -> u64 {
 		if (front != 0 && who == IopThread::kPrimeGSFront)
 			return s_narrow.all & ~s_narrow.fast;
-		if (front == 2)
+		if (front == 2 || (s_narrow.both && who != IopThread::kPrimeGSFront))
 			return s_narrow.fast;
 		if (s_narrow.mode == 1)
 			return who == owner ? s_narrow.own : (s_narrow.all & ~s_narrow.own);
@@ -5691,7 +5692,7 @@ static void ApplyNarrowOwnerLocked(int owner)
 	MTGS::GetThreadHandle().SetAffinity(mask_for(IopThread::kPrimeGSFront));
 	s_narrow.owner = owner;
 	static const char* const names[] = {"EE", "VU1", "GS front", "GS back"};
-	INFO_LOG("Narrow fast tier: {} owns 0x{:x}", owner >= 0 && owner < 4 ? names[owner] : "?",
+	INFO_LOG("Narrow fast tier: {} owns 0x{:x}", s_narrow.both ? "EE and VU1" : owner >= 0 && owner < 4 ? names[owner] : "?",
 		s_narrow.mode == 1 ? s_narrow.own : s_narrow.fast);
 }
 
@@ -5820,11 +5821,62 @@ static void EndNarrowTrialLocked(const std::string& serial)
 		SaveNarrowOwner(serial, leader);
 }
 
+// Whether both threads still have a fast core each: a phone may switch cores off while the game runs (heat, battery).
+// debug.armsx2.online: a hex mask in place of the kernel's list, to try that without switching one off.
+static bool TwoFastCoresOnline()
+{
+	u64 online = 0;
+	char value[PROP_VALUE_MAX] = {};
+	if (__system_property_get("debug.armsx2.online", value) > 0)
+	{
+		online = std::strtoull(value, nullptr, 16);
+	}
+	else
+	{
+		const std::optional<std::string> list = FileSystem::ReadFileToString("/sys/devices/system/cpu/online"); // "0-5,7"
+		if (!list.has_value())
+			return true; // not readable here: as at the start of the game
+		for (const char* s = list->c_str(); *s >= '0' && *s <= '9';)
+		{
+			char* end;
+			const unsigned long first = std::strtoul(s, &end, 10);
+			const unsigned long last = (*end == '-') ? std::strtoul(end + 1, &end, 10) : first;
+			for (unsigned long i = first; i <= last && i < 64; i++)
+				online |= u64{1} << i;
+			s = (*end == ',') ? end + 1 : end;
+		}
+	}
+	return std::popcount(s_narrow.fast & online) >= 2;
+}
+
 static void UpdateNarrowTierLocked(const IopThread::PrimeLoad& load, const std::string& serial)
 {
 	// The GS back thread stays on the slow tier (its own placement); only the EE, VU1 and GS front contend.
 	IopThread::PrimeLoad heavy = load;
 	heavy.present[IopThread::kPrimeGSBack] = false;
+	// Potato mode places by force: VU1 has time to spare there (it skips the late frames), and either of the two costs the
+	// frame its time on a slow core. The judge neither tries nor records anything meanwhile: its trials would mix with
+	// the mode's own, and what it knows of the game is about the normal mode. RG405M held to 1.23 GHz, GoW2, 10 runs each:
+	// VU1 alone confined 16.95 ms, the EE alone 17.25, both 16.56 (+- 0.07), slowest quarter second 82 / 81 / 88% speed.
+	// Without two fast cores left there is nothing to force: the judge manages, as it does on a phone that never had them.
+	if (PotatoMode::IsOn() && s_narrow.mode == 2 && heavy.present[IopThread::kPrimeVU] && TwoFastCoresOnline())
+	{
+		if (!s_narrow.both)
+		{
+			s_narrow.both = true;
+			s_narrow.trial = false;
+			ApplyNarrowOwnerLocked(IopThread::kPrimeEE);
+		}
+		return;
+	}
+	if (s_narrow.both)
+	{
+		s_narrow.both = false;
+		s_vm_thread_handle.SetAffinity(0);
+		vu1Thread.GetThreadHandle().SetAffinity(0);
+		s_narrow.owner = -1; // starts over as for a new game, from what was decided before
+	}
+
 	// debug.armsx2.narrowowner: 0/1/2 a fixed owner (EE, VU1, GS front), b the busiest (the arbiter), for measuring.
 	static const int fixed = [] {
 		char value[PROP_VALUE_MAX] = {};
@@ -5912,7 +5964,7 @@ static void UpdateNarrowTierLocked(const IopThread::PrimeLoad& load, const std::
 int VMManager::Internal::GetNarrowTierOwner()
 {
 	std::unique_lock lock(s_prime_mutex);
-	return s_narrow.fast ? s_narrow.owner : -2;
+	return !s_narrow.fast ? -2 : s_narrow.both ? 8 : s_narrow.owner; // 8: the EE and VU1 both
 }
 #else
 static void BeginNarrowTierLocked(u64) {}
