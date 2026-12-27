@@ -127,6 +127,7 @@ set(pcsx2Sources
 	Pcsx2Config.cpp
 	PerformanceMetrics.cpp
 	PotatoMode.cpp
+	SkipWork.cpp
 	PerGameOverrides.cpp
 	PrecompiledHeader.cpp
 	R3000A.cpp
@@ -242,6 +243,7 @@ set(pcsx2Headers
 	Patch.h
 	PerformanceMetrics.h
 	PotatoMode.h
+	SkipWork.h
 	PerGameOverrides.h
 	PrecompiledHeader.h
 	R3000A.h

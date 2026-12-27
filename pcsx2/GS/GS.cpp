@@ -3,6 +3,7 @@
 
 #if defined(__ANDROID__)
 #include "GS/GSLittleStage.h"
+#include <bitset>
 #include <sys/system_properties.h>
 #endif
 #include "Config.h"
@@ -786,10 +787,11 @@ static std::atomic<u32> s_manual_frameskip{0};
 // and leaves the decision here for the same vsync of the thread that draws; VU1 gets it with each program.
 std::atomic<int> g_drop_level{0};
 std::atomic<u32> g_drop_sent{0};
-std::atomic<u8> g_drop_bits[64]{}; // by vsync: 1 the work after it is dropped, 2 what it shows was
+std::atomic<u8> g_drop_bits[64]{}; // by vsync: 1 the work after it is dropped
 u32 g_drop_read = 0;
 u32 g_drop_parsed = 0; // as g_drop_read, for the thread that reads the packets: it may be ahead of the one that draws
 bool g_drop_now = false;
+std::bitset<512> g_drop_stale; // by FBP: what was last to be drawn there was dropped
 void GSSetManualFrameSkip(u32 frames)
 {
 	s_manual_frameskip.store(frames, std::memory_order_relaxed);

@@ -14,14 +14,6 @@
 #include "DebugTools/Breakpoints.h"
 
 #include <atomic>
-#include <algorithm>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include "fmt/format.h"
-#include <string>
-#include <unordered_map>
-#include <vector>
 #include "common/FastJmp.h"
 
 #include <float.h>
@@ -40,246 +32,6 @@ static R5900::Issue::State s_issue;
 
 // Eighths of a cycle per model cycle: one cycle, two with dual issue off
 // (Config.DIE clear), as every charge has been.
-extern u32 g_vu1_programs; // MTVU.cpp
-extern std::atomic<int> g_drop_level; // GS.cpp
-bool g_split_skip = false; // MTGS.cpp
-#ifdef __ANDROID__
-#include <sys/system_properties.h>
-#endif
-#include <chrono>
-namespace SplitLab
-{
-	// A TRIAL, off unless debug.armsx2.split is set, for Dragon Ball Z Sparking! Meteor (SLPS-25815) only: on a dropped frame the
-	// game does not do the work of drawing it either. It patches the game's code in memory, so no savestate should be written
-	// while it is on. Also the runner's tools it was found with: who calls whom in the game and what each costs.
-	struct Frame { u32 func, ret, sp; u64 start, child; };
-	struct Stack { u32 sp; u64 n; std::vector<Frame> f; };
-	struct Fn { u64 calls, incl, self; };
-	static std::vector<Stack> s_stacks;
-	static size_t s_cur = 0;
-	static std::unordered_map<u32, Fn> s_fn;
-	static std::unordered_map<u64, Fn> s_edge;
-	static std::string s_path;
-	static int s_from = 0, s_to = 0, s_vsync = 0;
-	static bool s_on = false;
-
-	static Stack& Pick(u32 sp)
-	{
-		for (size_t i = 0; i < s_stacks.size(); i++)
-			if (std::abs(static_cast<s32>(s_stacks[i].sp - sp)) < 0x4000)
-			{
-				s_cur = i;
-				s_stacks[i].sp = sp;
-				return s_stacks[i];
-			}
-		s_stacks.push_back({sp, 0, {}});
-		s_cur = s_stacks.size() - 1;
-		return s_stacks.back();
-	}
-	void Call(u32 func, u32 ret, u32 sp)
-	{
-		Stack& s = Pick(sp);
-		if (s.f.size() > 400)
-			s.f.clear();
-		s.f.push_back({func, ret, sp, s.n, 0});
-	}
-	void Return(u32 to, u32 sp)
-	{
-		Stack& s = Pick(sp);
-		size_t i = s.f.size();
-		while (i > 0 && !(s.f[i - 1].ret == to && s.f[i - 1].sp == sp))
-			i--;
-		if (i == 0)
-			return;
-		while (s.f.size() >= i)
-		{
-			const Frame x = s.f.back();
-			s.f.pop_back();
-			const u64 incl = s.n - x.start;
-			Fn& fn = s_fn[x.func];
-			fn.calls++;
-			fn.self += incl - std::min(incl, x.child);
-			if (std::none_of(s.f.begin(), s.f.end(), [&](const Frame& y) { return y.func == x.func; }))
-				fn.incl += incl;
-			Fn& e = s_edge[(static_cast<u64>(s.f.empty() ? 0 : s.f.back().func) << 32) | x.func];
-			e.calls++;
-			e.incl += incl;
-			if (!s.f.empty())
-				s.f.back().child += incl;
-		}
-	}
-	// EERUNNER_SKIP=<function hex>:<mask>[,...]: every call of it goes through a stub in memory the game does not use; the stub
-	// counts and returns at once while (count & mask) != 0. EERUNNER_RAM=<path>:<vsync>: the EE's memory at that vsync.
-	static constexpr u32 kStub = 0x000FE000, kFlag = 0x000FC03C;
-	static void Skips()
-	{
-		if (s_vsync == 2 && std::getenv("EERUNNER_DROP"))
-			g_drop_level.store(std::atoi(std::getenv("EERUNNER_DROP")));
-		if (s_vsync == 2)
-		{
-			const char* e = std::getenv("EERUNNER_SKIP");
-			u32 at = kStub;
-			while (e && *e)
-			{
-				u32 func = 0, mask = 1;
-				if (std::sscanf(e, "%x:%u", &func, &mask) < 1)
-					break;
-				const u32 count = at - 0x2000 + 0x3c; // on a page without code: a write beside the stub has it compiled again each time
-				u32* const w = reinterpret_cast<u32*>(eeMem->Main + at);
-				const u32 code[] = {0x3c180000 | ((count + 0x8000) >> 16), 0x8f190000 | (count & 0xffff), 0x27390001, 0xaf190000 | (count & 0xffff),
-					0x33390000 | mask, 0x17200003, 0, 0x08000000 | (func >> 2), 0, 0x03e00008, 0x00001025};
-				// (the branch goes to jr ra; its slot clears v0)
-				u32 c2[12];
-				std::copy(std::begin(code), std::end(code), c2);
-				std::copy(c2, c2 + 11, w);
-				*reinterpret_cast<u32*>(eeMem->Main + count) = std::getenv("EERUNNER_PHASE") ? std::atoi(std::getenv("EERUNNER_PHASE")) : 0;
-				Cpu->Clear(at, 16);
-				int sites = 0;
-				u32* const ram = reinterpret_cast<u32*>(eeMem->Main);
-				for (u32 a = 0x100000; a < 0x400000; a += 4)
-				{
-					if (ram[a / 4] == (0x0c000000 | (func >> 2)))
-					{
-						ram[a / 4] = 0x0c000000 | (at >> 2);
-						Cpu->Clear(a, 1);
-						sites++;
-					}
-				}
-				Console.WriteLn(fmt::format("SPLITLAB skip {:x} mask {} sites {}", func, mask, sites));
-				at += 0x40;
-				e = std::strchr(e, ',');
-				if (e)
-					e++;
-			}
-		}
-		if (const char* e = std::getenv("EERUNNER_RAM"))
-		{
-			char path[256] = {};
-			int v = 0;
-			if (std::sscanf(e, "%255[^:]:%d", path, &v) == 2 && v == s_vsync)
-				if (std::FILE* o = std::fopen(path, "wb"))
-				{
-					std::fwrite(eeMem->Main, 1, 0x2000000, o);
-					std::fclose(o);
-				}
-		}
-		static u32 programs = 0;
-		static const bool say = std::getenv("EERUNNER_SAY") != nullptr;
-		if (say)
-		{
-			u64 n = 0;
-			for (const Stack& s : s_stacks)
-				n += s.n;
-			Console.WriteLn(fmt::format("SPLITLAB vsync {} vu1 {} ee {} count {}", s_vsync, g_vu1_programs - programs, n, *reinterpret_cast<u32*>(eeMem->Main + kStub - 0x2000 + 0x3c)));
-		}
-		programs = g_vu1_programs;
-	}
-
-	// In the app, live: debug.armsx2.split 0 plain, 1 every other frame dropped, 2 and the game does not prepare it, 9 the three in turn.
-	// The stubs ask a word that MTGS.cpp's DecideDrop writes.
-	static void Live()
-	{
-#ifdef __ANDROID__
-		static int mode = -1, shown = 0;
-		static u32 n = 0, first_site = 0, drops = 0;
-		static auto t0 = std::chrono::steady_clock::now();
-		static const u32 funcs[] = {0x115950, 0x12ccc8, 0x115de0, 0x102708, 0x10ff40, 0x258eb8};
-		if ((n++ % 30) == 0)
-		{
-			char v[92] = {};
-			mode = __system_property_get("debug.armsx2.split", v) > 0 ? std::atoi(v) : -1;
-		}
-		if (mode < 0)
-			return;
-		u32* const ram = reinterpret_cast<u32*>(eeMem->Main);
-		if ((n % 30) == 1 && (first_site == 0 || ram[first_site / 4] == (0x0c000000 | (funcs[0] >> 2))))
-		{
-			int sites = 0;
-			for (size_t i = 0; i < std::size(funcs); i++)
-			{
-				const u32 at = kStub + static_cast<u32>(i) * 0x40;
-				// lui t8; lw t9; bnez t9 -> jr ra; j func; jr ra with v0 = 0
-				const u32 flag = kFlag;
-				const u32 code[] = {0x3c180000 | ((flag + 0x8000) >> 16), 0x8f190000 | (flag & 0xffff), 0x17200003, 0, 0x08000000 | (funcs[i] >> 2), 0, 0x03e00008, 0x00001025};
-				for (u32 a = 0x100000; a < 0x400000; a += 4)
-					if (ram[a / 4] == (0x0c000000 | (funcs[i] >> 2)))
-					{
-						if (sites == 0)
-							std::copy(std::begin(code), std::end(code), ram + at / 4);
-						if (i == 0 && sites == 0)
-							first_site = a;
-						ram[a / 4] = 0x0c000000 | (at >> 2);
-						Cpu->Clear(a, 1);
-						sites++;
-					}
-				std::copy(std::begin(code), std::end(code), ram + at / 4);
-				Cpu->Clear(at, 8);
-			}
-			Console.WriteLn(fmt::format("SPLIT sites {} first {:x}", sites, first_site));
-		}
-		if ((n % 420) == 0)
-		{
-			const auto t = std::chrono::steady_clock::now();
-			const double s = std::chrono::duration<double>(t - t0).count();
-			t0 = t;
-			Console.WriteLn(fmt::format("SPLIT mode {} speed {:.1f}% programs {}", shown, 42000.0 / s / 59.94, g_vu1_programs - drops));
-			drops = g_vu1_programs;
-			shown = mode >= 10 ? mode - 10 : mode >= 8 ? (shown + 1) % 3 : mode; // 8: in turn and without the speed limit; 10-12: one, without
-			if (mode == 8 || mode >= 10)
-				VMManager::SetLimiterMode(LimiterModeType::Unlimited);
-			g_drop_level.store(shown > 0 ? 2 : 0);
-			g_split_skip = shown == 2 && first_site != 0;
-		}
-#endif
-	}
-
-	void OnVSync()
-	{
-		Live();
-		if (s_vsync == 0)
-		{
-			if (const char* e = std::getenv("EERUNNER_PROF"))
-			{
-				char path[256] = {};
-				if (std::sscanf(e, "%255[^:]:%d:%d", path, &s_from, &s_to) == 3)
-					s_path = path;
-			}
-		}
-		s_vsync++;
-		Skips();
-		if (s_path.empty())
-			return;
-		if (s_vsync == s_from)
-		{
-			s_on = true;
-			s_fn.clear();
-			s_edge.clear();
-			for (Stack& s : s_stacks)
-				s.n = 0, s.f.clear();
-		}
-		if (s_vsync == s_to)
-		{
-			s_on = false;
-			if (std::FILE* o = std::fopen(s_path.c_str(), "w"))
-			{
-				u64 all = 0;
-				for (const Stack& s : s_stacks)
-				{
-					all += s.n;
-					std::fprintf(o, "S %x %llu\n", s.sp, static_cast<unsigned long long>(s.n));
-				}
-				std::fprintf(o, "A %llu %d\n", static_cast<unsigned long long>(all), s_to - s_from);
-				for (const auto& [k, v] : s_fn)
-					std::fprintf(o, "F %x %llu %llu %llu\n", k, static_cast<unsigned long long>(v.calls), static_cast<unsigned long long>(v.incl), static_cast<unsigned long long>(v.self));
-				for (const auto& [k, v] : s_edge)
-					std::fprintf(o, "E %x %x %llu %llu\n", static_cast<u32>(k >> 32), static_cast<u32>(k), static_cast<unsigned long long>(v.calls), static_cast<unsigned long long>(v.incl));
-				std::fclose(o);
-				Console.WriteLn("SPLITLAB profile written");
-			}
-		}
-	}
-} // namespace SplitLab
-
 static __fi u32 intIssueEighths()
 {
 	return 8 * (2 - ((cpuRegs.CP0.n.Config >> 18) & 0x1));
@@ -287,10 +39,7 @@ static __fi u32 intIssueEighths()
 
 static __fi void intIssueStep(u32 pc, u32 code)
 {
-	const u32 cost = R5900::Issue::Step(s_issue, pc, code);
-	if (SplitLab::s_on && !SplitLab::s_stacks.empty())
-		SplitLab::s_stacks[SplitLab::s_cur].n += cost;
-	cpuBlockCycles += cost * intIssueEighths();
+	cpuBlockCycles += R5900::Issue::Step(s_issue, pc, code) * intIssueEighths();
 }
 
 static void intIssueEndPath(R5900::Issue::Exit exit)
@@ -707,10 +456,7 @@ void JAL()
 			GoemonUnloadTlb(cpuRegs.GPR.n.a0.UL[0]);
 	}
 	_SetLink(31);
-	const u32 lab_target = _JumpTarget_;
 	doBranch(_JumpTarget_);
-	if (SplitLab::s_on)
-		SplitLab::Call(lab_target, cpuRegs.GPR.n.ra.UL[0], cpuRegs.GPR.n.sp.UL[0]);
 }
 
 /*********************************************************
@@ -921,11 +667,7 @@ void JR()
 		if (add == 0x33ad48 || add == 0x35060c)
 			GoemonPreloadTlb();
 	}
-	const u32 lab_to = cpuRegs.GPR.r[_Rs_].UL[0];
-	const bool lab_ret = _Rs_ == 31;
-	doBranch(lab_to);
-	if (SplitLab::s_on && lab_ret)
-		SplitLab::Return(lab_to, cpuRegs.GPR.n.sp.UL[0]);
+	doBranch(cpuRegs.GPR.r[_Rs_].UL[0]);
 }
 
 void JALR()
@@ -935,8 +677,6 @@ void JALR()
 	if (_Rd_)  _SetLink(_Rd_);
 
 	doBranch(temp);
-	if (SplitLab::s_on)
-		SplitLab::Call(temp, cpuRegs.GPR.n.ra.UL[0], cpuRegs.GPR.n.sp.UL[0]);
 }
 
 } } }		// end namespace R5900::Interpreter::OpcodeImpl

@@ -38,7 +38,7 @@
 #include "Patch.h"
 #include "PerformanceMetrics.h"
 #include "PotatoMode.h"
-namespace SplitLab { void OnVSync(); } // Interpreter.cpp
+#include "SkipWork.h"
 #include "PerGameOverrides.h"
 #include "R3000A.h"
 #include "R5900.h"
@@ -4213,7 +4213,7 @@ void VMManager::Internal::PollInputOnCPUThread()
 	}
 #endif
 	PotatoMode::OnVSync();
-	SplitLab::OnVSync();
+	SkipWork::OnVSync();
 	InputManager::PollSources();
 	Autosave::OnPollInput();
 

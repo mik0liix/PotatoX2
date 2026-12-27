@@ -5,6 +5,7 @@
 #include "GS.h"
 #include "Gif_Unit.h"
 #include "MTGS.h"
+#include "SkipWork.h"
 #include "MTVU.h"
 #include "Host.h"
 #include "IconsFontAwesome.h"
@@ -319,12 +320,11 @@ std::atomic<u32> g_drop_frames{0}, g_drop_dropped{0}; // the game's frames, and 
 extern float g_limiter_late; // VMManager.cpp: frames behind the limiter at the last vsync start (less than 0: ahead)
 bool g_drop_vu = false; // EE thread: VU1 programs started now belong to a dropped frame
 
-extern bool g_split_skip; // Interpreter.cpp, SplitLab
 static void DecideDrop()
 {
 	static u64 shown[2];
 	static u32 still = 0, held = 0;
-	static bool work = false, shows = false;
+	static bool work = false;
 	const int level = g_drop_level.load(std::memory_order_relaxed);
 	const u64 now[2] = {*reinterpret_cast<u64*>(PS2MEM_GS + 0x70), *reinterpret_cast<u64*>(PS2MEM_GS + 0x90)};
 	const bool flip = now[0] != shown[0] || now[1] != shown[1];
@@ -337,20 +337,23 @@ static void DecideDrop()
 	held = on_its_way ? held + 1 : 0;
 	if ((flip || still > 8) && !on_its_way)
 	{
-		shows = work;
 		// Never two in a row; level 3 only when the game is behind its time.
-		work = level > 0 && !work && (level < 3 || g_limiter_late > 0.0f);
+		if (SkipWork::IsOn())
+		{
+			// The game leaves out its own share too, a picture ahead. That gives so much back that it begins before it is late.
+			work = SkipWork::WasLeftOut();
+			SkipWork::LeaveOutNext(level > 0 && !work && (level < 3 || g_limiter_late > -0.15f));
+		}
+		else
+		{
+			work = level > 0 && !work && (level < 3 || g_limiter_late > 0.0f);
+		}
 		g_drop_frames.fetch_add(1, std::memory_order_relaxed);
 		g_drop_dropped.fetch_add(work, std::memory_order_relaxed);
 	}
 	g_drop_vu = work && level > 1;
-	// The trial's stubs in the game's memory ask this word whether the frame is a dropped one.
-	static bool split_was = false;
-	if (g_split_skip || split_was)
-		*reinterpret_cast<u32*>(eeMem->Main + 0xFC03C) = g_split_skip && work;
-	split_was = g_split_skip;
 	const u32 n = g_drop_sent.load(std::memory_order_relaxed);
-	g_drop_bits[n & 63].store((work ? 1 : 0) | (shows ? 2 : 0), std::memory_order_relaxed);
+	g_drop_bits[n & 63].store(work ? 1 : 0, std::memory_order_relaxed);
 	g_drop_sent.store(n + 1, std::memory_order_release);
 }
 

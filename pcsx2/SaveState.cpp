@@ -26,6 +26,7 @@
 #include "SIO/Sio2.h"
 #include "SPU2/spu2.h"
 #include "SaveState.h"
+#include "SkipWork.h"
 #include "DEV9/ACJV.h"
 #include "DEV9/ACRAM.h"
 #include "DEV9/ACSRAM.h"
@@ -896,6 +897,7 @@ static const std::unique_ptr<BaseSavestateEntry> SavestateEntries[] = {
 
 std::unique_ptr<ArchiveEntryList> SaveState_DownloadState(Error* error)
 {
+	const SkipWork::Original original;
 	std::unique_ptr<ArchiveEntryList> destlist = std::make_unique<ArchiveEntryList>();
 	destlist->GetBuffer().resize(1024 * 1024 * 64);
 

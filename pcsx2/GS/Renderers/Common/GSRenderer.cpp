@@ -24,6 +24,7 @@
 #include "PerformanceMetrics.h"
 #include "common/WaitMap.h"
 
+#include <bitset>
 #include <cstdlib>
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
@@ -1173,10 +1174,29 @@ void GSPsMapVSync(); // GSDeviceVK.cpp, measurement map (DEBUG_ARMSX2_PSMAP)
 extern bool g_drop_now;
 extern u32 g_drop_read;
 extern std::atomic<u8> g_drop_bits[64];
+extern std::bitset<512> g_drop_stale; // GS.cpp
+
+// Potato mode: what the display reads was left without its last picture. Not a matter of counting frames: a game may turn its
+// buffers first and draw afterwards (Dragon Ball Z Sparking! Meteor), and is then a frame further from the screen.
+static bool ShowsStale(const GSPrivRegSet& regs)
+{
+	static u32 s_held = 0;
+	const u32 page1 = regs.DISP[0].DISPFB.FBP, page2 = regs.DISP[1].DISPFB.FBP;
+	if (!(regs.PMODE.EN1 && g_drop_stale[page1]) && !(regs.PMODE.EN2 && g_drop_stale[page2]))
+	{
+		s_held = 0;
+		return false;
+	}
+	if (++s_held <= 6)
+		return true;
+	// Not for ever: the game may fill the buffer without drawing (a film).
+	g_drop_stale[page1] = g_drop_stale[page2] = false;
+	return false;
+}
+
 void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 {
-	const u8 drop = g_drop_bits[g_drop_read++ & 63].load(std::memory_order_relaxed);
-	g_drop_now = drop & 1;
+	g_drop_now = g_drop_bits[g_drop_read++ & 63].load(std::memory_order_relaxed) & 1;
 	GSPsMapVSync();
 	{
 		static const int on = [] { const char* e = std::getenv("DEBUG_ARMSX2_SWBMAP"); return e && e[0] == '1'; }();
@@ -1263,7 +1283,7 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 		{
 			m_manual_frameskip_phase = 0;
 		}
-		if (drop & 2)
+		if (ShowsStale(*m_regs))
 			skip_frame = true;
 	}
 	if (!skip_frame)

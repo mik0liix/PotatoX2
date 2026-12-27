@@ -17,6 +17,7 @@
 #include "GS/Renderers/Common/GSFastStencilShadow.h"
 #include "GS/Renderers/Common/GSMeasurementOverrides.h"
 #if defined(__ANDROID__)
+#include <bitset>
 #include <sys/system_properties.h>
 #endif
 #include "GS/Renderers/Common/GSNativeTexelGridPolicy.h"
@@ -283,6 +284,7 @@ void GSRendererHW::UpdateSettings(const Pcsx2Config::GSOptions& old_config)
 }
 
 extern bool g_drop_now;
+extern std::bitset<512> g_drop_stale; // GS.cpp
 void GSRendererHW::VSync(u32 field, bool registers_written, bool idle_frame)
 {
 	{
@@ -4508,6 +4510,7 @@ void GSRendererHW::Draw()
 		}
 	}
 
+	g_drop_stale[m_cached_ctx.FRAME.FBP & 511] = g_drop_now;
 	if (IsBadFrame() || g_drop_now)
 	{
 		GL_INS("HW: Warning skipping a draw call (%lld)", s_n);
