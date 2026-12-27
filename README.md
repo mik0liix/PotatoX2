@@ -1,41 +1,38 @@
-# ARMSX2 — Native ARM64 JIT Fork of PCSX2
-[![All Platforms](https://img.shields.io/github/actions/workflow/status/ARMSX2/ARMSX2/build-all.yml?branch=master&label=All%20Platforms)](https://github.com/ARMSX2/ARMSX2/actions/workflows/build-all.yml)
+# PotatoX2 🥔
 
-ARMSX2 is a free and open-source PlayStation 2 (PS2) emulator based on PCSX2. Its purpose is to emulate the PS2's hardware, using a combination of MIPS CPU [Interpreters](<https://en.wikipedia.org/wiki/Interpreter_(computing)>), [Recompilers](https://en.wikipedia.org/wiki/Dynamic_recompilation) and a [Virtual Machine](https://en.wikipedia.org/wiki/Virtual_machine) which manages hardware states and PS2 system memory. This allows you to play PS2 games on your phone, PC, or gaming handheld, with many additional features and benefits.
+A PlayStation 2 emulator for weak Android devices, built on [ARMSX2](https://github.com/ARMSX2/ARMSX2) and [PCSX2](https://pcsx2.net). Most of the code is theirs, and none of this would exist without them. Thank you!
 
-## Thank You
+**We do not promise 60. We make the old slipper cope.**
 
-The ARMSX2 team is eternally indebted to the [PCSX2 project](https://pcsx2.net) it is based on. We are so fortunate to build on their 20 years of hardcore development.
+## What is different from ARMSX2
 
-## About This Fork
+- A month of work on speed, more than 180 changes: the emulator's threads are spread over the small cores as well, the cores of the device are measured and shared out by the emulator itself, and the graphics, VU1 and sound do less work for the same picture.
+- **Potato mode**, off by default, for devices that cannot cope: fewer frames, fewer sparks, sometimes a slightly softer picture, but the game does not run in slow motion. Turn it on in a heavy fight: it tries the settings out on that very place and keeps the mildest that hold.
+- **Filler pictures**, for Potato mode: the camera's movement is filled in between the game's own frames.
 
-<img width="1920" height="1080" alt="ARMSX2" src="https://github.com/user-attachments/assets/c4170730-9fc0-4e75-9c66-bb605397a6b2" />
+If your game runs well as it is, leave Potato mode off.
 
-▶️ Watch: [PS2 Emulation on Android Has LEVELED UP](https://www.youtube.com/watch?v=noFBhUGmSYU) (Retro Game Corps)
+## Measured
 
-The upstream PCSX2 project ships an ARM64 *interpreter* build for ARM, but its high-performance **JIT recompilers** (EE, IOP, VU0, VU1, and vtlb fast memory) are x86-64 only. 
+God of War II on an Anbernic RG405M (Unisoc T618), the same fight, with the device held down on purpose (small cores at a third of their clock, GPU at its lowest):
 
-**This fork exists to close that gap.** The goal is to preserve the correctness features of 20 years of PCSX2 development, while generating the fastest native ARM performance possible.
+| | Speed, of 60 | The game's own frames |
+|---|---|---|
+| Potato mode off | 24 | 24 |
+| Potato mode on | about 60 | 24-39 |
 
-**Current status:**
-- ✅ EE, VU (COP2, mVU, VU1), IOP jits fully complete with extensive unit test framework
-- ✅ Enhanced interpreter with no known accuracy divergence tested against real ps2 hardware
-- ✅ hardware-accurate floating point emulation in jit
-- ✅ hardware-accurate software renderer
-- ✅ Custom Adreno and Mali drivers with corresponding renderer backend
+Tested in play: God of War II and Dragon Ball Z Sparking! Meteor. Other games: please try them and tell us.
 
-### Why LLMs / AI Were Used
+## Problems
 
-Our development team has seasoned developers with previous compiler experience, credits on shipped PS2 games, and contributions to many emulators for other platforms.
-However, we still use AI for development. Our goal is to produce the best emulator we can *by any means*. We are sensitive to the political issues surrounding AI, and we do not want our usage to be considered as a blanket endorsement of the technology.
-Still, we're just too passionate about making a good emulator to not use every tool at our disposal, even if it makes us look worse in the eyes of some. This isn't about us, it's about the emulator.
+Please report them **here**, not to ARMSX2: the game, the device, what happened, and the newest `ARMSX2_perf_...` file from `Documents/ARMSX2` if there is one. The crash report window inside this version still sends to ARMSX2's side; please do not use it for PotatoX2.
 
-## System Requirements
-
-ARMSX2 targets ARM64 across desktop (macOS, Windows, Linux) and mobile (Android, iOS/iPadOS), all from the single shared core. See [System Requirements](https://armsx2.net/docs/system-requirements) for details, and the [ARMSX2 docs](https://armsx2.net/docs/) for setup guides.
-
-Please note that a BIOS dump from a legitimately-owned PS2 console is required to use the emulator. See [Dumping your BIOS](https://armsx2.net/docs/dumping-bios) and [Importing your BIOS](https://armsx2.net/docs/importing-bios).
+You need your own PS2 BIOS and your own games. Do not ask for them here.
 
 ## Building
 
-Check out our [github actions](https://github.com/ARMSX2/ARMSX2/actions/workflows/build-all.yml) for the latest build recipe
+As ARMSX2: see [its README](README-ARMSX2.md). The Android app is in `platforms/android` (`gradlew :app:assembleGithubRelease`).
+
+## Licence
+
+GPL-3.0, as PCSX2 and ARMSX2: see [COPYING.GPLv3](COPYING.GPLv3). The built-in Mali driver is a changed [malisx2](https://github.com/bmdhacks/malisx2) (MIT).
