@@ -686,7 +686,9 @@ namespace PotatoMode
 		if (on != s_enabled) [[unlikely]]
 			SetEnabled(on);
 		// In the trials too: what the fillers cost belongs to what the settings must hold.
-		const bool fillers = s_fillers_forced >= 0 ? s_fillers_forced != 0 : on && s_fillers && (s_phase == Phase::Trial || s_phase == Phase::Play);
+		// Only where the game makes fewer frames by itself. One that cannot keeps its even step, there is no gap to fill, and a
+		// filler breaks the rhythm: Dragon Ball Sparking Meteor, 30 a second, pictures standing 2 vsyncs 44% with, 71% without.
+		const bool fillers = s_fillers_forced >= 0 ? s_fillers_forced != 0 : on && s_fillers && s_paces && (s_phase == Phase::Trial || s_phase == Phase::Play);
 		if (fillers != (GSFiller::g_at.load(std::memory_order_relaxed) != 0)) [[unlikely]]
 			GSFiller::g_at.store(fillers, std::memory_order_relaxed);
 		if (!on) [[likely]]
