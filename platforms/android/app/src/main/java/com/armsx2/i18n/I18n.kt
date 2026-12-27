@@ -1554,7 +1554,6 @@ private val BASE_EN: Map<String, String> = mapOf(
     "core.potato.ready" to "Ready: picture {}%{}",
     "core.potato.fewer" to ", fewer frames when late",
     "core.potato.skipped" to ", late frames skipped",
-    "core.potato.tooSlow" to "This device cannot hold the game's full speed. The fastest settings are on.",
     "core.potato.hint" to "Potato mode: turn it off and on again in a heavy place to set it up for this game.",
     "core.potato.hardcore" to "Not available in hardcore mode.",
     "perf.potatoMode.label" to "Potato mode",

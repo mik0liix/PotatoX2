@@ -329,8 +329,8 @@ namespace PotatoMode
 			s_setting_up.store(false, std::memory_order_relaxed);
 			s_ring_n = 0;
 			Console.WriteLn(fmt::format("POTATO done: scale {} drop {} paces {} holds {} after {} trials on {} moments", level.scale, level.drop, s_paces, holds, s_try, s_moments.size()));
-			Say(holds ? fmt::format(TRANSLATE_FS("PotatoMode", "Ready: picture {}%{}"), static_cast<int>(level.scale * 100.0f), level.drop ? (s_paces ? TRANSLATE_STR("PotatoMode", ", fewer frames when late") : TRANSLATE_STR("PotatoMode", ", late frames skipped")) : "") :
-						TRANSLATE_STR("PotatoMode", "This device cannot hold the game's full speed. The fastest settings are on."),
+			// Whether the device is enough is not said: the mode promises its best, not a number.
+			Say(fmt::format(TRANSLATE_FS("PotatoMode", "Ready: picture {}%{}"), static_cast<int>(level.scale * 100.0f), level.drop ? (s_paces ? TRANSLATE_STR("PotatoMode", ", fewer frames when late") : TRANSLATE_STR("PotatoMode", ", late frames skipped")) : ""),
 				6.0f);
 			Tell(kSetupReady);
 		}
