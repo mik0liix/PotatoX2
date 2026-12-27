@@ -46,7 +46,18 @@ If your game runs well already, leave it off.
 
 **Filler pictures**, a switch under Potato mode, smooth the movement of the camera between the game's own frames. They do not draw a moving sword or enemy anew.
 
-## What we measured
+## Against ARMSX2
+
+The same fight in God of War II, the same Anbernic RG405M at its normal clocks, each run started equally cool, 22 December 2026. Pictures per second that reached the screen, **without** Potato mode, which did not exist yet:
+
+| | Three runs | Average |
+|---|---|---|
+| ARMSX2 3.0.1, the version we started from | 18.8 / 18.1 / 17.5 | **18.1** |
+| Ours of that day | 48.8 / 44.8 / 43.8 | **45.8** |
+
+About **2.5 times** as many. ARMSX2 ran with its default settings on the device's own Mali driver, ours with the built-in one, so a part of the gain is the driver. One game, one place, one device: elsewhere it will differ. Today's version has not been put through this comparison again.
+
+## What we measured in play
 
 God of War II, Anbernic RG405M (Unisoc T618, 2019), read from the emulator's own log during real play. **Speed** is how fast the game's time runs, 60 is full speed; **frames** are those the game itself made.
 
@@ -57,7 +68,7 @@ God of War II, Anbernic RG405M (Unisoc T618, 2019), read from the emulator's own
 | One big core and four small ones, clocks like an Amlogic S928X TV box | off | about 40 | about 40 |
 | the same place, the Colossus | on | **about 60** | about 31 |
 
-What these numbers are **not**: one person's play sessions, not a laboratory test; one game; not a comparison with ARMSX2, which we have not measured side by side. The last two rows imitate a TV box's processor. We have not run it on a real TV box.
+What these numbers are **not**: one person's play sessions, not a laboratory test; one game. The last two rows imitate a TV box's processor. We have not run it on a real TV box.
 
 ## What we do not know
 
