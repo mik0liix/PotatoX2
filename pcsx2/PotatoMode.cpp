@@ -90,6 +90,7 @@ namespace PotatoMode
 		bool s_fillers = false; // EmuCore/PotatoFiller
 		int s_fillers_forced = -1;
 		std::atomic<bool> s_setting_up{false};
+		bool s_known = false; // the settings for this game are chosen
 		bool s_boot = true; // no vsync of this game yet: what was chosen for it before is used, there is nothing to measure
 		Phase s_phase = Phase::Off;
 		Level s_level = {1.0f, false};
@@ -310,6 +311,7 @@ namespace PotatoMode
 		{
 			PlayWith(level);
 			SaveChoice(level);
+			s_known = true;
 			VMManager::SetLimiterMode(LimiterModeType::Nominal);
 			if (s_here)
 				GoTo(*s_here);
@@ -413,7 +415,7 @@ namespace PotatoMode
 			if (std::exchange(s_boot, false))
 			{
 				Level level = {1.0f, true};
-				const bool chosen = LoadChoice(level);
+				const bool chosen = s_known = LoadChoice(level);
 				Console.WriteLn(fmt::format("POTATO game starts, {} scale {} drop {} paces {}", chosen ? "chosen before:" : "nothing chosen yet:", level.scale, level.drop, s_paces));
 				if (!chosen)
 					Say(TRANSLATE_STR("PotatoMode", "Potato mode: turn it off and on again in a heavy place to set it up for this game."), 8.0f);
@@ -663,7 +665,10 @@ namespace PotatoMode
 					Next(Holds());
 				break;
 			case Phase::Play:
-				Watch();
+				// Keeping a slow place stops the game for 0.2-0.4 s, in the very fight that is slow. It only serves the choice, so
+				// it ends with it; a setup started again judges by the place it is started in.
+				if (!s_known)
+					Watch();
 				break;
 			case Phase::Off:
 				break;
