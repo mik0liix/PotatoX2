@@ -202,6 +202,7 @@ static JavaVM*    s_jvm              = nullptr;
 static jclass     s_NativeApp_class  = nullptr;  // GlobalRef
 static jmethodID  s_vmSetPaused_mid  = nullptr;
 static jmethodID  s_onPadRumble_mid  = nullptr;
+static jmethodID  s_onPotatoSetup_mid = nullptr;
 static jmethodID  s_playSound_mid    = nullptr;
 static jmethodID  s_onAutoTuneCommitted_mid = nullptr;
 static jmethodID  s_onAutoTuneDisplayScale_mid = nullptr;
@@ -452,6 +453,7 @@ Java_kr_co_iefriends_pcsx2_NativeApp_isEmulogOpen(JNIEnv *, jclass) {
 extern void (*g_android_before_game_settings_load)(const std::string& serial, const std::string& path);
 static void AndroidWriteStagedGameIni(const std::string& serial, const std::string& path);
 static void AndroidOnAutoTuneCommitted(const char* section, const char* key, std::string_view value);
+static void AndroidOnPotatoSetup(int what);
 static int AndroidDisplayScalerGet();
 static int AndroidDisplayScalerBaseShortSide();
 static void AndroidDisplayScalerSet(int value);
@@ -476,6 +478,7 @@ Java_kr_co_iefriends_pcsx2_NativeApp_initialize(JNIEnv *env, jclass clazz,
         env->DeleteLocalRef(local);
         s_vmSetPaused_mid = env->GetStaticMethodID(s_NativeApp_class, "vmSetPaused", "(Z)V");
         s_onPadRumble_mid = env->GetStaticMethodID(s_NativeApp_class, "onPadRumble", "(III)V");
+        s_onPotatoSetup_mid = env->GetStaticMethodID(s_NativeApp_class, "onPotatoSetup", "(I)V");
         s_playSound_mid   = env->GetStaticMethodID(s_NativeApp_class, "playSound", "(Ljava/lang/String;)V");
         s_onAutoTuneCommitted_mid = env->GetStaticMethodID(s_NativeApp_class, "onAutoTuneCommitted",
             "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V");
@@ -510,6 +513,7 @@ Java_kr_co_iefriends_pcsx2_NativeApp_initialize(JNIEnv *env, jclass clazz,
     std::string _szBiosFolder = GetJavaString(env, p_szbiosfolder);
     g_android_before_game_settings_load = &AndroidWriteStagedGameIni;
     AutoTune::g_on_committed = &AndroidOnAutoTuneCommitted;
+    PotatoMode::g_on_setup = &AndroidOnPotatoSetup;
     AutoTune::g_display_scaler = &s_android_display_scaler;
     EmuFolders::AppRoot = _szPath;
     EmuFolders::DataRoot = _szPath;
@@ -7390,6 +7394,27 @@ void Native::onPadRumble(int pad, int largeMotor, int smallMotor) {
                               static_cast<jint>(smallMotor));
 
     if (attached) s_jvm->DetachCurrentThread();
+}
+
+// Potato mode's setup: a trial begins, it is ready, or it was stopped (PotatoMode.h). The app shows the warrior meanwhile.
+static void AndroidOnPotatoSetup(int what)
+{
+    if (!s_jvm || !s_NativeApp_class || !s_onPotatoSetup_mid)
+        return;
+
+    JNIEnv* env = nullptr;
+    bool attached = false;
+    const int status = s_jvm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6);
+    if (status == JNI_EDETACHED) {
+        if (s_jvm->AttachCurrentThread(&env, nullptr) != JNI_OK)
+            return;
+        attached = true;
+    } else if (status != JNI_OK) {
+        return;
+    }
+    env->CallStaticVoidMethod(s_NativeApp_class, s_onPotatoSetup_mid, static_cast<jint>(what));
+    if (attached)
+        s_jvm->DetachCurrentThread();
 }
 
 // Auto-tune has moved one setting into this game's settings file. The app regenerates that file from its own

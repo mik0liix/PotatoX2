@@ -47,6 +47,8 @@ extern std::atomic<u32> g_every_particle; // MTVU.cpp
 
 namespace PotatoMode
 {
+	void (*g_on_setup)(int what) = nullptr;
+
 	namespace
 	{
 		struct Level
@@ -248,6 +250,12 @@ namespace PotatoMode
 			return ok;
 		}
 
+		void Tell(int what)
+		{
+			if (g_on_setup)
+				g_on_setup(what);
+		}
+
 		void Say(std::string text, float seconds)
 		{
 			Host::AddKeyedOSDMessage("PotatoMode", std::move(text), seconds);
@@ -304,6 +312,7 @@ namespace PotatoMode
 			s_frame = 0;
 			s_try++;
 			Say(fmt::format(TRANSLATE_FS("PotatoMode", "Setting up for this device... {}"), s_try), 10.0f);
+			Tell(s_try);
 			return GoTo(*s_moments[s_moment]);
 		}
 
@@ -323,6 +332,7 @@ namespace PotatoMode
 			Say(holds ? fmt::format(TRANSLATE_FS("PotatoMode", "Ready: picture {}%{}"), static_cast<int>(level.scale * 100.0f), level.drop ? (s_paces ? TRANSLATE_STR("PotatoMode", ", fewer frames when late") : TRANSLATE_STR("PotatoMode", ", late frames skipped")) : "") :
 						TRANSLATE_STR("PotatoMode", "This device cannot hold the game's full speed. The fastest settings are on."),
 				6.0f);
+			Tell(kSetupReady);
 		}
 
 		// The trial that ended, against the time a frame has.
@@ -572,6 +582,7 @@ namespace PotatoMode
 		Put({1.0f, false});
 		if (trial)
 		{
+			Tell(kSetupStopped);
 			SPU2::SetOutputMuted(false);
 			VMManager::SetLimiterMode(LimiterModeType::Nominal);
 			if (s_here)
@@ -613,6 +624,7 @@ namespace PotatoMode
 		Pace(false, 0);
 		if (s_setting_up.exchange(false))
 		{
+			Tell(kSetupStopped);
 			SPU2::SetOutputMuted(false);
 			VMManager::SetLimiterMode(LimiterModeType::Nominal);
 		}

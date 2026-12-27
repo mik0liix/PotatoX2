@@ -28,6 +28,12 @@ namespace PotatoMode
 	/// While the moments are played over: the player's presses are not for the game. Any thread.
 	bool IsSettingUp();
 
+	/// What the setup is doing, for a host that shows something over it: the number of the trial that begins,
+	/// kSetupReady when the settings are chosen, kSetupStopped when it ends without that. CPU thread; null: nobody asks.
+	constexpr int kSetupReady = -1;
+	constexpr int kSetupStopped = 0;
+	extern void (*g_on_setup)(int what);
+
 	/// Once per vsync, where the state may be saved and loaded.
 	void OnVSync();
 

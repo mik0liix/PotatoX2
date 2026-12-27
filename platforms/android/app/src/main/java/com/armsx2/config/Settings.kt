@@ -1040,6 +1040,7 @@ data class Settings(
         // to the base layer and applied on commit (SPU2 stream reconfigure).
         if (emitSink == null) NativeApp.setAudioVolume(audio.audioVolume.coerceIn(0, 200))
         if (emitSink == null) NativeApp.setAudioMuted(audio.audioMuted)
+        if (emitSink == null) com.armsx2.ui.emulation.PotatoShow.volume = if (audio.audioMuted) 0f else audio.audioVolume.coerceIn(0, 100) / 100f
         if (emitSink == null) NativeApp.setAudioSwapChannels(audio.audioSwapChannels)
         put("SPU2/Output", "SyncMode", "string", if (audio.audioTimeStretch) "TimeStretch" else "Disabled")
         put("SPU2/Output", "BufferMS", "int", audio.audioBufferMs.coerceIn(10, 200).toString())

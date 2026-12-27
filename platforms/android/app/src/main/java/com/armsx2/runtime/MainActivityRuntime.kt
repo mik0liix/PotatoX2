@@ -3271,6 +3271,7 @@ open class MainActivityRuntime : ComponentActivity() {
                 }
                 // On-screen controls Off and no menu open: the game is all there is to show.
                 val onlyGame = eState.value == EmuState.RUNNING && !WindowImpl.frontendCovers &&
+                    !com.armsx2.ui.emulation.PotatoShow.up &&
                     com.armsx2.ui.touch.TouchControls.visibilityMode.intValue ==
                         com.armsx2.ui.touch.TouchControls.VISIBILITY_OFF &&
                     !com.armsx2.ui.touch.TouchControls.editMode.value &&
@@ -3462,6 +3463,8 @@ open class MainActivityRuntime : ComponentActivity() {
                 }
             }
 
+            com.armsx2.ui.emulation.PotatoShow.Overlay()
+
             // THE modal host and THE on-screen keyboard host — exactly one of each, at the
             // Compose root, above every surface in either arm of the branch above.
             //
@@ -3590,6 +3593,8 @@ open class MainActivityRuntime : ComponentActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // Any button ends Potato mode's film, and is not for the game.
+        if (com.armsx2.ui.emulation.PotatoShow.onKey(event)) return true
         // Before anything can consume it: whether the pad is driving the menus decides whether
         // selection highlights show at all.
         com.armsx2.ui.common.PadInput.onKey(event)
@@ -6376,7 +6381,7 @@ open class MainActivityRuntime : ComponentActivity() {
         // know to open the menu and tap Resume. open() pauses the VM AND shows
         // the pause menu, so returning lands straight on the Resume button.
         // No-op if the overlay is already up (it already paused the game).
-        if (eState.value == EmuState.RUNNING)
+        if (com.armsx2.ui.emulation.PotatoShow.leave() || eState.value == EmuState.RUNNING)
             InGameOverlay.open()
         // Persist Vulkan pipeline cache before Android can reap the process.
         // ~VKShaderCache only fires on a clean device teardown, but swipe-kill

@@ -1277,6 +1277,11 @@ public class NativeApp {
 	// the two are kept as separate programs talking over IPC rather than one linked binary.
 	// Re-declaring those natives here would not link: emucore does not contain them.
 
+	/** Potato mode's setup, from the CPU thread: a trial's number, -1 ready, 0 stopped. */
+	public static void onPotatoSetup(int what) {
+		new Handler(Looper.getMainLooper()).post(() -> com.armsx2.ui.emulation.PotatoShow.onSetup(what));
+	}
+
 	public static void vmSetPaused(boolean paused) {
 		new Handler(Looper.getMainLooper()).post(() -> {
 			// Pause/resume callbacks can arrive after the user has already
