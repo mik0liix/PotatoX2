@@ -44,6 +44,12 @@ If your game runs well already, leave it off.
 
 </td></tr></table>
 
+**It is not plain frame skipping:**
+
+- **The game itself makes fewer frames.** Many frame skippers let the frame be worked out and then throw it away. Here the game gets less time and makes fewer frames by itself, so that work is never done. God of War II can do this.
+- **If a game cannot, the mode still tries to help:** it leaves out the drawing of late frames. That saves the drawing, but not the game's own calculations, so it helps less.
+- **It decides as you play.** In easy places the frames come back.
+
 **Filler pictures**, a switch under Potato mode, smooth the movement of the camera between the game's own frames. They do not draw a moving sword or enemy anew.
 
 ## Against ARMSX2
@@ -74,7 +80,7 @@ What these numbers are **not**: one person's play sessions, not a laboratory tes
 
 - **Other games.** God of War II was tested the most, Dragon Ball Z Sparking! Meteor some, on earlier builds. The rest is up to you to find out.
 - **Other phones.** A friend's Redmi 9 runs God of War II well, in his words. Phones with Adreno graphics have not been tried.
-- Potato mode helps less in games that cannot make fewer frames by themselves.
+- How much Potato mode gives in games that cannot make fewer frames by themselves: we have no good numbers yet.
 
 ## Before you install
 
