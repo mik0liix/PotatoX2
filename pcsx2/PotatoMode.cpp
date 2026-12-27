@@ -77,6 +77,7 @@ namespace PotatoMode
 		constexpr int kStepCount = static_cast<int>(std::size(kSteps));
 		constexpr size_t kMoments = 5;
 		constexpr int kWarm = 40, kTimed = 120, kWindow = 15;
+		constexpr int kSettle = 240; // vsyncs at most that a trial waits for the pace to find what it has to take
 
 		enum class Phase
 		{
@@ -103,6 +104,7 @@ namespace PotatoMode
 		size_t s_moment = 0; // the one being played
 		int s_try = 0;
 		int s_frame = 0;
+		int s_settling = 0;
 		bool s_again = false; // the trial that ran was the second look at settings that nearly held
 		bool s_near = false; // the one that ended missed by little
 		bool s_first = false; // the first run only fills the caches and is not judged
@@ -196,6 +198,7 @@ namespace PotatoMode
 			}
 		} s_clock;
 		bool s_ask = false; // the run that is on asks the game whether it knows how
+		int s_ask_take = 0; // with so much of the EE's time taken
 
 		// The watch over the game
 		double s_ring[60];
@@ -320,7 +323,7 @@ namespace PotatoMode
 			Put(level);
 			// Without dropped frames the time a frame takes is the measure, so the game runs free; with them, whether it keeps up.
 			VMManager::SetLimiterMode(level.drop ? LimiterModeType::Nominal : LimiterModeType::Unlimited);
-			s_frame = 0;
+			s_frame = s_settling = 0;
 			s_try++;
 			Say(fmt::format(TRANSLATE_FS("PotatoMode", "Setting up for this device... {}"), s_try), 10.0f);
 			Tell(s_try);
@@ -364,16 +367,22 @@ namespace PotatoMode
 			return ok;
 		}
 
+		void Ask(int take)
+		{
+			s_try = 0;
+			s_ask = true;
+			s_ask_take = take;
+			if (Begin(s_level))
+				Pace(true, take);
+			s_pacing = false; // not by the limiter: as much all the way
+		}
+
 		void Next(bool ok)
 		{
 			if (std::exchange(s_first, false))
 			{
 				// The untouched run is known: the same again with less of the EE's time.
-				s_try = 0;
-				s_ask = true;
-				if (Begin(s_level))
-					Pace(true, kTake);
-				s_pacing = false; // not by the limiter: as much all the way
+				Ask(kTake);
 				return;
 			}
 			if (std::exchange(s_ask, false))
@@ -381,6 +390,13 @@ namespace PotatoMode
 				size_t count = 0;
 				const double got = s_clock.Read(&count);
 				const double frames = s_clock.programs ? static_cast<double>(g_vu1_programs - s_clock.programs0) / s_clock.programs : 1.0;
+				// As far as untouched, but with nearly all of the frames: what was left was enough for them, and that says nothing.
+				if (count >= 20 && got >= 0.9 && frames > 0.85 && s_ask_take < kTakeEver)
+				{
+					Console.WriteLn(fmt::format("POTATO {}% taken still leaves {:.2f} of the frames: asked again", s_ask_take, frames));
+					Ask(std::min(s_ask_take + 12, kTakeEver));
+					return;
+				}
 				s_paces = count >= 20 && got >= 0.9 && frames <= 0.85;
 				Console.WriteLn(fmt::format("POTATO the game's clock: {:.3f} of the way ({} words) with {:.2f} of the frames -> {}", got, count, frames,
 					s_paces ? "it can make fewer" : "late ones are skipped"));
@@ -686,6 +702,8 @@ namespace PotatoMode
 			case Phase::Trial:
 				if (s_frame == 0)
 					s_timer.Reset();
+				if (s_frame == kWarm && s_pacing && s_look < kLook && s_settling++ < kSettle)
+					break; // judged as the game will run in play, not on the way there
 				s_at[s_frame] = s_timer.GetTimeMilliseconds();
 				if (s_frame == kWarm)
 				{
