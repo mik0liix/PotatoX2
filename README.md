@@ -8,6 +8,8 @@
 
 *We do not promise 60. We make the old slipper cope.*
 
+**[⬇ Download the APK](https://github.com/mik0liix/PotatoX2/releases)**
+
 [Українською](README.uk.md) · [Problems](../../issues) · [Built on ARMSX2](https://github.com/ARMSX2/ARMSX2)
 
 <img src="docs/potatox2/colossus.jpg" width="560" alt="God of War II, the Colossus fight">
@@ -68,6 +70,7 @@ What these numbers are **not**: one person's play sessions, not a laboratory tes
 - Android, 64-bit ARM. You need your **own** PS2 BIOS and games; please do not ask for them here.
 - PotatoX2 and ARMSX2 share an internal name and cannot be installed side by side. Removing ARMSX2 may delete its saves: **copy them first**.
 - Please report problems **[here](../../issues)**, not to ARMSX2: the game, the device, what happened. The crash report window inside this version sends to a server that is not ours, so please do not use it.
+- Do not use "Check for updates" inside the app either: it looks for ARMSX2's versions. Ours appear in [Releases](https://github.com/mik0liix/PotatoX2/releases).
 
 ## Who made it
 
