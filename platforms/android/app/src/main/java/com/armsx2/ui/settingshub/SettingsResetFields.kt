@@ -31,10 +31,6 @@ internal val SETTINGS_CATEGORY_FIELDS: Map<SettingsCategory, List<String>> = map
         "hwScaler", "intcStat", "iopThread", "iopThreadLag", "mtvu", "vuAot", "nominalSpeedPercent", "screenResOverride", "skipDuplicateFrames", "vu0RoundMode",
         "vsyncQueueSize", "vu1ClampMode", "vu1Instant", "vu1RoundMode", "vuClampMode", "vuDeferredWrites",
         "vuFlagHack", "vuNeonFusions", "vuSkipStallSim", "waitLoop",
-        // LsfgSection lives on this tab. lsfgDllPath is deliberately NOT here: Reset restores
-        // settings, and forgetting which file the user imported is not a setting being restored,
-        // it is making them go and find their Lossless.dll again.
-        "lsfgEnabled", "lsfgMultiplier", "lsfgPerformance", "lsfgFp16", "lsfgFlowScale", "lsfgTargetRate",
     ),
     // RendererTab.kt
     SettingsCategory.Graphics to listOf(

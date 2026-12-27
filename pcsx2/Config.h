@@ -1114,37 +1114,6 @@ struct Pcsx2Config
 		// The share of full size, in percent, the chain runs at (GSDevice::ApplyShaderChain).
 		int ShaderChainScale = 100;
 
-		// LSFG — Lossless Scaling frame generation, inserted into the Vulkan present path.
-		// Off unless the user both enables it AND supplies their own Lossless.dll: the
-		// interpolation shaders are read out of that file at runtime and nothing about them
-		// ships with ARMSX2. Vulkan + Adreno 7xx and newer only, and compiled out entirely
-		// in the play flavour, so every one of these is inert in a build without it.
-		bool LsfgEnabled = false;
-		u8 LsfgMultiplier = 2; // frames displayed per rendered frame: 2 = one interpolated
-		std::string LsfgDllPath;
-		// LSFG 3.1p, a lighter shader family than 3.1. Default on: this runs on a phone GPU
-		// that is already presenting the game, and the cheaper pipeline is what makes the
-		// feature pay for itself there. Falls back to 3.1 when the user's DLL predates 3.1p.
-		bool LsfgPerformance = true;
-		// LSFG's half-precision shader family. Off by default: phone GPUs run fp16 about twice as
-		// fast, but it needs shaderFloat16 on the device, which is asked for only while this is on
-		// (so turning it on takes effect when the next game starts), and drivers vary with fp16.
-		bool LsfgFp16 = false;
-		// Optical-flow resolution, as a percentage of the presented image (25..100). Lower is
-		// cheaper and blurrier. Handed to the library as a DIVISOR — see GSLsfg.cpp.
-		u8 LsfgFlowScale = 100;
-		// Target OUTPUT rate in Hz for the adaptive pacer; 0 holds LsfgMultiplier fixed.
-		//
-		// A fixed multiplier is the wrong shape for a game that oscillates between 60 and 30fps
-		// on a 60Hz panel: at x2 it presents 120 then 60, and every transition is visible as
-		// judder. Given a target, the pacer varies the generation count instead — two
-		// interpolated frames while the game runs at 30, one while it runs at 60 — so the
-		// presented rate stays put while the rendered rate moves underneath it.
-		//
-		// u16 because 0..1000 covers every panel; 0 is the default so behaviour is unchanged
-		// until the user opts in.
-		u16 LsfgTargetRate = 0;
-
 		u8 CAS_Sharpness = 50;
 		// 0..100, shared by the upscalers. FSR1 maps it to AMD's "stops" scale and SGSR to its
 		// own 0..2 edge sharpness, two percent per percent, so both reach their full range off

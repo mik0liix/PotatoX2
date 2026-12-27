@@ -39,7 +39,6 @@
 #include "GS/GSUtil.h" // GSUtil::AndroidAutoPrefersVulkan (Auto renderer steering)
 #include "GS/Renderers/Common/GSDevice.h" // GSDevice::SetShaderChainParams (shader chain params)
 #include "GS/Renderers/Vulkan/VKShaderCache.h"
-#include "GS/Renderers/Vulkan/GSLsfg.h" // LSFG availability query (JNI)
 #include "GS/DriverReport/GSDriverReport.h" // standalone driver report (problem report)
 #include "GS/DriverReport/GSDriverReportActive.h" // which Vulkan driver is open (malisx2 notice)
 #include "GS/DriverReport/GSDriverReportJson.h" // JsonWriter, for the status getters below
@@ -4480,34 +4479,6 @@ Java_kr_co_iefriends_pcsx2_NativeApp_setAppBackgrounded(JNIEnv *env, jclass claz
     s_app_backgrounded.store(bg, std::memory_order_release);
     SPU2::SetOutputBackgrounded(bg);
     Host::RunOnCPUThread([]() { SPU2::UpdateOutputPaused(); });
-}
-
-extern "C"
-JNIEXPORT jint JNICALL
-Java_kr_co_iefriends_pcsx2_NativeApp_lsfgAvailability(JNIEnv *env, jclass clazz, jstring dll_path) {
-    // Why frame generation can or cannot run, as the ordinal of GSLsfg::Unavailable. The UI
-    // needs the REASON, not a bool: "requires an Adreno 7xx GPU" and "you haven't picked a
-    // Lossless.dll yet" are the same greyed-out row otherwise, and only one of them is
-    // something the user can do anything about.
-    //
-    // The path is passed in rather than read from GSConfig because this is asked from the
-    // settings screen, where the pick may not have been committed yet — and on a device with
-    // no game running, where GSConfig holds whatever the last boot left behind.
-    const char *path = dll_path ? env->GetStringUTFChars(dll_path, nullptr) : nullptr;
-    GSLsfg::SetDllPath(path ? std::string(path) : std::string());
-    if (path)
-        env->ReleaseStringUTFChars(dll_path, path);
-    return static_cast<jint>(GSLsfg::GetUnavailableReason());
-}
-
-extern "C"
-JNIEXPORT void JNICALL
-Java_kr_co_iefriends_pcsx2_NativeApp_lsfgDllChanged(JNIEnv *env, jclass clazz) {
-    // The import rewrites the same file every time, so the path never changes and SetDllPath()
-    // cannot tell the file is new. Only the importer knows, so only the importer says so —
-    // lsfgAvailability() stays a pure query, and EndPresent, which asks once per frame, keeps
-    // answering from the cache instead of re-reading the DLL inside the present path.
-    GSLsfg::InvalidateDllVerdict();
 }
 
 extern "C"

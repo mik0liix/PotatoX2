@@ -1558,18 +1558,6 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 				const float shader_time = static_cast<float>(Common::Timer::ConvertValueToSeconds(current_time - m_shader_time_start));
 
 				PresentFrameRects(current, src_rect, src_uv, draw_rect, GetVideoMode() == GSVideoMode::SDTV_480P, shader_time);
-				// This condition IS "the GS produced a frame this vsync" — every other present
-				// path either has no output to draw or redraws the previous one. Frame generation
-				// reads it so it does not interpolate motion into frames the game never drew.
-				g_gs_device->NotePresentHasNewFrame();
-				// Frame generation repeats this blit for its generated frames, so it needs the present
-				// to be only that blit: the upscalers and CAS above draw it themselves, a TV shader
-				// filters it, rotation turns it.
-				g_gs_device->NotePresentGeometry(src_rect, draw_rect, GSConfig.LinearPresent != GSPostBilinearMode::Off,
-					GSConfig.Upscaler == GSUpscaler::Off && GSConfig.CASMode == GSCASMode::Disabled &&
-						s_tv_shader_indices[GSConfig.TVShader] == PresentShader::COPY && !s_sbs_vr &&
-						GSConfig.LinearPresent != GSPostBilinearMode::BilinearSharp &&
-						g_gs_device->GetPresentRotation() == DisplayRotation::Rot0 && !g_gs_device->UsesLowerLeftOrigin());
 			}
 
 			EndPresentFrame();

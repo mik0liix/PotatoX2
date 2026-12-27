@@ -1683,32 +1683,6 @@ private fun PerformancePane(state: EmulationMenuUiState, viewModel: EmulationMen
     MenuSwitchRow(str("perf.hack.waitLoop"), settings.cpu.waitLoop, field = "waitLoop") {
         viewModel.updateSettings { current -> current.copy(cpu = current.cpu.copy(waitLoop = it)) }
     }
-    // Frame generation, in its own card: it changes what is PRESENTED rather than what is
-    // emulated, so it does not belong among the speedhacks above. Github flavour only — the
-    // card is a no-op stub in the Play build, which contains no frame generation at all.
-    com.armsx2.ui.common.LsfgEmulationCard(
-        enabled = settings.graphics.lsfgEnabled,
-        multiplier = settings.graphics.lsfgMultiplier,
-        dllPath = settings.graphics.lsfgDllPath,
-        performance = settings.graphics.lsfgPerformance,
-        fp16 = settings.graphics.lsfgFp16,
-        flowScale = settings.graphics.lsfgFlowScale,
-        targetRate = settings.graphics.lsfgTargetRate,
-    ) { on, mult, dll, perf, flow, target, half ->
-        viewModel.updateSettings {
-            it.copy(
-                graphics = it.graphics.copy(
-                    lsfgEnabled = on,
-                    lsfgMultiplier = mult,
-                    lsfgDllPath = dll,
-                    lsfgPerformance = perf,
-                    lsfgFp16 = half,
-                    lsfgFlowScale = flow,
-                    lsfgTargetRate = target,
-                ),
-            )
-        }
-    }
     SectionCard(str("tab.recompiler")) {
         MenuSwitchRow("EE (R5900)", settings.cpu.recEE, field = "recEE") { value -> viewModel.updateSettings { it.copy(cpu = it.cpu.copy(recEE = value)) } }
         Spacer(Modifier.height(6.dp))

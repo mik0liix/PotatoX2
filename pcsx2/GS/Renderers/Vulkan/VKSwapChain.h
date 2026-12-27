@@ -86,11 +86,6 @@ public:
 	__fi VkPresentModeKHR GetPresentMode() const { return m_present_mode; }
 	__fi const GSTextureVK* GetCurrentTexture() const { return m_images[m_current_image].get(); }
 	__fi GSTextureVK* GetCurrentTexture() { return m_images[m_current_image].get(); }
-	/// Image by index rather than "the current one". Frame generation acquires extra images to
-	/// present the interpolated frames through, so it needs the one vkAcquireNextImageKHR handed
-	/// back rather than whatever m_current_image happens to be.
-	__fi VkImage GetImage(u32 index) const { return m_images[index]->GetImage(); }
-	__fi GSTextureVK* GetTexture(u32 index) { return m_images[index].get(); }
 	__fi VkSemaphore GetImageAvailableSemaphore() const
 	{
 		return m_semaphores[m_current_semaphore].available_semaphore;
@@ -109,18 +104,6 @@ public:
 	}
 
 	VkFormat GetTextureFormat() const;
-
-	/// How many images may be acquired IN ADDITION to the one currently being presented.
-	///
-	/// Vulkan's limit is (imageCount - minImageCount + 1) held at once and the presented frame is
-	/// already using one of those, so this is imageCount - minImageCount. Frame generation must
-	/// not acquire more than this: doing so is undefined behaviour, not a recoverable error.
-	__fi u32 GetExtraAcquirableImages() const { return m_extra_acquirable_images; }
-
-	/// Whether this swap chain asked for frame generation's extra images when it was built
-	/// (GSConfig.LsfgEnabled was on then). When it did and still has none to spare, the driver
-	/// gave all it will, and rebuilding it again would not help.
-	__fi bool IsSizedForFrameGeneration() const { return m_sized_for_frame_generation; }
 
 	VkResult AcquireNextImage();
 	/// Takes the next image if one is free this moment, for the AcquireNextImage that follows; never waits.
@@ -165,8 +148,6 @@ private:
 	VkSwapchainKHR m_swap_chain = VK_NULL_HANDLE;
 
 	std::vector<std::unique_ptr<GSTextureVK>> m_images;
-	u32 m_extra_acquirable_images = 0;
-	bool m_sized_for_frame_generation = false;
 	std::array<ImageSemaphores, NUM_SEMAPHORES> m_semaphores = {};
 
 	u32 m_current_image = 0;

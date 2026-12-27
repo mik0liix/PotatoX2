@@ -10,7 +10,6 @@
 #include "GS/GSUtil.h"
 #include "GS/Renderers/Vulkan/GSDeviceVK.h"
 #include "GS/Renderers/HW/GSDrawRow.h"
-#include "GS/Renderers/Vulkan/GSLsfg.h"
 #include "GS/Renderers/Vulkan/VKBuilders.h"
 #include "GS/Renderers/Vulkan/VKCalibratedTimestamps.h"
 #include "GS/Renderers/Vulkan/VKRecLink.h"
@@ -654,14 +653,9 @@ bool GSDeviceVK::SelectDeviceExtensions(ExtensionList* extension_list)
 #endif
 
 	m_optional_extensions.vk_ext_fragment_shader_interlock = SupportsExtension(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME, false);
-	// LSFG frame generation only. PCSX2 targets Vulkan 1.1, where neither is core — the memory
-	// model is 1.2 and nullDescriptor never became core at all — so both come in as extensions.
-	m_optional_extensions.vk_khr_vulkan_memory_model = SupportsExtension(VK_KHR_VULKAN_MEMORY_MODEL_EXTENSION_NAME, false);
-	m_optional_extensions.vk_ext_robustness2_null_descriptor = SupportsExtension(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME, false);
-	// LSFG's half-precision shaders, only while that option is on (the rest of the renderer has no
-	// fp16), so it takes effect from the next device, which is the next game.
+	// Half-precision colour only.
 	m_optional_extensions.vk_khr_shader_float16_int8 =
-		(GSConfig.LsfgFp16 || GSConfig.HalfPrecisionColor) && SupportsExtension(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME, false);
+		GSConfig.HalfPrecisionColor && SupportsExtension(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME, false);
 	// Half-precision colour only (tfx.glsl HALF_RTZ); checked for round-toward-zero FP16 below.
 	m_optional_extensions.vk_khr_shader_float_controls =
 		GSConfig.HalfPrecisionColor && SupportsExtension(VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME, false);
@@ -887,10 +881,6 @@ bool GSDeviceVK::CreateDevice(VkSurfaceKHR surface, bool enable_validation_layer
 		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR};
 	VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT fragment_shader_interlock_ext_feature = {
 		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT};
-	VkPhysicalDeviceVulkanMemoryModelFeatures vulkan_memory_model_feature = {
-		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES};
-	VkPhysicalDeviceRobustness2FeaturesEXT robustness2_feature = {
-		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
 	VkPhysicalDeviceShaderFloat16Int8FeaturesKHR float16_int8_feature = {
 		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR};
 	VkPhysicalDeviceFaultFeaturesEXT device_fault_feature = {
@@ -924,10 +914,6 @@ bool GSDeviceVK::CreateDevice(VkSurfaceKHR surface, bool enable_validation_layer
 			VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR};
 		VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT probe_fsi = {
 			VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT};
-		VkPhysicalDeviceVulkanMemoryModelFeatures probe_vmm = {
-			VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES};
-		VkPhysicalDeviceRobustness2FeaturesEXT probe_r2 = {
-			VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
 		VkPhysicalDeviceShaderFloat16Int8FeaturesKHR probe_f16 = {
 			VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES_KHR};
 		VkPhysicalDeviceFaultFeaturesEXT probe_fault = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
@@ -951,10 +937,6 @@ bool GSDeviceVK::CreateDevice(VkSurfaceKHR surface, bool enable_validation_layer
 			Vulkan::AddPointerToChain(&probe, &probe_sm1);
 		if (m_optional_extensions.vk_ext_fragment_shader_interlock)
 			Vulkan::AddPointerToChain(&probe, &probe_fsi);
-		if (m_optional_extensions.vk_khr_vulkan_memory_model)
-			Vulkan::AddPointerToChain(&probe, &probe_vmm);
-		if (m_optional_extensions.vk_ext_robustness2_null_descriptor)
-			Vulkan::AddPointerToChain(&probe, &probe_r2);
 		if (m_optional_extensions.vk_khr_shader_float16_int8)
 			Vulkan::AddPointerToChain(&probe, &probe_f16);
 		if (m_optional_extensions.vk_ext_device_fault)
@@ -996,13 +978,6 @@ bool GSDeviceVK::CreateDevice(VkSurfaceKHR surface, bool enable_validation_layer
 		m_optional_extensions.vk_ext_fragment_shader_interlock = keep("VK_EXT_fragment_shader_interlock",
 			m_optional_extensions.vk_ext_fragment_shader_interlock,
 			probe_fsi.fragmentShaderPixelInterlock == VK_TRUE);
-		m_optional_extensions.vk_khr_vulkan_memory_model = keep("VK_KHR_vulkan_memory_model",
-			m_optional_extensions.vk_khr_vulkan_memory_model, probe_vmm.vulkanMemoryModel == VK_TRUE);
-		// The FEATURE we want is nullDescriptor specifically. VK_EXT_robustness2 also carries
-		// robustBufferAccess2/robustImageAccess2, which cost performance and which nothing here
-		// needs — they are deliberately left VK_FALSE below.
-		m_optional_extensions.vk_ext_robustness2_null_descriptor = keep("VK_EXT_robustness2 (nullDescriptor)",
-			m_optional_extensions.vk_ext_robustness2_null_descriptor, probe_r2.nullDescriptor == VK_TRUE);
 		m_optional_extensions.vk_ext_device_fault = keep("VK_EXT_device_fault",
 			m_optional_extensions.vk_ext_device_fault, probe_fault.deviceFault == VK_TRUE);
 		m_optional_extensions.vk_ext_image_compression_control = keep("VK_EXT_image_compression_control",
@@ -1057,17 +1032,6 @@ bool GSDeviceVK::CreateDevice(VkSurfaceKHR surface, bool enable_validation_layer
 	{
 		fragment_shader_interlock_ext_feature.fragmentShaderPixelInterlock = VK_TRUE;
 		Vulkan::AddPointerToChain(&device_info, &fragment_shader_interlock_ext_feature);
-	}
-	if (m_optional_extensions.vk_khr_vulkan_memory_model)
-	{
-		vulkan_memory_model_feature.vulkanMemoryModel = VK_TRUE;
-		Vulkan::AddPointerToChain(&device_info, &vulkan_memory_model_feature);
-	}
-	if (m_optional_extensions.vk_ext_robustness2_null_descriptor)
-	{
-		// nullDescriptor ONLY — see the note by the probe above.
-		robustness2_feature.nullDescriptor = VK_TRUE;
-		Vulkan::AddPointerToChain(&device_info, &robustness2_feature);
 	}
 	if (m_optional_extensions.vk_ext_device_fault)
 	{
@@ -1973,7 +1937,7 @@ bool GSDeviceVK::UsePresentThread()
 {
 #if defined(__ANDROID__)
 	// Frame pacing (VKPacing.h) holds a present until its refresh: not on the GS thread.
-	if (VKPacing::Active() && !GSLsfg::IsActive())
+	if (VKPacing::Active())
 		return true;
 	// Bench switch: adb shell setprop debug.armsx2.vkpresent 1 (always) or 0 (never); empty is the automatic
 	// choice. Looked at every 30 presents.
@@ -2070,8 +2034,7 @@ bool GSDeviceVK::UsePresentThread()
 	}
 	const bool use = (m_present_thread_override >= 0) ? (m_present_thread_override == 1) : (m_present_thread_auto && !m_auto_pthread_off);
 	g_bench_vk_present_thread.store(use ? 1 : 0, std::memory_order_relaxed);
-	// Frame generation presents on its own, several images a frame.
-	return use && !GSLsfg::IsActive();
+	return use;
 #else
 	return false;
 #endif
@@ -2608,23 +2571,6 @@ void GSDeviceVK::SubmitCommandBuffer(VKSwapChain* present_swap_chain)
 
 	if (present_swap_chain)
 	{
-		// Consumed here rather than only reset in BeginPresent: RenderBlankFrame() presents
-		// without going through BeginPresent at all, so a flag left set by the last real frame
-		// would tell frame generation that a cleared image was fresh game output.
-		const bool has_new_frame = std::exchange(m_present_has_new_frame, false);
-
-		// Frame generation replaces this present entirely: it consumes the rendering-finished
-		// semaphore for its own copy, then presents the interpolated frames and the real one in
-		// order. It returns false without consuming anything if it cannot run this frame, which
-		// is the ordinary path on every build and device without it.
-		if (GSLsfg::IsActive() &&
-			GSLsfg::PresentWithGeneration(m_present_queue, present_swap_chain,
-				present_swap_chain->GetRenderingFinishedSemaphore(), has_new_frame))
-		{
-			present_swap_chain->AcquireNextImage();
-			return;
-		}
-
 		const VkPresentInfoKHR present_info = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 1,
 			present_swap_chain->GetRenderingFinishedSemaphorePtr(), 1, present_swap_chain->GetSwapChainPtr(),
 			present_swap_chain->GetCurrentImageIndexPtr(), nullptr};
@@ -3774,10 +3720,6 @@ void GSDeviceVK::Destroy()
 	// against m_device, so tearing the device down first would leak/UB them.
 	DestroyShaderChain();
 
-	// Same reasoning for frame generation, which additionally holds AHardwareBuffers shared
-	// with a second VkDevice it owns; its Shutdown idles both before releasing anything.
-	GSLsfg::Shutdown();
-
 	EndRenderPass();
 	if (GetCurrentCommandBuffer() != VK_NULL_HANDLE)
 	{
@@ -3994,30 +3936,6 @@ void GSDeviceVK::SetVSyncMode(GSVSyncMode mode, bool allow_present_throttle)
 	}
 }
 
-void GSDeviceVK::UpdateFrameGeneration()
-{
-	// Bring frame generation up or down to match the settings, once per presented frame. Both calls
-	// are cheap no-ops in the steady state; the work happens only when the toggle, the multiplier, or
-	// the swapchain geometry actually changed. The path goes in first because availability is partly
-	// a question about that file.
-	GSLsfg::SetDllPath(GSConfig.LsfgDllPath);
-	if (!GSConfig.LsfgEnabled || !GSLsfg::IsAvailable())
-	{
-		if (GSLsfg::IsActive())
-			GSLsfg::Shutdown();
-		return;
-	}
-
-	if (GSLsfg::SwapChainNeedsRebuild(m_swap_chain->GetPresentMode(), m_swap_chain->GetExtraAcquirableImages(),
-			m_swap_chain->IsSizedForFrameGeneration()) &&
-		!RebuildSwapChainForFrameGeneration())
-	{
-		return;
-	}
-
-	GSLsfg::Initialize(m_swap_chain.get(), GSConfig.LsfgMultiplier);
-}
-
 extern std::atomic<int> g_vk_auto_pmode;
 extern std::atomic<int> g_vk_auto_images;
 
@@ -4028,7 +3946,7 @@ void GSDeviceVK::UpdateAutoPresentMode()
 	// (2026-12-15: RG405M with the GPU at 384 MHz, 4 rounds: FIFO 44.6 vps, Mailbox 46.3; a Helio G80 friend's phone
 	// fell from 48 to 39 with FIFO forced). Whether a present thread pays differs per phone, so it is tried
 	// (AutoPlace::Trials).
-	if (!m_swap_chain || m_vsync_mode == GSVSyncMode::Disabled || GSConfig.LsfgEnabled || GSLsfg::IsActive())
+	if (!m_swap_chain || m_vsync_mode == GSVSyncMode::Disabled)
 	{
 		m_auto_pm_last = 0;
 		return;
@@ -4099,55 +4017,13 @@ void GSDeviceVK::UpdateAutoPresentMode()
 		return;
 	Console.WriteLn("VK auto: swap chain %s, %d images", want_pm == 1 ? "Mailbox" : "FIFO", want_img);
 	m_vsync_mode = mode;
-	// As for frame generation: before the acquire, no command buffer uses the swap chain but the wait covers.
+	// Before the acquire, no command buffer uses the swap chain but the wait covers.
 	WaitForGPUIdle();
 	if (!m_swap_chain->RebuildSwapChain(got))
 		Console.Error("VK auto: swap chain rebuild failed; the next present recreates it.");
 	m_window_info = m_swap_chain->GetWindowInfo();
 	m_auto_pm_last = 0; // the rebuild's own time is not a frame
 #endif
-}
-
-bool GSDeviceVK::RebuildSwapChainForFrameGeneration()
-{
-	// The swap chain asks for frame generation's extra images, and SelectPresentMode forces FIFO,
-	// only when GSConfig.LsfgEnabled is on as the chain is built. Turned on later (the pause menu, a
-	// per-game setting) the chain is MAILBOX when vsync is off, where the real frame replaces each
-	// generated one, and may have no image to spare, where no generation runs. Either way it reports
-	// "active" and displays only real frames.
-	//
-	// This runs from DoBeginPresent before the acquire, where no command buffer uses the swap chain:
-	// the one recording holds only this frame's GS work, and the wait below covers earlier ones.
-	// It used to run inside GSLsfg::Initialize, called from EndPresent after the present was
-	// recorded, which crashed the drivers (see Initialize).
-	Console.WriteLn("LSFG: swap chain has no spare images or is not FIFO; rebuilding it.");
-
-	// m_vsync_mode keeps the mode SelectPresentMode resolved to, as SetVSyncMode does, so a later
-	// vsync change compares against the mode in use.
-	GSVSyncMode mode = m_vsync_mode;
-	VkPresentModeKHR present_mode;
-	if (!VKSwapChain::SelectPresentMode(m_swap_chain->GetSurface(), &mode, &present_mode))
-	{
-		// Every surface supports FIFO.
-		mode = GSVSyncMode::FIFO;
-		present_mode = VK_PRESENT_MODE_FIFO_KHR;
-	}
-	m_vsync_mode = mode;
-
-	// The image acquired early at the end of the last present is released with the old chain, as
-	// on a resize.
-	WaitForGPUIdle();
-	if (!m_swap_chain->RebuildSwapChain(present_mode))
-	{
-		// AcquireNextImage() will fail, and we'll recreate the surface.
-		Console.Error("LSFG: failed to rebuild the swap chain. Next present will fail.");
-		return false;
-	}
-
-	m_window_info = m_swap_chain->GetWindowInfo();
-	Console.WriteLn("LSFG: swap chain rebuilt with %u images, %u to spare.", m_swap_chain->GetImageCount(),
-		m_swap_chain->GetExtraAcquirableImages());
-	return true;
 }
 
 GSDevice::PresentResult GSDeviceVK::DoBeginPresent(bool frame_skip)
@@ -4235,7 +4111,6 @@ GSDevice::PresentResult GSDeviceVK::DoBeginPresent(bool frame_skip)
 	}
 
 	// Before anything below records a use of the swap chain: these may rebuild it.
-	UpdateFrameGeneration();
 	UpdateAutoPresentMode();
 
 	// SUBOPTIMAL is a success: the image is acquired and presentable. Adreno returns it when the
@@ -4377,38 +4252,6 @@ void GSDeviceVK::EndPresent()
 
 	m_swap_chain->GetCurrentTexture()->TransitionToLayout(cmdbuffer, GSTextureVK::Layout::PresentSrc);
 	g_perfmon.Put(GSPerfMon::RenderPasses, 1);
-
-	// Frame generation takes the game's own image instead of the finished screen when the present
-	// was only the plain scaled blit, which it can repeat for each generated frame (the ImGui overlay
-	// is drawn onto those afresh). This runs after this frame's Initialize/Shutdown (UpdateFrameGeneration,
-	// in DoBeginPresent), which may replace the image copied into, and in this frame's command buffer,
-	// where the game texture's layout is tracked.
-	if (GSLsfg::IsActive())
-	{
-		GSTextureVK* const current = static_cast<GSTextureVK*>(GetCurrent());
-		if (m_present_has_new_frame && m_present_geometry.plain && current)
-		{
-			current->TransitionToLayout(cmdbuffer, GSTextureVK::Layout::TransferSrc);
-			GSLsfg::GameFrame frame;
-			frame.image = current->GetImage();
-			const GSVector4i& src = m_present_geometry.src_rect;
-			const GSVector4& draw = m_present_geometry.draw_rect;
-			frame.src[0] = src.x;
-			frame.src[1] = src.y;
-			frame.src[2] = src.z;
-			frame.src[3] = src.w;
-			frame.draw[0] = draw.x;
-			frame.draw[1] = draw.y;
-			frame.draw[2] = draw.z;
-			frame.draw[3] = draw.w;
-			frame.linear = m_present_geometry.linear;
-			GSLsfg::CaptureGameFrame(cmdbuffer, &frame);
-		}
-		else
-		{
-			GSLsfg::CaptureGameFrame(cmdbuffer, nullptr);
-		}
-	}
 
 	SubmitCommandBuffer(m_swap_chain.get());
 	MoveToNextCommandBuffer();
@@ -4751,28 +4594,6 @@ void GSDeviceVK::PublishGPUProfile()
 	SetMobileGPUIdentity(mobile_profile.gpu);
 	SetMobileGSTuning(mobile_profile.gs_tuning);
 
-	// Hand the resolved architecture to frame generation, which needs Adreno 7xx or newer, or a
-	// 6xx on Turnip. Done here rather than asked for on demand so the settings screen can still
-	// say WHY the row is unavailable after the game stops and the device is gone.
-	{
-		u32 adreno_generation = 0;
-		switch (mobile_profile.gpu.architecture)
-		{
-			// Adreno 6xx only under Turnip, which is where frame generation already runs on these
-			// GPUs (Winlator, GameHub). Nothing shows the Qualcomm driver on 6xx doing it (#626).
-			// Either way Initialize() still checks the features the shaders need.
-			case MobileGpuArchitecture::Adreno6xx:
-				if (mobile_profile.driver.driver == MobileGpuDriver::MesaTurnip)
-					adreno_generation = 6;
-				break;
-			case MobileGpuArchitecture::Adreno7xx: adreno_generation = 7; break;
-			case MobileGpuArchitecture::Adreno8xx: adreno_generation = 8; break;
-			// Adreno X (X1-85 and up) postdates 7xx and carries the same feature set.
-			case MobileGpuArchitecture::AdrenoX: adreno_generation = 9; break;
-			default: break;
-		}
-		GSLsfg::NoteRendererCapability(true, adreno_generation);
-	}
 #endif
 	Console.WriteLn("VK: GPU profile override='%s' resolved='%s' driver='%s' version=%u.%u.%u "
 					"raw=%08x rules=%u bugs=%016llx workarounds=%016llx.",
@@ -13538,10 +13359,8 @@ void GSDeviceVK::CollectDriverReport(GSDriverReport::BackendReport& out) const
 	OPT(vk_ext_attachment_feedback_loop_layout);
 	OPT(vk_ext_attachment_feedback_loop_dynamic_state);
 	OPT(vk_ext_fragment_shader_interlock);
-	OPT(vk_khr_vulkan_memory_model);
 	OPT(vk_khr_shader_float_controls);
 	OPT(rtz_float16);
-	OPT(vk_ext_robustness2_null_descriptor);
 	OPT(vk_ext_device_fault);
 	OPT(vk_ext_image_compression_control);
 #undef OPT

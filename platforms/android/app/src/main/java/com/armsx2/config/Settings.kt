@@ -795,41 +795,6 @@ data class GraphicsSettings(
      *  the screen. 67 by default, about 0.44 of the pixels, which is what makes a heavy preset
      *  playable on a phone GPU. The core's own default stays 100 for builds with no control for it. */
     val shaderChainScale: Int = 67,
-    /** EmuCore/GS/LsfgEnabled + /LsfgMultiplier + /LsfgDllPath — LSFG frame generation,
-     *  inserted into the Vulkan present path. Off unless the user both enables it AND
-     *  supplies their own Lossless.dll: the interpolation shaders are read out of that
-     *  file at runtime and nothing about them ships with ARMSX2. Vulkan + Adreno 7xx and
-     *  newer only, and absent entirely from the Play build. [lsfgMultiplier] is frames
-     *  DISPLAYED per frame rendered, so 2 means one interpolated frame between each pair. */
-    val lsfgEnabled: Boolean = false,
-    val lsfgMultiplier: Int = 2,
-    val lsfgDllPath: String = "",
-    /** EmuCore/GS/LsfgPerformance — LSFG 3.1p, a lighter shader family than 3.1. On by default:
-     *  this runs on a phone GPU that is already busy presenting the game, and the cheaper
-     *  pipeline is what makes frame generation pay for itself there. Falls back to 3.1 by itself
-     *  when the user's Lossless.dll predates 3.1p. */
-    val lsfgPerformance: Boolean = true,
-    /** EmuCore/GS/LsfgFp16 — LSFG's half-precision shader family, which phone GPUs run about
-     *  twice as fast. Off by default: it needs shaderFloat16 on the Vulkan device, which is only
-     *  asked for while this is on (so turning it on takes effect when the next game starts), and
-     *  drivers vary with fp16. The overlay's LSFG line says "fp16" while it is running. */
-    val lsfgFp16: Boolean = false,
-    /** EmuCore/GS/LsfgFlowScale — optical-flow resolution, as a PERCENTAGE of the presented
-     *  image (25..100). Lower is cheaper and blurrier. The native side inverts it: the library
-     *  takes a divisor, so 25% becomes 4.0. See GSLsfg.cpp. */
-    val lsfgFlowScale: Int = 100,
-    /** EmuCore/GS/LsfgTargetRate — target OUTPUT rate in Hz for the adaptive pacer; 0 holds
-     *  [lsfgMultiplier] fixed.
-     *
-     *  A fixed multiplier is the wrong shape for a game that oscillates between 60 and 30fps on
-     *  a 60Hz panel: at x2 it presents 120 then 60, and every transition reads as judder. Given
-     *  a target the pacer varies the generation count instead — two interpolated frames while
-     *  the game runs at 30, one while it runs at 60 — so the presented rate stays put while the
-     *  rendered rate moves underneath it.
-     *
-     *  Stored as a concrete Hz rather than an on/off flag because the native pacer needs a
-     *  number; the UI writes the panel's refresh rate when the user turns it on. */
-    val lsfgTargetRate: Int = 0,
     /** Tweaked shader parameters, as `preset path -> (parameter name -> value)`.
      *
      *  Sparse: a parameter the user hasn't touched is simply absent, and the author's own
@@ -1654,13 +1619,6 @@ data class Settings(
                 shaderChainEnabled = boolAt("EmuCore/GS/ShaderChainEnabled") ?: this.graphics.shaderChainEnabled,
                 shaderChainPreset = strAt("EmuCore/GS/ShaderChainPreset") ?: this.graphics.shaderChainPreset,
                 shaderChainScale = intAt("EmuCore/GS/ShaderChainScale") ?: this.graphics.shaderChainScale,
-                lsfgEnabled = boolAt("EmuCore/GS/LsfgEnabled") ?: this.graphics.lsfgEnabled,
-                lsfgMultiplier = intAt("EmuCore/GS/LsfgMultiplier") ?: this.graphics.lsfgMultiplier,
-                lsfgDllPath = strAt("EmuCore/GS/LsfgDllPath") ?: this.graphics.lsfgDllPath,
-                lsfgPerformance = boolAt("EmuCore/GS/LsfgPerformance") ?: this.graphics.lsfgPerformance,
-                lsfgFp16 = boolAt("EmuCore/GS/LsfgFp16") ?: this.graphics.lsfgFp16,
-                lsfgFlowScale = intAt("EmuCore/GS/LsfgFlowScale") ?: this.graphics.lsfgFlowScale,
-                lsfgTargetRate = intAt("EmuCore/GS/LsfgTargetRate") ?: this.graphics.lsfgTargetRate,
                 shaderChainParams = strAt("EmuCore/GS/ShaderChainParams")?.let { raw ->
                 // Hand-editable file, so a malformed blob is a real possibility: keep the
                 // rest of the recovered settings rather than throwing the lot away.
@@ -1837,15 +1795,6 @@ data class Settings(
         put("EmuCore/GS", "ShaderChainEnabled", "bool", graphics.shaderChainEnabled.toString())
         put("EmuCore/GS", "ShaderChainPreset", "string", graphics.shaderChainPreset)
         put("EmuCore/GS", "ShaderChainScale", "int", graphics.shaderChainScale.coerceIn(25, 100).toString())
-        put("EmuCore/GS", "LsfgEnabled", "bool", graphics.lsfgEnabled.toString())
-        put("EmuCore/GS", "LsfgMultiplier", "int", graphics.lsfgMultiplier.toString())
-        put("EmuCore/GS", "LsfgDllPath", "string", graphics.lsfgDllPath)
-        put("EmuCore/GS", "LsfgPerformance", "bool", graphics.lsfgPerformance.toString())
-        put("EmuCore/GS", "LsfgFp16", "bool", graphics.lsfgFp16.toString())
-        // Clamped to the same 25..100 the native side enforces. A value outside it would be
-        // coerced there anyway, and the two disagreeing is how a slider ends up looking stuck.
-        put("EmuCore/GS", "LsfgFlowScale", "int", graphics.lsfgFlowScale.coerceIn(25, 100).toString())
-        put("EmuCore/GS", "LsfgTargetRate", "int", graphics.lsfgTargetRate.coerceIn(0, 1000).toString())
         // Parameter overrides, as one opaque JSON blob. Nothing in emucore reads this key —
         // there is no GSConfig field behind it, and the live values reach the renderer via
         // the push below, not through here. It is written so the map survives the same
@@ -2211,16 +2160,6 @@ data class Settings(
         put("shaderChainPreset", graphics.shaderChainPreset)
         put("shaderChainScale", graphics.shaderChainScale)
         put("shaderChainParams", shaderChainParamsToJson(graphics.shaderChainParams))
-        // These five were missing from the JSON round-trip entirely, which IS the persistence
-        // format — so every LSFG choice, the imported DLL path included, was thrown away the
-        // moment the app was restarted.
-        put("lsfgEnabled", graphics.lsfgEnabled)
-        put("lsfgMultiplier", graphics.lsfgMultiplier)
-        put("lsfgDllPath", graphics.lsfgDllPath)
-        put("lsfgPerformance", graphics.lsfgPerformance)
-        put("lsfgFp16", graphics.lsfgFp16)
-        put("lsfgFlowScale", graphics.lsfgFlowScale)
-        put("lsfgTargetRate", graphics.lsfgTargetRate)
         put("casMode", graphics.casMode)
         put("casSharpness", graphics.casSharpness)
         put("upscaler", graphics.upscaler)
@@ -2626,13 +2565,6 @@ data class Settings(
                     shaderChainScale = json.optInt("shaderChainScale", def.graphics.shaderChainScale),
                     shaderChainParams = json.optJSONObject("shaderChainParams")
                     ?.let { shaderChainParamsFromJson(it) } ?: def.graphics.shaderChainParams,
-                    lsfgEnabled = json.optBoolean("lsfgEnabled", def.graphics.lsfgEnabled),
-                    lsfgMultiplier = json.optInt("lsfgMultiplier", def.graphics.lsfgMultiplier),
-                    lsfgDllPath = json.optString("lsfgDllPath", def.graphics.lsfgDllPath),
-                    lsfgPerformance = json.optBoolean("lsfgPerformance", def.graphics.lsfgPerformance),
-                    lsfgFp16 = json.optBoolean("lsfgFp16", def.graphics.lsfgFp16),
-                    lsfgFlowScale = json.optInt("lsfgFlowScale", def.graphics.lsfgFlowScale),
-                    lsfgTargetRate = json.optInt("lsfgTargetRate", def.graphics.lsfgTargetRate),
                     casMode = json.optInt("casMode", def.graphics.casMode),
                     casSharpness = json.optInt("casSharpness", def.graphics.casSharpness),
                     upscaler = json.optInt("upscaler", def.graphics.upscaler),
@@ -2883,13 +2815,6 @@ data class Settings(
             if (current.graphics.shaderChainPreset   != base.graphics.shaderChainPreset)   j.put("shaderChainPreset", current.graphics.shaderChainPreset)
             if (current.graphics.shaderChainScale    != base.graphics.shaderChainScale)    j.put("shaderChainScale", current.graphics.shaderChainScale)
             if (current.graphics.shaderChainParams   != base.graphics.shaderChainParams)   j.put("shaderChainParams", shaderChainParamsToJson(current.graphics.shaderChainParams))
-            if (current.graphics.lsfgEnabled         != base.graphics.lsfgEnabled)         j.put("lsfgEnabled", current.graphics.lsfgEnabled)
-            if (current.graphics.lsfgMultiplier      != base.graphics.lsfgMultiplier)      j.put("lsfgMultiplier", current.graphics.lsfgMultiplier)
-            if (current.graphics.lsfgDllPath         != base.graphics.lsfgDllPath)         j.put("lsfgDllPath", current.graphics.lsfgDllPath)
-            if (current.graphics.lsfgPerformance     != base.graphics.lsfgPerformance)     j.put("lsfgPerformance", current.graphics.lsfgPerformance)
-            if (current.graphics.lsfgFp16            != base.graphics.lsfgFp16)            j.put("lsfgFp16", current.graphics.lsfgFp16)
-            if (current.graphics.lsfgFlowScale       != base.graphics.lsfgFlowScale)       j.put("lsfgFlowScale", current.graphics.lsfgFlowScale)
-            if (current.graphics.lsfgTargetRate      != base.graphics.lsfgTargetRate)      j.put("lsfgTargetRate", current.graphics.lsfgTargetRate)
             if (current.graphics.casMode             != base.graphics.casMode)             j.put("casMode", current.graphics.casMode)
             if (current.graphics.casSharpness        != base.graphics.casSharpness)        j.put("casSharpness", current.graphics.casSharpness)
             if (current.graphics.upscaler            != base.graphics.upscaler)            j.put("upscaler", current.graphics.upscaler)
@@ -3241,13 +3166,6 @@ data class Settings(
             shaderChainParams = if (overrides.has("shaderChainParams")) {
                 shaderChainParamsFromJson(overrides.optJSONObject("shaderChainParams"))
             } else base.graphics.shaderChainParams,
-                lsfgEnabled = if (overrides.has("lsfgEnabled")) overrides.getBoolean("lsfgEnabled") else base.graphics.lsfgEnabled,
-                lsfgMultiplier = if (overrides.has("lsfgMultiplier")) overrides.getInt("lsfgMultiplier") else base.graphics.lsfgMultiplier,
-                lsfgDllPath = if (overrides.has("lsfgDllPath")) overrides.getString("lsfgDllPath") else base.graphics.lsfgDllPath,
-                lsfgPerformance = if (overrides.has("lsfgPerformance")) overrides.getBoolean("lsfgPerformance") else base.graphics.lsfgPerformance,
-                lsfgFp16 = if (overrides.has("lsfgFp16")) overrides.getBoolean("lsfgFp16") else base.graphics.lsfgFp16,
-                lsfgFlowScale = if (overrides.has("lsfgFlowScale")) overrides.getInt("lsfgFlowScale") else base.graphics.lsfgFlowScale,
-                lsfgTargetRate = if (overrides.has("lsfgTargetRate")) overrides.getInt("lsfgTargetRate") else base.graphics.lsfgTargetRate,
                 casMode = if (overrides.has("casMode")) overrides.getInt("casMode") else base.graphics.casMode,
                 casSharpness = if (overrides.has("casSharpness")) overrides.getInt("casSharpness") else base.graphics.casSharpness,
                 upscaler = if (overrides.has("upscaler")) overrides.getInt("upscaler") else base.graphics.upscaler,

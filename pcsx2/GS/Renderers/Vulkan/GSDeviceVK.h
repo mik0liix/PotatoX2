@@ -81,13 +81,7 @@ public:
 		/// GSDynamicFeedbackLoopPolicy.h.
 		bool vk_ext_attachment_feedback_loop_dynamic_state : 1;
 		bool vk_ext_fragment_shader_interlock : 1;
-		/// Both are required by the LSFG frame-generation shaders and by NOTHING else in the
-		/// renderer. They are requested anyway whenever the driver really has them, because the
-		/// alternative is recreating the device when frame generation is switched on.
-		bool vk_khr_vulkan_memory_model : 1;   ///< shaders declare the Vulkan memory model
-		bool vk_ext_robustness2_null_descriptor : 1; ///< nullDescriptor only; not the robust-access bits
-		/// shaderFloat16, for LSFG's half-precision shaders. Unlike the two above it is asked for
-		/// only while GSConfig.LsfgFp16 is on, so nobody else's device changes.
+		/// shaderFloat16, asked for only while the half-precision colour option is on.
 		bool vk_khr_shader_float16_int8 : 1;
 		/// VK_KHR_shader_float_controls with shaderRoundingModeRTZFloat16: the half-precision colour
 		/// option's exact 16-bit truncation (tfx.glsl HALF_RTZ). Asked for only while that option is on.
@@ -1016,10 +1010,6 @@ private:
 	void RenderImGui();
 	void RenderBlankFrame();
 
-	/// Brings frame generation up or down to match the settings, rebuilding the swap chain first when
-	/// it does not suit frame generation. Called from DoBeginPresent before the acquire, and nowhere
-	/// a recorded command buffer uses the swap chain.
-	void UpdateFrameGeneration();
 	/// Auto settings (AutoPlace::Trials): the present mode, the swap chain's image count and the present thread,
 	/// tried in slow scenes and kept per game and GPU. Called from DoBeginPresent before the acquire; a bench property
 	/// that sets one of them (vkpmode, vkimages, vkpresent) takes that lever out.
@@ -1033,7 +1023,6 @@ private:
 	bool m_auto_pthread_off = false;  // the trials' present thread lever: no present thread
 	u64 m_auto_pm_last = 0;           // timer value of the last present counted
 	u64 m_auto_start = 0;             // timer value when the trials were set up for this game
-	bool RebuildSwapChainForFrameGeneration();
 
 	void DestroyResources();
 
@@ -1078,12 +1067,6 @@ public:
 	__fi VkSampler GetPointSampler() const { return m_point_sampler; }
 	__fi VkSampler GetLinearSampler() const { return m_linear_sampler; }
 
-	/// What frame generation needs to draw the ImGui overlay onto its generated frames the way
-	/// RenderImGui draws it onto the real one.
-	__fi VkPipeline GetImGuiPipeline() const { return m_imgui_pipeline; }
-	__fi VkPipelineLayout GetUtilityPipelineLayout() const { return m_utility_pipeline_layout; }
-	__fi VkDescriptorSetLayout GetUtilityDescriptorSetLayout() const { return m_utility_ds_layout; }
-	__fi bool UsesPushDescriptors() const { return m_use_push_descriptors; }
 
 	RenderAPI GetRenderAPI() const override;
 	bool HasSurface() const override;

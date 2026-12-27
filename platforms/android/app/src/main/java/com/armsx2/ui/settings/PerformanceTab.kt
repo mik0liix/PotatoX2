@@ -449,33 +449,6 @@ fun PerformanceTab(state: MutableState<Settings>) {
                 field = "frameSkip",
             )
         }
-        // Frame generation. Its own group above the speedhacks because it is not one: it
-        // changes what is PRESENTED, not what is emulated, and it is the only row here that
-        // depends on a file the user has to supply. Github flavour only — the section
-        // returns immediately when BuildConfig.LSFG is false.
-        SettingsDivider()
-        com.armsx2.ui.common.LsfgSection(
-            enabled = s.graphics.lsfgEnabled,
-            multiplier = s.graphics.lsfgMultiplier,
-            dllPath = s.graphics.lsfgDllPath,
-            performance = s.graphics.lsfgPerformance,
-            fp16 = s.graphics.lsfgFp16,
-            flowScale = s.graphics.lsfgFlowScale,
-            targetRate = s.graphics.lsfgTargetRate,
-        ) { on, mult, dll, perf, flow, target, half ->
-            apply(s.copy(
-                graphics = s.graphics.copy(
-                    lsfgEnabled = on,
-                    lsfgMultiplier = mult,
-                    lsfgDllPath = dll,
-                    lsfgPerformance = perf,
-                    lsfgFp16 = half,
-                    lsfgFlowScale = flow,
-                    lsfgTargetRate = target,
-                ),
-            ))
-        }
-
         SettingsDivider()
         CollapsibleSection(str("perf.advancedSpeedhacks.title")) {
             Spacer(Modifier.height(8.dp))

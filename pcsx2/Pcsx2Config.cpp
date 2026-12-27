@@ -966,13 +966,6 @@ bool Pcsx2Config::GSOptions::OptionsAreEqual(const GSOptions& right) const
 		OpEqu(ShaderChainPreset) &&
 		OpEqu(ShaderChainScale) &&
 
-		OpEqu(LsfgEnabled) &&
-		OpEqu(LsfgMultiplier) &&
-		OpEqu(LsfgDllPath) &&
-		OpEqu(LsfgPerformance) &&
-		OpEqu(LsfgFp16) &&
-		OpEqu(LsfgFlowScale) &&
-		OpEqu(LsfgTargetRate) &&
 
 
 		OpEqu(Adapter) &&
@@ -1259,16 +1252,6 @@ void Pcsx2Config::GSOptions::LoadSave(SettingsWrapper& wrap)
 	SettingsWrapEntryEx(ShaderChainEnabled, "ShaderChainEnabled");
 	SettingsWrapEntryEx(ShaderChainPreset, "ShaderChainPreset");
 	SettingsWrapEntryEx(ShaderChainScale, "ShaderChainScale");
-
-	SettingsWrapEntryEx(LsfgEnabled, "LsfgEnabled");
-	// Bitfield, not Entry: LsfgMultiplier is a u8, and the plain entry wrapper has no
-	// overload for one — the same reason CAS_Sharpness above uses it.
-	SettingsWrapBitfieldEx(LsfgMultiplier, "LsfgMultiplier");
-	SettingsWrapEntryEx(LsfgDllPath, "LsfgDllPath");
-	SettingsWrapEntryEx(LsfgPerformance, "LsfgPerformance");
-	SettingsWrapEntryEx(LsfgFp16, "LsfgFp16");
-	SettingsWrapBitfieldEx(LsfgFlowScale, "LsfgFlowScale");
-	SettingsWrapBitfieldEx(LsfgTargetRate, "LsfgTargetRate");
 
 
 	SettingsWrapEntry(Adapter);

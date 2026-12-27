@@ -301,12 +301,5 @@ private val BASE_SEARCH_INDEX: List<SettingsSearchEntry> = listOf(
     SettingsSearchEntry("patches.hostFs.label", true, SettingsCategory.Patches),
 )
 
-/**
- * Everything searchable, plus whatever the flavour adds.
- *
- * The frame-generation rows come from a flavoured list rather than sitting in the one above. In
- * the play build they would otherwise still be indexed while the section they point at was
- * compiled out — searching would offer a result that renders its own key as its title and leads
- * nowhere.
- */
-internal val SETTINGS_SEARCH_INDEX: List<SettingsSearchEntry> = BASE_SEARCH_INDEX + LSFG_SEARCH_INDEX
+/** Everything searchable. */
+internal val SETTINGS_SEARCH_INDEX: List<SettingsSearchEntry> = BASE_SEARCH_INDEX

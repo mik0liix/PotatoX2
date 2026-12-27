@@ -2662,13 +2662,5 @@ private val BASE_EN: Map<String, String> = mapOf(
 
 /**
  * The canonical English table.
- *
- * Split so the frame-generation strings can be ABSENT from the play build rather than merely
- * unreachable in it. They are the only user-visible text in the app naming a third-party product,
- * and a Kotlin map literal is compiled in whatever any runtime flag says — a BuildConfig.LSFG
- * guard on the UI keeps the rows from being drawn while every one of these strings still sits in
- * the play dex in plain text, findable by anyone who searches for them.
- *
- * See I18nLsfg.kt in the github and play source sets.
  */
-val EN: Map<String, String> = BASE_EN + LSFG_EN + SLOTSYNC_EN
+val EN: Map<String, String> = BASE_EN + SLOTSYNC_EN
