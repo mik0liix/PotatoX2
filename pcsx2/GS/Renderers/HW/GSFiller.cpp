@@ -595,7 +595,8 @@ namespace GSFiller
 		}
 		if (most * 512.0 < 1.5)
 			return false;
-		// The game never waits for a filler.
+		// Last, it may wait a little for the picture before to be handed over (not with the motion thread shut out).
+		lock.unlock();
 		if (!g_gs_device->CanPresentNow())
 			return false;
 		s_filled = true;
