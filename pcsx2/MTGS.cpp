@@ -319,6 +319,7 @@ std::atomic<u32> g_drop_frames{0}, g_drop_dropped{0}; // the game's frames, and 
 extern float g_limiter_late; // VMManager.cpp: frames behind the limiter at the last vsync start (less than 0: ahead)
 bool g_drop_vu = false; // EE thread: VU1 programs started now belong to a dropped frame
 
+extern bool g_split_skip; // Interpreter.cpp, SplitLab
 static void DecideDrop()
 {
 	static u64 shown[2];
@@ -343,6 +344,11 @@ static void DecideDrop()
 		g_drop_dropped.fetch_add(work, std::memory_order_relaxed);
 	}
 	g_drop_vu = work && level > 1;
+	// The trial's stubs in the game's memory ask this word whether the frame is a dropped one.
+	static bool split_was = false;
+	if (g_split_skip || split_was)
+		*reinterpret_cast<u32*>(eeMem->Main + 0xFC03C) = g_split_skip && work;
+	split_was = g_split_skip;
 	const u32 n = g_drop_sent.load(std::memory_order_relaxed);
 	g_drop_bits[n & 63].store((work ? 1 : 0) | (shows ? 2 : 0), std::memory_order_relaxed);
 	g_drop_sent.store(n + 1, std::memory_order_release);
