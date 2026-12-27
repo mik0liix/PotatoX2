@@ -97,7 +97,9 @@ class GameLibraryRepository(private val context: Context) {
             if (rawRoot?.isDirectory == true) {
                 scanRawDirectory(rawRoot, collected, 0, maxDepth = maxDepth)
             } else {
-                DocumentFile.fromTreeUri(context, uri)?.let { scanDocumentTree(it, collected, 0, maxDepth) }
+                // Throws on what is no tree URI: one bad folder must not cost the others their games.
+                runCatching { DocumentFile.fromTreeUri(context, uri) }.getOrNull()
+                    ?.let { scanDocumentTree(it, collected, 0, maxDepth) }
             }
         }
         collected.values.sortedBy { it.title.lowercase() }.also { saveCache(directories, withoutSubfolders, it) }

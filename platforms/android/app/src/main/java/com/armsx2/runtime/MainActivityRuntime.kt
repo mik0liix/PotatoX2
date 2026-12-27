@@ -371,6 +371,9 @@ open class MainActivityRuntime : ComponentActivity() {
          *  URI is malformed or its volume ID isn't translatable. */
         fun resolveTreeUriToPosix(uriString: String?): String? {
             val raw = uriString ?: return null
+            // Already a path on disk, as a settings file written by hand or by a tool has it.
+            if (raw.startsWith("/")) return raw
+            if (raw.startsWith("file:")) return raw.toUri().path
             val uri = try {
                 raw.toUri() } catch (_: Exception) { return null }
             val docId = try {
