@@ -16,13 +16,15 @@
 
 <sub>A real screen from the console, in play, with Potato mode on and only five of its eight cores left on.</sub>
 
+**The same fight in God of War II on an Anbernic RG405M: ARMSX2 3.0.1 shows 18 frames a second, PotatoX2 shows 60.<br>All of them real frames, without Potato mode.** [How it was measured](#against-armsx2)
+
 </div>
 
 ## What it is
 
 A changed version of [ARMSX2](https://github.com/ARMSX2/ARMSX2), which is itself built on [PCSX2](https://pcsx2.net). **Most of the code is theirs**; about 34 thousand lines of the emulator's core are new here. Without their years of work this would not exist. Thank you!
 
-This is a **first test version**. It was made and tested mostly on one device and one game.
+This is a **first test version**. It was made and tested mostly on one device, and mostly in God of War II.
 
 ## What is new
 
@@ -54,14 +56,16 @@ If your game runs well already, leave it off.
 
 ## Against ARMSX2
 
-The same fight in God of War II, the same Anbernic RG405M at its normal clocks, each run started equally cool, 22 December 2026. Pictures per second that reached the screen, **without** Potato mode, which did not exist yet:
+Pictures per second that reached the screen, **without** Potato mode. Anbernic RG405M at its normal clocks, the same saved fights, the same default settings, each run started from a cooled chip, 27 December 2026:
 
-| | Three runs | Average |
-|---|---|---|
-| ARMSX2 3.0.1, the version we started from | 18.8 / 18.1 / 17.5 | **18.1** |
-| Ours of that day | 48.8 / 44.8 / 43.8 | **45.8** |
+| | ARMSX2 3.0.1, the version we started from | PotatoX2, the released version | |
+|---|---|---|---|
+| **God of War II**, the game's full rate is 60 | 19.0 / 18.1 / 18.2 = **18.4** | 59.9 / 59.8 / 59.9 = **59.9** | **3.2 times** |
+| **Dragon Ball Z Sparking! Meteor**, full rate 30 | 17.1 / 17.1 / 17.2 = **17.1** | 29.4 / 29.3 / 29.3 = **29.3** | **1.7 times** |
 
-About **2.5 times** as many. ARMSX2 ran with its default settings on the device's own Mali driver, ours with the built-in one, so a part of the gain is the driver. One game, one place, one device: elsewhere it will differ. That build is older than the released one: more speed work went in after it, but the comparison has not been repeated since.
+Dragon Ball cannot make fewer frames by itself, so 17 of 30 there means a fight in slow motion.
+
+What these numbers are **not**: a promise for every game and device. Two games, one device, 40 seconds of a fight at a time. Ours keeps the chip busier and hotter, so a long session can be slower than this: in ordinary play the heavy places of God of War II gave 52 to 60. ARMSX2 ran on the device's own Mali driver, ours on the built-in one, so a part of the gain is the driver.
 
 ## What we measured in play
 
@@ -78,7 +82,7 @@ What these numbers are **not**: one person's play sessions, not a laboratory tes
 
 ## What we do not know
 
-- **Other games.** God of War II was tested the most, Dragon Ball Z Sparking! Meteor some, on earlier builds. The rest is up to you to find out.
+- **Other games.** God of War II was tested the most, Dragon Ball Z Sparking! Meteor and SpongeBob: Battle for Bikini Bottom a little. The rest is up to you to find out.
 - **Other phones.** A friend's Redmi 9 runs God of War II well, in his words. Phones with Adreno graphics have not been tried.
 - How much Potato mode gives in games that cannot make fewer frames by themselves: we have no good numbers yet.
 
