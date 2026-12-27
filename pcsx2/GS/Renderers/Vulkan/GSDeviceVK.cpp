@@ -3752,6 +3752,7 @@ void GSDeviceVK::Destroy()
 	// destroying it here would leave the frontend tearing down a dead device.
 	// Every recorded call made, the link's thread stopped, the driver's functions back.
 	VKRec::Uninstall();
+	VKPacing::DeviceDestroying();
 
 	if (m_device != VK_NULL_HANDLE)
 		if (!(VKLibretro::Active && VKLibretro::Init.device == m_device))

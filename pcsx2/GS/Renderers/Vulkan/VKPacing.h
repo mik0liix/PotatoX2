@@ -21,6 +21,7 @@
 #include <swappy/swappyVk.h>
 // Weak: the app links Swappy (emucore); tools that link the core without it (eerunner) see null and pace nothing.
 #pragma weak SwappyVk_destroySwapchain
+#pragma weak SwappyVk_destroyDevice
 #pragma weak SwappyVk_initAndGetRefreshCycleDuration
 #pragma weak SwappyVk_setWindow
 #pragma weak SwappyVk_setAutoSwapInterval
@@ -55,12 +56,53 @@ namespace VKPacing
 		return on && SwappyVk_queuePresent && ArmsxGetPacingActivity && ArmsxGetJavaVM && ArmsxGetPacingActivity() != nullptr;
 	}
 
-	inline void* GetProc(const char* name)
+	inline void* GetDriverProc(const char* name)
 	{
 		if (s_device)
 			if (PFN_vkVoidFunction f = vkGetDeviceProcAddr(s_device, name))
 				return reinterpret_cast<void*>(f);
 		return reinterpret_cast<void*>(vkGetInstanceProcAddr(s_instance, name));
+	}
+
+	// Swappy asks for these once in the life of the process and keeps the addresses. The driver is unloaded with the game
+	// and lies elsewhere for the next one, so a second game crashed in its first present. Swappy gets functions of ours that
+	// call the driver of the device there is now. (Not the vk* globals: the record link puts its own functions there.)
+	template <typename F, F* Slot>
+	struct Forward;
+	template <typename R, typename... A, R(VKAPI_PTR** Slot)(A...)>
+	struct Forward<R(VKAPI_PTR*)(A...), Slot>
+	{
+		static VKAPI_ATTR R VKAPI_CALL Call(A... a) { return (*Slot)(a...); }
+	};
+
+#define ARMSX2_PACING_CALLS(X) \
+	X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkCmdSetEvent) X(vkCreateCommandPool) X(vkCreateEvent) \
+	X(vkCreateFence) X(vkCreateSemaphore) X(vkDestroyCommandPool) X(vkDestroyEvent) X(vkDestroyFence) \
+	X(vkDestroySemaphore) X(vkEndCommandBuffer) X(vkFreeCommandBuffers) X(vkGetFenceStatus) X(vkQueueSubmit) \
+	X(vkResetFences) X(vkWaitForFences) X(vkQueuePresentKHR) X(vkGetDeviceProcAddr)
+
+	struct DriverCalls
+	{
+#define X(name) static inline PFN_##name p_##name = nullptr;
+		ARMSX2_PACING_CALLS(X)
+#undef X
+	};
+
+	inline void ReadDriverCalls()
+	{
+#define X(name) DriverCalls::p_##name = reinterpret_cast<PFN_##name>(GetDriverProc(#name));
+		ARMSX2_PACING_CALLS(X)
+#undef X
+	}
+
+	inline void* GetProc(const char* name)
+	{
+#define X(fn) \
+	if (!std::strcmp(name, #fn)) \
+		return DriverCalls::p_##fn ? reinterpret_cast<void*>(&Forward<PFN_##fn, &DriverCalls::p_##fn>::Call) : nullptr;
+		ARMSX2_PACING_CALLS(X)
+#undef X
+		return GetDriverProc(name);
 	}
 
 	// Before vkCreateDevice: the extension Swappy times presents with, when the device has it.
@@ -80,10 +122,20 @@ namespace VKPacing
 			return;
 		s_instance = instance;
 		s_device = device;
+		ReadDriverCalls();
 		static const SwappyVkFunctionProvider provider = {
 			[]() { return true; }, [](const char* name) { return GetProc(name); }, []() {}};
 		SwappyVk_setFunctionProvider(&provider);
 		SwappyVk_setQueueFamilyIndex(device, present_queue, present_family);
+	}
+
+	// Before vkDestroyDevice, with no swap chain left.
+	inline void DeviceDestroying()
+	{
+		if (s_device != VK_NULL_HANDLE && SwappyVk_destroyDevice)
+			SwappyVk_destroyDevice(s_device);
+		s_device = VK_NULL_HANDLE;
+		s_instance = VK_NULL_HANDLE;
 	}
 
 	inline void ChainDestroying(VkSwapchainKHR chain)
@@ -146,6 +198,7 @@ namespace VKPacing
 {
 	inline void NoteDeviceExtensions(VkPhysicalDevice, const VkExtensionProperties*, u32) {}
 	inline void DeviceCreated(VkInstance, VkDevice, VkQueue, u32) {}
+	inline void DeviceDestroying() {}
 	inline void ChainDestroying(VkSwapchainKHR) {}
 	inline void ChainCreated(VkPhysicalDevice, VkSwapchainKHR, void*) {}
 	inline bool ForceFifo() { return false; }
