@@ -1542,7 +1542,11 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 			g_gs_device->RemotePlayVSync(nullptr, GSVector4::zero(), GSVector4::zero());
 #endif
 		if (GSFiller::g_at.load(std::memory_order_relaxed) != 0) [[unlikely]]
-			GSFiller::NewPicture(blank_frame ? nullptr : current, src_uv, draw_rect);
+		{
+			const auto& d = PCRTCDisplays.PCRTCDisplays;
+			GSFiller::NewPicture(blank_frame ? nullptr : current, src_uv, draw_rect,
+				{d[0].enabled ? static_cast<u32>(d[0].Block()) : ~0u, d[1].enabled ? static_cast<u32>(d[1].Block()) : ~0u});
+		}
 		else if (GSFiller::HoldsAnything()) [[unlikely]]
 			GSFiller::Release();
 

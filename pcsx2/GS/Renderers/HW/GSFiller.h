@@ -5,6 +5,7 @@
 
 #include "GS/Renderers/Common/GSDevice.h"
 
+#include <array>
 #include <atomic>
 #include <memory>
 
@@ -17,12 +18,22 @@ namespace GSFiller
 	/// 0: off. n: shown on the n-th vsync that brings no new picture. Any thread.
 	extern std::atomic<int> g_at;
 
-	/// GS thread, before a draw into a target as large as the display. `clears`: a new scene starts. `overlay`: a small
-	/// textured draw that neither tests nor writes depth.
-	void SeeDraw(GSTexture* rt, const GSTexture* from, bool clears, bool overlay, bool whole);
+	enum class Draw
+	{
+		SceneStart, // colour and depth of the whole display cleared
+		DepthClear, // only its depth
+		Overlay, // a small textured draw that neither tests nor writes depth
+		Whole, // another one that covers the display
+		Other,
+	};
+
+	/// GS thread, before a draw into a target as large as the display. `rt` may be null for the two clears: a clear may never
+	/// become a draw. `block`: where in the GS's memory it draws.
+	void SeeDraw(Draw kind, GSTexture* rt, const GSTexture* from, u32 block);
 
 	/// GS thread, outside the present: a new picture is about to be shown.
-	void NewPicture(GSTexture* picture, const GSVector4& src_uv, const GSVector4& draw_rect);
+	/// `blocks`: what the display's two circuits read, ~0 for one that is off.
+	void NewPicture(GSTexture* picture, const GSVector4& src_uv, const GSVector4& draw_rect, const std::array<u32, 2>& blocks);
 
 	/// GS thread: a vsync without a new picture. True if a filler is to be shown now with Show.
 	bool Repeat();

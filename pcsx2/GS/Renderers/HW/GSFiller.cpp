@@ -302,6 +302,7 @@ namespace GSFiller
 			GSTexture* tex = nullptr;
 			bool good = false; // nothing was drawn over the whole picture after the world was taken
 			u32 number = 0;
+			u32 block = 0; // where the game drew it
 		};
 		// A game draws a frame in one place and copies it to where the display reads, often only at the start of the next frame:
 		// a vsync in between shows the frame before. So a world waits until its own frame is copied.
@@ -310,9 +311,12 @@ namespace GSFiller
 		int s_finished = -1; // the last one copied
 		int s_shown = -1; // on the screen
 		bool s_new_finished = false; // since the last picture
-		u32 s_worlds = 0, s_last_copied = 0; // number of the last one taken, and of the last one copied
-		u32 s_frame = 0, s_took_in = 0; // scenes, and the one it was taken in
+		u32 s_worlds = 0; // number of the last one taken
+		u32 s_frame = 8, s_took_in = 0; // scenes, and the one it was taken in
 		u32 s_took_at = 0; // vsync
+		u32 s_draws = 0, s_draws_before = 0; // of this frame, and of the one before
+		u32 s_cleared_in = 0; // the last scene after which the depth was cleared once more
+		bool s_done_scene = false; // that clear was seen, the world is not taken yet
 		GSVector2i s_size = {};
 		GSTexture* s_half = nullptr;
 		GSTexture* s_small = nullptr;
@@ -344,7 +348,6 @@ namespace GSFiller
 			s_finished = std::exchange(s_taken, -1);
 			s_took_from = nullptr;
 			s_new_finished = s_finished >= 0;
-			s_last_copied = s_worlds;
 		}
 
 		void Drop()
@@ -444,14 +447,54 @@ namespace GSFiller
 		}
 	} // namespace
 
-	void SeeDraw(GSTexture* rt, const GSTexture* from, bool clears, bool overlay, bool whole)
+	namespace
 	{
-		if (clears)
+		/// The world is complete in `rt`: a copy of it, and a small one for its motion.
+		void TakeWorld(GSTexture* rt, u32 block)
+		{
+			if (s_size.x == 0 || rt->GetWidth() < s_size.x || rt->GetHeight() < s_size.y)
+				return;
+			const bool again = s_taken >= 0 && s_took_in == s_frame;
+			if (s_taken < 0)
+			{
+				s_taken = 0;
+				while (s_taken == s_shown || s_taken == s_finished)
+					s_taken++;
+			}
+			Sheet& to = s_sheet[s_taken];
+			const float w = static_cast<float>(s_size.x), h = static_cast<float>(s_size.y);
+			g_gs_device->StretchRectAuto(rt, GSVector4(0.0f, 0.0f, w / rt->GetWidth(), h / rt->GetHeight()), to.tex, GSVector4(0.0f, 0.0f, w, h), Filter::Nearest);
+			to.good = true;
+			to.block = block;
+			s_took_from = rt;
+			s_took_in = s_frame;
+			if (again)
+				return;
+			to.number = ++s_worlds;
+			// Its motion is wanted as early as can be: the display may still show the frame before.
+			const int step = std::clamp(static_cast<int>(s_vsync - s_took_at), 1, 6);
+			s_took_at = s_vsync;
+			const auto free = std::find_if(std::begin(s_reads), std::end(s_reads), [](const Read& r) { return r.picture == 0; });
+			if (free == std::end(s_reads))
+				return;
+			g_gs_device->StretchRectAuto(to.tex, GSVector4(0.0f, 0.0f, 0.5f, 1.0f), s_half, GSVector4(0.0f, 0.0f, W * 2.0f, H * 2.0f), Filter::Biln);
+			g_gs_device->StretchRectAuto(s_half, s_small, Filter::Biln);
+			free->tex->CopyFromTexture(GSVector4i(0, 0, W, H), s_small, GSVector4i(0, 0, W, H), 0, true);
+			free->picture = to.number;
+			free->step = step;
+		}
+	} // namespace
+
+	void SeeDraw(Draw kind, GSTexture* rt, const GSTexture* from, u32 block)
+	{
+		if (kind == Draw::SceneStart)
 		{
 			// Only frames that had a scene teach: a movie or a menu has none.
 			s_learned = s_changes;
 			s_changes = 0;
 			s_scene = true;
+			s_draws_before = std::exchange(s_draws, 0);
+			s_done_scene = false;
 			s_frame++;
 			// The vsync of a gap follows its picture at once when the GS is behind, so what the GPU has finished is looked for
 			// here and at the status bar too: the motion of the picture before is then known by the time it is needed.
@@ -459,10 +502,28 @@ namespace GSFiller
 				Collect();
 			return;
 		}
-		if (!overlay)
+		// Many games clear the depth once more when the scene is done, and draw the status bar on that: the exact place. Early in
+		// a frame it is another thing, a sky behind the scene.
+		if (kind == Draw::DepthClear && s_cleared_in != s_frame && s_draws * 2 > s_draws_before && s_draws > 8)
+		{
+			s_done_scene = true;
+			s_cleared_in = s_frame;
+		}
+		if (!rt)
+			return;
+		if (std::exchange(s_done_scene, false))
+		{
+			if (s_size.x != 0)
+				Collect();
+			TakeWorld(rt, block);
+		}
+		s_draws++;
+		if (kind == Draw::DepthClear)
+			return;
+		if (kind != Draw::Overlay)
 		{
 			s_scene = true;
-			if (whole && s_took_from)
+			if (kind == Draw::Whole && s_took_from)
 			{
 				if (from == s_took_from && rt != from)
 					Finish(); // the finished frame goes to where the display reads
@@ -471,43 +532,18 @@ namespace GSFiller
 			}
 			return;
 		}
+		// Without such a clear: the last change from the scene to small draws without depth, counted in the frame before.
 		if (!std::exchange(s_scene, false))
 			return;
 		s_changes++;
 		if (s_size.x != 0)
 			Collect();
-		if (s_changes < s_learned || s_size.x == 0 || !rt || rt->GetWidth() < s_size.x || rt->GetHeight() < s_size.y)
+		if (s_changes < s_learned || s_frame - s_cleared_in <= 3) // (a shadow map cleared on its own counts as a scene too)
 			return;
-		const bool again = s_taken >= 0 && s_took_in == s_frame;
-		if (s_taken < 0)
-		{
-			s_taken = 0;
-			while (s_taken == s_shown || s_taken == s_finished)
-				s_taken++;
-		}
-		Sheet& to = s_sheet[s_taken];
-		const float w = static_cast<float>(s_size.x), h = static_cast<float>(s_size.y);
-		g_gs_device->StretchRectAuto(rt, GSVector4(0.0f, 0.0f, w / rt->GetWidth(), h / rt->GetHeight()), to.tex, GSVector4(0.0f, 0.0f, w, h), Filter::Nearest);
-		to.good = true;
-		s_took_from = rt;
-		s_took_in = s_frame;
-		if (again)
-			return;
-		to.number = ++s_worlds;
-		// Its motion is wanted as early as can be: the display may still show the frame before.
-		const int step = std::clamp(static_cast<int>(s_vsync - s_took_at), 1, 6);
-		s_took_at = s_vsync;
-		const auto free = std::find_if(std::begin(s_reads), std::end(s_reads), [](const Read& r) { return r.picture == 0; });
-		if (free == std::end(s_reads))
-			return;
-		g_gs_device->StretchRectAuto(to.tex, GSVector4(0.0f, 0.0f, 0.5f, 1.0f), s_half, GSVector4(0.0f, 0.0f, W * 2.0f, H * 2.0f), Filter::Biln);
-		g_gs_device->StretchRectAuto(s_half, s_small, Filter::Biln);
-		free->tex->CopyFromTexture(GSVector4i(0, 0, W, H), s_small, GSVector4i(0, 0, W, H), 0, true);
-		free->picture = to.number;
-		free->step = step;
+		TakeWorld(rt, block);
 	}
 
-	void NewPicture(GSTexture* picture, const GSVector4& src_uv, const GSVector4& draw_rect)
+	void NewPicture(GSTexture* picture, const GSVector4& src_uv, const GSVector4& draw_rect, const std::array<u32, 2>& blocks)
 	{
 		s_vsync++;
 		s_shown_at = s_vsync;
@@ -519,9 +555,10 @@ namespace GSFiller
 		if (!picture || !Make(picture->GetSize()))
 			return;
 		Collect();
-		// A game that does not copy its frames to the display shows the one it has drawn.
-		if (s_taken >= 0 && s_worlds - s_last_copied > 8)
-			Finish(), s_last_copied = 0;
+		// A game that has the display read where it draws, two places in turn: its frame is finished once that place is shown.
+		// (within a row of pages: fields and scrolling start a few lines further on)
+		if (s_taken >= 0 && std::any_of(blocks.begin(), blocks.end(), [](u32 b) { return b != ~0u && std::abs(static_cast<s64>(b) - s_sheet[s_taken].block) < 256; }))
+			Finish();
 		if (!std::exchange(s_new_finished, false) || !s_sheet[s_finished].good)
 			return;
 		s_shown = s_finished;

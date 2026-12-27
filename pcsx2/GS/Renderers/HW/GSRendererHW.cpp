@@ -4491,15 +4491,21 @@ void GSRendererHW::Draw()
 	m_cached_ctx.FRAME = context->FRAME;
 	m_cached_ctx.ZBUF = context->ZBUF;
 
-	// The start of a scene, for the filler pictures: colour and depth of the whole display cleared. Seen here, since a clear
-	// may never become a draw.
-	if (GSFiller::g_at.load(std::memory_order_relaxed) != 0 && !PRIM->TME && context->FRAME.FBMSK == 0 && !context->ZBUF.ZMSK &&
+	// The filler pictures want to know where a scene starts and where its depth is cleared once it is done. Seen here, since a
+	// clear may never become a draw.
+	if (GSFiller::g_at.load(std::memory_order_relaxed) != 0 && !PRIM->TME && !context->ZBUF.ZMSK &&
 		(!context->TEST.ZTE || context->TEST.ZTST == ZTST_ALWAYS)) [[unlikely]]
 	{
 		const GSVector2i shown = PCRTCDisplays.GetFramebufferSize(-1);
 		if (shown.x > 0 && static_cast<int>(context->FRAME.FBW * 64) >= shown.x && m_vt.m_max.p.x - m_vt.m_min.p.x >= shown.x * 0.75f &&
 			m_vt.m_max.p.y - m_vt.m_min.p.y >= shown.y * 0.75f)
-			GSFiller::SeeDraw(nullptr, nullptr, true, false, true);
+		{
+			// Blending may be on and still replace the colour (the source alone, or an opaque one over it).
+			const GIFRegALPHA& a = context->ALPHA;
+			const bool replaces = !PRIM->ABE || (a.A == a.B && a.D == 0) || (a.A == 0 && a.B == 1 && a.C == 0 && a.D == 1 && m_vt.m_min.c.a >= 128);
+			const bool colour = context->FRAME.FBMSK == 0 && replaces;
+			GSFiller::SeeDraw(colour ? GSFiller::Draw::SceneStart : GSFiller::Draw::DepthClear, nullptr, nullptr, context->FRAME.Block());
+		}
 	}
 
 	if (IsBadFrame() || g_drop_now)
@@ -6987,8 +6993,13 @@ void GSRendererHW::Draw()
 		{
 			const bool whole = m_r.width() >= shown.x * 3 / 4 && m_r.height() >= shown.y * 3 / 4;
 			const bool always = !m_cached_ctx.TEST.ZTE || m_cached_ctx.TEST.ZTST == ZTST_ALWAYS;
+			GSFiller::Draw kind = GSFiller::Draw::Other;
+			if (whole)
+				kind = !PRIM->TME && always && !m_cached_ctx.ZBUF.ZMSK ? GSFiller::Draw::DepthClear : GSFiller::Draw::Whole;
+			else if (always && m_cached_ctx.ZBUF.ZMSK && PRIM->TME)
+				kind = GSFiller::Draw::Overlay;
 			const GSTexture* const from = !src ? nullptr : src->m_from_target ? src->m_from_target->m_texture : src->m_texture;
-			GSFiller::SeeDraw(rt->m_texture, from, false, !whole && always && m_cached_ctx.ZBUF.ZMSK && PRIM->TME, whole);
+			GSFiller::SeeDraw(kind, rt->m_texture, from, m_cached_ctx.FRAME.Block());
 		}
 	}
 
