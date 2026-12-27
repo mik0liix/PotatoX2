@@ -320,6 +320,7 @@ static u64 s_accumulated_gpu_ps_invocations = 0;
 
 #if defined(__ANDROID__)
 extern int g_android_affinity_mode;
+extern int g_ee_taken; // Counters.cpp
 extern std::atomic<u64> g_bench_gs_present_wait_ns;
 extern std::atomic<int> g_bench_vk_present_thread;
 extern std::atomic<int> g_bench_vk_images;
@@ -774,9 +775,9 @@ void PerformanceMetrics::Update(bool gs_register_write, bool fb_blit, bool is_sk
 			s_last_spin = now_ns;
 		}
 		char present_info[160];
-		std::snprintf(present_info, sizeof(present_info), " pres=%.2f pmode=%d gsb_spin_ms=%.3f",
+		std::snprintf(present_info, sizeof(present_info), " pres=%.2f pmode=%d gsb_spin_ms=%.3f taken=%d",
 			static_cast<double>(s_unskipped_frames_since_last_update) / std::max<double>(time, 1e-6),
-			g_bench_vk_pmode.load(std::memory_order_relaxed), gsb_spin_ms);
+			g_bench_vk_pmode.load(std::memory_order_relaxed), gsb_spin_ms, g_ee_taken);
 		char line[1800];
 		std::snprintf(line, sizeof(line),
 			"fps=%.2f vps=%.2f ft_min=%.2f ft_avg=%.2f ft_max=%.2f ee_ms=%.3f gs_ms=%.3f gsb_ms=%.3f vu_ms=%.3f iop_ms=%.3f "

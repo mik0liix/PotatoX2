@@ -120,6 +120,15 @@ namespace PotatoMode
 		// skipping 33 of 60 frames seen, the EE 14.2 ms a vsync, slowest quarter second 83% speed; pacing 36, 9.5 ms, 93%.
 		constexpr int kTake = 65, kTakeMost = 70, kTakeLeast = 45; // percent; under the least nothing changes
 		constexpr int kRest = 120, kRestMost = 1200; // vsyncs without a late one before time is given back
+		// Where the drawing is slow and the EE has little to do, what is left to it is enough for nearly every frame, and the
+		// game stays late (GoW2 in play: 39 frames at 43 of 60 vsyncs for a minute). There the most that is taken goes up until
+		// the frames do get fewer. It comes down when they are too few, and then stays down for a while: no swinging to and fro.
+		// With the most held at 46 to bring this about: 42.5 vsyncs without, 54.8 with, settled after two steps.
+		constexpr int kTakeEver = 88, kTakeStep = 3;
+		constexpr int kLook = 40; // vsyncs: the frame rate is counted anew every half second
+		constexpr float kManyFrames = 0.7f, kFewFrames = 0.45f; // of the vsyncs
+		constexpr int kNoRise = 600; // vsyncs after a step down
+		int s_most = kTakeMost, s_look = 0, s_no_rise = 0;
 		bool s_paces = false; // this game knows how
 		bool s_pacing = false;
 		int s_hold = 0, s_rest = kRest, s_given_back = 0;
@@ -133,6 +142,8 @@ namespace PotatoMode
 			s_rest = kRest;
 			s_given_back = kRest;
 			s_late_run = 0;
+			s_most = kTakeMost;
+			s_look = s_no_rise = 0;
 		}
 
 		// How far the game's own time gets: words of its memory with a float that grew evenly over an untouched run.
@@ -534,6 +545,25 @@ namespace PotatoMode
 		// A single vsync a little late is nothing, the pictures that wait for the screen cover it.
 		const bool giving_back = g_ee_taken > 0 && s_hold == 0;
 		s_late_run = late > 0.0f ? s_late_run + 1 : 0;
+		s_look = std::min(s_look + 1, kLook);
+		s_no_rise = std::max(s_no_rise - 1, 0);
+		if (s_look == kLook && g_ee_taken >= kTakeMost)
+		{
+			const float vsyncs = PerformanceMetrics::GetFPS(), frames = PerformanceMetrics::GetInternalFPS();
+			const int most = s_most;
+			if (late > 0.5f && s_no_rise == 0 && frames > vsyncs * kManyFrames)
+				s_most = std::min(s_most + kTakeStep, kTakeEver);
+			else if (s_most > kTakeMost && frames < vsyncs * kFewFrames)
+			{
+				s_most = std::max(s_most - kTakeStep, kTakeMost);
+				s_no_rise = kNoRise;
+			}
+			if (s_most != most)
+			{
+				g_ee_taken = s_most;
+				s_look = 0;
+			}
+		}
 		if (late > 0.5f || s_late_run >= 6)
 		{
 			s_late_run = 0;
@@ -541,7 +571,7 @@ namespace PotatoMode
 				s_rest = std::min(s_rest * 2, kRestMost);
 			else if (g_ee_taken == 0)
 				s_rest = kRest;
-			g_ee_taken = g_ee_taken < kTake ? kTake : std::min(g_ee_taken + 1, kTakeMost);
+			g_ee_taken = g_ee_taken < kTake ? kTake : std::min(g_ee_taken + 1, s_most);
 			s_hold = s_rest;
 		}
 		else if (s_hold > 0)
@@ -552,6 +582,7 @@ namespace PotatoMode
 		{
 			g_ee_taken = 0;
 			s_given_back = 0;
+			s_most = kTakeMost;
 		}
 	}
 
