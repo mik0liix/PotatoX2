@@ -43,6 +43,7 @@ namespace
 
 	constexpr u32 STUBS = 0x000FE000; // below the game's program, in memory it does not use
 	constexpr u32 STUB_BYTES = 0x40;
+	constexpr u32 BEGUN = 0x000FC034; // not 0: a picture was begun since it was last asked
 	constexpr u32 WISH = 0x000FC038;
 	constexpr u32 FLAG = 0x000FC03C; // on another page: a write beside code has it compiled again
 	constexpr u32 CODE_FROM = 0x00100000, CODE_TO = 0x00400000;
@@ -120,9 +121,9 @@ namespace
 
 	void WriteStubs()
 	{
-		// lui t8; lw t9, WISH; sw t9, FLAG; j begin; nop
+		// lui t8; lw t9, WISH; sw t9, FLAG; sw t8, BEGUN; j begin; nop
 		const u32 begin[] = {0x3c180000 | ((FLAG + 0x8000) >> 16), 0x8f190000 | (WISH & 0xffff), 0xaf190000 | (FLAG & 0xffff),
-			0x08000000 | (s_game->begin >> 2), 0};
+			0xaf180000 | (BEGUN & 0xffff), 0x08000000 | (s_game->begin >> 2), 0};
 		WriteStub(BeginStub(), begin);
 		u32 at = STUBS;
 		for (const u32 function : s_game->functions)
@@ -135,24 +136,28 @@ namespace
 		}
 	}
 
+	// A part of the game's code each vsync, round and round: code is loaded while the game runs, and by a savestate.
 	void FindSites()
 	{
-		for (u32 a = CODE_FROM; a < CODE_TO; a += 4)
+		constexpr u32 PART = 0x10000;
+		static u32 s_at = CODE_FROM;
+		const size_t before = s_sites.size();
+		for (u32 a = s_at; a < s_at + PART; a += 4)
 		{
 			const u32 code = Word(a);
 			if ((code >> 26) != 3)
 				continue;
-			if (code == Jal(s_game->begin) || code == Jal(BeginStub()))
-				s_sites.push_back({a, Jal(s_game->begin), Jal(BeginStub())});
+			const auto add = [&](u32 function, u32 stub) {
+				// (Led already: in a state that was written so.)
+				if ((code == Jal(function) || code == Jal(stub)) && std::none_of(s_sites.begin(), s_sites.end(), [a](const Site& s) { return s.at == a; }))
+					s_sites.push_back({a, Jal(function), Jal(stub)});
+			};
+			add(s_game->begin, BeginStub());
 			for (size_t i = 0; i < s_game->functions.size(); i++)
-			{
-				const u32 stub = STUBS + static_cast<u32>(i) * STUB_BYTES;
-				// (Led already: in a state somebody else's build wrote.)
-				if (code == Jal(s_game->functions[i]) || code == Jal(stub))
-					s_sites.push_back({a, Jal(s_game->functions[i]), Jal(stub)});
-			}
+				add(s_game->functions[i], STUBS + static_cast<u32>(i) * STUB_BYTES);
 		}
-		if (!s_sites.empty())
+		s_at = s_at + PART < CODE_TO ? s_at + PART : CODE_FROM;
+		if (s_sites.size() != before)
 			Console.WriteLn(fmt::format("POTATO the game leaves out the work of dropped frames: {} calls", s_sites.size()));
 	}
 } // namespace
@@ -186,11 +191,8 @@ void SkipWork::OnVSync()
 	const bool on = g_drop_level.load(std::memory_order_relaxed) > 1;
 	if (on)
 	{
-		// (A loaded state brings the game's own code back.)
-		if (s_on && Word(s_sites.front().at) == s_sites.front().led)
-			return;
-		if (s_sites.empty())
-			FindSites();
+		// All of it each vsync, and only what is not as it should be is written: a loaded state brings the game's own code back.
+		FindSites();
 		if (s_sites.empty())
 			return;
 		WriteStubs();
@@ -198,7 +200,7 @@ void SkipWork::OnVSync()
 	}
 	else if (s_on)
 	{
-		Word(WISH) = Word(FLAG) = 0;
+		Word(WISH) = Word(FLAG) = Word(BEGUN) = 0;
 		Put(false);
 	}
 	s_on = on;
@@ -206,7 +208,15 @@ void SkipWork::OnVSync()
 
 bool SkipWork::WasLeftOut()
 {
-	return s_on && Word(FLAG) != 0;
+	if (!s_on)
+		return false;
+	// Where the game begins no pictures (it loads, a film, another screen) the last answer must not stand: nothing would be shown.
+	static u32 s_idle = 0;
+	s_idle = Word(BEGUN) != 0 ? 0 : s_idle + 1;
+	Word(BEGUN) = 0;
+	if (s_idle >= 3)
+		Word(FLAG) = 0;
+	return Word(FLAG) != 0;
 }
 
 void SkipWork::LeaveOutNext(bool leave_out)
