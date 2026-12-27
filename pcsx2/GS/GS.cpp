@@ -788,6 +788,7 @@ std::atomic<int> g_drop_level{0};
 std::atomic<u32> g_drop_sent{0};
 std::atomic<u8> g_drop_bits[64]{}; // by vsync: 1 the work after it is dropped, 2 what it shows was
 u32 g_drop_read = 0;
+u32 g_drop_parsed = 0; // as g_drop_read, for the thread that reads the packets: it may be ahead of the one that draws
 bool g_drop_now = false;
 void GSSetManualFrameSkip(u32 frames)
 {
@@ -879,6 +880,14 @@ void GSvsync(u32 field, bool registers_written)
 	// Do not move the flush into the VSync() method. It's here because EE transfers
 	// get cleared in HW VSync, and may be needed for a buffered draw (FFX FMVs).
 	front->Flush(GSState::VSYNC);
+	{
+		// That leaves the last draw waiting if it is not on the screen yet. Where dropping starts or ends it must not: it would
+		// be taken for the next frame's (the end of the subtitles in Dragon Ball Z Sparking! Meteor was lost).
+		static bool s_dropping = false;
+		const bool dropping = g_drop_bits[g_drop_parsed++ & 63].load(std::memory_order_relaxed) & 1;
+		if (std::exchange(s_dropping, dropping) != dropping)
+			front->Flush(GSState::GSREOPEN);
+	}
 	if (g_gs_front && g_gs_front->CanPushQueuedVsync() && g_gs_renderer->CanQueueVsync())
 	{
 		// Queued: the back thread presents after the frame's draws; this thread goes on to the next frame.

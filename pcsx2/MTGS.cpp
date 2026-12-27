@@ -91,7 +91,7 @@ bool MTGSLagOn() { return MTGSLag::s_on; }
 extern std::atomic<int> g_drop_level;
 extern std::atomic<u32> g_drop_sent;
 extern std::atomic<u8> g_drop_bits[64];
-extern u32 g_drop_read;
+extern u32 g_drop_read, g_drop_parsed;
 
 // Uncomment this to enable profiling of the GS RingBufferCopy function.
 //#define PCSX2_GSRING_SAMPLING_STATS
@@ -250,7 +250,7 @@ void MTGS::ThreadEntryPoint()
 		std::memcpy(RingBuffer.Regs, PS2MEM_GS, sizeof(PS2MEM_GS));
 		const bool opened = GSopen(EmuConfig.GS, EmuConfig.GS.Renderer, RingBuffer.Regs,
 			VMManager::GetEffectiveVSyncMode(), VMManager::ShouldAllowPresentThrottle());
-		g_drop_read = g_drop_sent.load(std::memory_order_relaxed);
+		g_drop_read = g_drop_parsed = g_drop_sent.load(std::memory_order_relaxed);
 		s_open_flag.store(opened, std::memory_order_release);
 
 		// notify emu thread that we finished opening (or failed)
@@ -796,7 +796,7 @@ void MTGS::MainLoop()
 							MTGS_LOG("(MTGS Packet Read) ringtype=Reset");
 							GSreset(tag.data[0] != 0);
 							if (tag.data[0] != 0) // vsyncs were thrown away with the ring
-								g_drop_read = static_cast<u32>(tag.data[1]);
+								g_drop_read = g_drop_parsed = static_cast<u32>(tag.data[1]);
 							break;
 
 						case Command::SoftReset:
