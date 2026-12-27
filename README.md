@@ -55,7 +55,7 @@ The same fight in God of War II, the same Anbernic RG405M at its normal clocks, 
 | ARMSX2 3.0.1, the version we started from | 18.8 / 18.1 / 17.5 | **18.1** |
 | Ours of that day | 48.8 / 44.8 / 43.8 | **45.8** |
 
-About **2.5 times** as many. ARMSX2 ran with its default settings on the device's own Mali driver, ours with the built-in one, so a part of the gain is the driver. One game, one place, one device: elsewhere it will differ. Today's version has not been put through this comparison again.
+About **2.5 times** as many. ARMSX2 ran with its default settings on the device's own Mali driver, ours with the built-in one, so a part of the gain is the driver. One game, one place, one device: elsewhere it will differ. That build is older than the released one: more speed work went in after it, but the comparison has not been repeated since.
 
 ## What we measured in play
 
