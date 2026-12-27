@@ -2123,6 +2123,20 @@ void GSDeviceVK::WaitPresentIdle()
 	}
 }
 
+bool GSDeviceVK::CanPresentNow()
+{
+	if (m_present_thread.joinable())
+	{
+		std::unique_lock lock(m_present_mutex);
+		if (m_present_busy)
+			return false;
+	}
+	if (!m_swap_chain || m_resize_requested)
+		return false;
+	// Only a paced chain keeps its present mode; another may be rebuilt by the present, with the image in hand.
+	return !VKPacing::Active() || m_swap_chain->TryAcquireNextImage();
+}
+
 void GSDeviceVK::StopPresentThread()
 {
 	if (!m_present_thread.joinable())
@@ -5815,6 +5829,24 @@ void GSDeviceVK::PresentRect(GSTexture* sTex, const GSVector4& sRect, GSTexture*
 		m_present[static_cast<int>(shader)], filter, true);
 }
 
+bool GSDeviceVK::PresentFiller(GSTexture* sheet, const GSVector4& sRect, const GSVector4& dRect, const float motion[8], float part)
+{
+	if (m_present_filler == VK_NULL_HANDLE)
+		return false;
+	struct
+	{
+		float motion[8];
+		float part, texel_x, texel_y, pad;
+	} cb = {};
+	std::memcpy(cb.motion, motion, sizeof(cb.motion));
+	cb.part = part;
+	cb.texel_x = 1.0f / static_cast<float>(sheet->GetWidth());
+	cb.texel_y = 1.0f / static_cast<float>(sheet->GetHeight());
+	SetUtilityPushConstants(&cb, sizeof(cb));
+	DoStretchRect(static_cast<GSTextureVK*>(sheet), sRect, nullptr, dRect, m_present_filler, Filter::Biln, true);
+	return true;
+}
+
 void GSDeviceVK::DoDrawMultiStretchRects(
 	const MultiStretchRect* rects, u32 num_rects, GSTexture* dTex, ShaderConvertSelector shader)
 {
@@ -7927,6 +7959,13 @@ bool GSDeviceVK::CompilePresentPipelines()
 		Vulkan::SetObjectName(m_device, m_present[index], "Present pipeline %d", i);
 	}
 
+	if (VkShaderModule ps = GetUtilityFragmentShader(*shader, "ps_filler"); ps != VK_NULL_HANDLE)
+	{
+		gpb.SetFragmentShader(ps);
+		m_present_filler = gpb.Create(m_device, g_vulkan_shader_cache->GetPipelineCache(true), false); // none: no fillers
+		vkDestroyShaderModule(m_device, ps, nullptr);
+	}
+
 	return true;
 }
 
@@ -8733,6 +8772,8 @@ void GSDeviceVK::DestroyResources()
 		if (it != VK_NULL_HANDLE)
 			vkDestroyPipeline(m_device, it, nullptr);
 	}
+	if (m_present_filler != VK_NULL_HANDLE)
+		vkDestroyPipeline(m_device, std::exchange(m_present_filler, VK_NULL_HANDLE), nullptr);
 	for (VkPipeline it : m_present)
 	{
 		if (it != VK_NULL_HANDLE)

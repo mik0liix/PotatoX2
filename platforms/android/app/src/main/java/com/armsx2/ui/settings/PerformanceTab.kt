@@ -65,6 +65,15 @@ fun PerformanceTab(state: MutableState<Settings>) {
             description = str("perf.potatoMode.description"),
             field = "potatoMode",
         ) { apply(s.copy(emuCore = s.emuCore.copy(potatoMode = it))) }
+        if (s.emuCore.potatoMode) {
+            SettingsDivider()
+            ToggleRow(
+                label = str("perf.potatoFiller.label"),
+                value = s.emuCore.potatoFiller,
+                description = str("perf.potatoFiller.description"),
+                field = "potatoFiller",
+            ) { apply(s.copy(emuCore = s.emuCore.copy(potatoFiller = it))) }
+        }
         SettingsDivider()
         if (remember { com.armsx2.ui.common.systemBoostsColors() }) {
             ActionRow(

@@ -5,6 +5,7 @@
 
 #include "Achievements.h"
 #include "Config.h"
+#include "GS/Renderers/HW/GSFiller.h"
 #include "Host.h"
 #include "IopThread/IopThreadVm.h"
 #include "MTGS.h"
@@ -86,6 +87,8 @@ namespace PotatoMode
 		bool s_enabled = false;
 		std::atomic<bool> s_on{false}; // s_enabled for the other threads
 		bool s_wanted = false, s_forced = false;
+		bool s_fillers = false; // EmuCore/PotatoFiller
+		int s_fillers_forced = -1;
 		std::atomic<bool> s_setting_up{false};
 		bool s_boot = true; // no vsync of this game yet: what was chosen for it before is used, there is nothing to measure
 		Phase s_phase = Phase::Off;
@@ -540,6 +543,8 @@ namespace PotatoMode
 		}
 	}
 
+	void ForceFillers(int on) { s_fillers_forced = on; }
+
 	void Force(bool on)
 	{
 		s_forced = on;
@@ -576,6 +581,7 @@ namespace PotatoMode
 	void OverrideConfig()
 	{
 		s_wanted = Host::GetBoolSettingValue("EmuCore", "PotatoMode", false);
+		s_fillers = Host::GetBoolSettingValue("EmuCore", "PotatoFiller", false);
 		const bool runs = s_enabled && (s_phase == Phase::Trial || s_phase == Phase::Play);
 		if (runs)
 			EmuConfig.GS.UpscaleMultiplier = std::min(EmuConfig.GS.UpscaleMultiplier, s_level.scale);
@@ -618,6 +624,10 @@ namespace PotatoMode
 		const bool on = s_wanted || s_forced;
 		if (on != s_enabled) [[unlikely]]
 			SetEnabled(on);
+		// In the trials too: what the fillers cost belongs to what the settings must hold.
+		const bool fillers = s_fillers_forced >= 0 ? s_fillers_forced != 0 : on && s_fillers && (s_phase == Phase::Trial || s_phase == Phase::Play);
+		if (fillers != (GSFiller::g_at.load(std::memory_order_relaxed) != 0)) [[unlikely]]
+			GSFiller::g_at.store(fillers, std::memory_order_relaxed);
 		if (!on) [[likely]]
 		{
 			s_boot = false;

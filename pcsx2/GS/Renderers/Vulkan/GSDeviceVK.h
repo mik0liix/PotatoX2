@@ -754,6 +754,7 @@ private:
 	std::vector<VkPipeline> m_convert;
 	std::vector<VkPipeline> m_convert_s8; // depth-output converts into depth with stencil, under stencil_on_request
 	std::array<VkPipeline, static_cast<int>(PresentShader::Count)> m_present{};
+	VkPipeline m_present_filler = VK_NULL_HANDLE;
 	std::array<VkPipeline, 2> m_merge{};
 	std::array<VkPipeline, NUM_INTERLACE_SHADERS> m_interlace{};
 	VkPipeline m_colclip_setup_pipelines[3][2] = {}; // [depth slot][feedback_loop]
@@ -1139,6 +1140,9 @@ public:
 
 	void PresentRect(GSTexture* sTex, const GSVector4& sRect, GSTexture* dTex, const GSVector4& dRect,
 		PresentShader shader, float shaderTime, Filter filter) override;
+	void NoteFinishedWork() override { ScanForCommandBufferCompletion(); }
+	bool CanPresentNow() override;
+	bool PresentFiller(GSTexture* sheet, const GSVector4& sRect, const GSVector4& dRect, const float motion[8], float part) override;
 	void DoDrawMultiStretchRects(
 		const MultiStretchRect* rects, u32 num_rects, GSTexture* dTex, ShaderConvertSelector shader) override;
 	void DoMultiStretchRects(const MultiStretchRect* rects, u32 num_rects, GSTextureVK* dTex, ShaderConvertSelector shader);

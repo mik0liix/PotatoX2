@@ -4204,6 +4204,10 @@ void VMManager::Internal::PollInputOnCPUThread()
 			__system_property_get("debug.armsx2.potato", v);
 			if (std::exchange(set, v[0] == '1') != (v[0] == '1'))
 				PotatoMode::Force(v[0] == '1');
+			// Bench: debug.armsx2.filler 1 / 0: the filler pictures on / off whatever the setting says (GSFiller.h).
+			v[0] = 0;
+			__system_property_get("debug.armsx2.filler", v);
+			PotatoMode::ForceFillers(v[0] == '1' ? 1 : v[0] == '0' ? 0 : -1);
 		}
 	}
 #endif

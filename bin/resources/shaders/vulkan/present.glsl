@@ -467,4 +467,31 @@ void ps_automagical_supersampling()
 }
 #endif
 
+// A filler picture (GSFiller.h). samp0: left half the world, right half the finished picture. The constants are its own.
+#ifdef ps_filler
+void ps_filler()
+{
+	vec4 m0 = u_source_rect, m1 = u_target_rect;
+	float part = u_source_size.x;
+	float edge = u_source_size.y * 0.5; // the halves must not run into each other
+
+	vec2 at = vec2(clamp(v_tex.x * 0.5, edge, 0.5 - edge), v_tex.y);
+	HCOL vec3 here = sample_c(at + vec2(0.5, 0.0)).rgb;
+	HCOL vec3 off = abs(here - sample_c(at).rgb);
+	bool over = max(off.r, max(off.g, off.b)) > 6.0 / 255.0;
+	if (over) // what the game laid over the world stays where it is
+	{
+		o_col0 = vec4(here, 1.0);
+		return;
+	}
+
+	vec2 p = v_tex - 0.5;
+	float d = m1.z * p.x + m1.w * p.y + 1.0;
+	vec2 was = vec2(dot(m0.xyz, vec3(p, 1.0)), dot(vec3(m0.w, m1.xy), vec3(p, 1.0))) / d;
+	vec2 from = clamp(v_tex + (was - p) * part, vec2(0.0), vec2(1.0));
+	// (the world is what the finished picture shows wherever nothing is laid over it)
+	o_col0 = vec4(sample_c(vec2(clamp(from.x * 0.5, edge, 0.5 - edge), from.y)).rgb, 1.0);
+}
+#endif
+
 #endif

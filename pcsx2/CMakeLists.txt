@@ -657,6 +657,7 @@ set(pcsx2GSSources
 	GS/Renderers/HW/GSRendererHWBurstMemo.cpp
 	GS/Renderers/HW/GSRendererHWCopyRuns.cpp
 	GS/Renderers/HW/GSRendererHWPairRuns.cpp
+	GS/Renderers/HW/GSFiller.cpp
 	GS/Renderers/HW/GSTextureCache.cpp
 	GS/Renderers/HW/GSHashPlate.cpp
 	GS/Renderers/HW/GSTextureReplacementLoaders.cpp
@@ -772,6 +773,7 @@ set(pcsx2GSHeaders
 	GS/Renderers/HW/GSSpriteEdgeSnap.h
 	GS/Renderers/HW/GSTexelAddressedDraw.h
 	GS/Renderers/HW/GSTextureCache.h
+	GS/Renderers/HW/GSFiller.h
 	GS/Renderers/HW/GSPageList.h
 	GS/Renderers/HW/GSHashPlate.h
 	GS/Renderers/HW/GSTextureReplacements.h

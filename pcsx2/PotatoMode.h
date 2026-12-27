@@ -19,6 +19,9 @@ namespace PotatoMode
 	/// Bench: on whatever the setting (EmuCore/PotatoMode) says. The setup starts at the next vsync.
 	void Force(bool on);
 
+	/// Bench: the filler pictures (GS/Renderers/HW/GSFiller.h) 1 on, 0 off, less: as the setting EmuCore/PotatoFiller says.
+	void ForceFillers(int on);
+
 	/// Any thread.
 	bool IsOn();
 

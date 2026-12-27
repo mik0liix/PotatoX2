@@ -1553,6 +1553,11 @@ private fun PerformancePane(state: EmulationMenuUiState, viewModel: EmulationMen
     MenuSwitchRow(str("perf.potatoMode.label"), settings.emuCore.potatoMode, description = str("perf.potatoMode.description"), field = "potatoMode") {
         viewModel.updateSettings { current -> current.copy(emuCore = current.emuCore.copy(potatoMode = it)) }
     }
+    if (settings.emuCore.potatoMode) {
+        MenuSwitchRow(str("perf.potatoFiller.label"), settings.emuCore.potatoFiller, description = str("perf.potatoFiller.description"), field = "potatoFiller") {
+            viewModel.updateSettings { current -> current.copy(emuCore = current.emuCore.copy(potatoFiller = it)) }
+        }
+    }
     SectionCard(str("perf.speedLimit.label"), field = "nominalSpeedPercent") {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(

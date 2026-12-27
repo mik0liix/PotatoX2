@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
 // SPDX-License-Identifier: GPL-3.0+
 
+#include "GS/Renderers/HW/GSFiller.h"
 #include "GS/Renderers/HW/GSRendererHW.h"
 #include "GS/Renderers/HW/GSHwHack.h"
 #include "GS/Renderers/HW/GSDepthCoverage.h"
@@ -4490,6 +4491,17 @@ void GSRendererHW::Draw()
 	m_cached_ctx.FRAME = context->FRAME;
 	m_cached_ctx.ZBUF = context->ZBUF;
 
+	// The start of a scene, for the filler pictures: colour and depth of the whole display cleared. Seen here, since a clear
+	// may never become a draw.
+	if (GSFiller::g_at.load(std::memory_order_relaxed) != 0 && !PRIM->TME && context->FRAME.FBMSK == 0 && !context->ZBUF.ZMSK &&
+		(!context->TEST.ZTE || context->TEST.ZTST == ZTST_ALWAYS)) [[unlikely]]
+	{
+		const GSVector2i shown = PCRTCDisplays.GetFramebufferSize(-1);
+		if (shown.x > 0 && static_cast<int>(context->FRAME.FBW * 64) >= shown.x && m_vt.m_max.p.x - m_vt.m_min.p.x >= shown.x * 0.75f &&
+			m_vt.m_max.p.y - m_vt.m_min.p.y >= shown.y * 0.75f)
+			GSFiller::SeeDraw(nullptr, nullptr, true, false, true);
+	}
+
 	if (IsBadFrame() || g_drop_now)
 	{
 		GL_INS("HW: Warning skipping a draw call (%lld)", s_n);
@@ -6967,6 +6979,18 @@ void GSRendererHW::Draw()
 		m_row_run.open = true;
 	else if (!skip_draw && !is_possible_mem_clear && !m_texture_shuffle && !m_channel_shuffle && !m_using_temp_z && !m_in_target_draw)
 		OpenRowRun(rt, ds, no_rt, no_ds);
+
+	if (GSFiller::g_at.load(std::memory_order_relaxed) != 0 && !skip_draw && !row_skip && rt) [[unlikely]]
+	{
+		const GSVector2i shown = PCRTCDisplays.GetFramebufferSize(-1);
+		if (static_cast<int>(m_cached_ctx.FRAME.FBW * 64) >= shown.x && shown.x > 0)
+		{
+			const bool whole = m_r.width() >= shown.x * 3 / 4 && m_r.height() >= shown.y * 3 / 4;
+			const bool always = !m_cached_ctx.TEST.ZTE || m_cached_ctx.TEST.ZTST == ZTST_ALWAYS;
+			const GSTexture* const from = !src ? nullptr : src->m_from_target ? src->m_from_target->m_texture : src->m_texture;
+			GSFiller::SeeDraw(rt->m_texture, from, false, !whole && always && m_cached_ctx.ZBUF.ZMSK && PRIM->TME, whole);
+		}
+	}
 
 	if (!skip_draw)
 		DrawPrims(rt, ds, src, tmm);

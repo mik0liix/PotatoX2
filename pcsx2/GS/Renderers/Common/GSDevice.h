@@ -2454,6 +2454,15 @@ public:
 	/// Performs a screen blit for display. If dTex is null, it assumes you are writing to the system framebuffer/swap chain.
 	virtual void PresentRect(GSTexture* sTex, const GSVector4& sRect, GSTexture* dTex, const GSVector4& dRect, PresentShader shader, float shaderTime, Filter filter) = 0;
 
+	/// Notes which submitted work the GPU has finished, without waiting: a GSDownloadTexture::Poll after it knows.
+	virtual void NoteFinishedWork() {}
+	/// Whether a present could begin now without waiting for the display to hand an image back. True: begin it at once.
+	virtual bool CanPresentNow() { return true; }
+
+	/// Inside a present: the finished picture in the right half of `sheet` with the world of the left half moved on by `part` of
+	/// `motion` (HW/GSFiller.h). False where the backend has no such shader; nothing is drawn then.
+	virtual bool PresentFiller(GSTexture* sheet, const GSVector4& sRect, const GSVector4& dRect, const float motion[8], float part) { return false; }
+
 	/// Same as doing StretchRect for each item, except tries to batch together rectangles in as few draws as possible.
 	/// The provided list should be sorted by texture, the implementations only check if it's the same as the last.
 	void DrawMultiStretchRects(const MultiStretchRect* rects, u32 num_rects, GSTexture* dTex, ShaderConvertSelector shader = ShaderConvert::COPY)

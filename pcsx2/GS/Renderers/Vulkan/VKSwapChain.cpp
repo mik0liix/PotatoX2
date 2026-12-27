@@ -1267,6 +1267,23 @@ VkResult VKSwapChain::AcquireNextImage()
 	return res;
 }
 
+bool VKSwapChain::TryAcquireNextImage()
+{
+	if (m_image_acquire_result.has_value())
+		return true;
+	if (!m_swap_chain)
+		return false;
+	const u32 semaphore = (m_current_semaphore + 1) % static_cast<u32>(m_semaphores.size());
+	const VkResult res = vkAcquireNextImageKHR(GSDeviceVK::GetInstance()->GetDevice(), m_swap_chain, 0,
+		m_semaphores[semaphore].available_semaphore, VK_NULL_HANDLE, &m_current_image);
+	// Anything but an image is left to the next real present, which knows how to recover.
+	if (res != VK_SUCCESS && res != VK_SUBOPTIMAL_KHR)
+		return false;
+	m_current_semaphore = semaphore;
+	m_image_acquire_result = res;
+	return true;
+}
+
 void VKSwapChain::ReleaseCurrentImage()
 {
 	if (!m_image_acquire_result.has_value())

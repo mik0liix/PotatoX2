@@ -3,6 +3,7 @@
 
 #include "ImGui/FullscreenUI.h"
 #include "ImGui/ImGuiManager.h"
+#include "GS/Renderers/HW/GSFiller.h"
 #include "GS/Renderers/Common/GSRenderer.h"
 #include "GS/Renderers/Common/GSFieldShiftPolicy.h"
 #include "GS/Renderers/Common/GSInterlaceModePolicy.h"
@@ -142,6 +143,7 @@ void GSRenderer::Reset(bool hardware_reset)
 
 void GSRenderer::Destroy()
 {
+	GSFiller::Release();
 	// A request that was still waiting or recording will not be served; a poller must not wait on it.
 	SetDumpPhase(GSDumpPhase::Idle);
 
@@ -152,6 +154,7 @@ void GSRenderer::Destroy()
 
 void GSRenderer::ReleaseDeviceObjects()
 {
+	GSFiller::Release();
 	// The field-shift detector keeps its probe target between rounds, and the CLUT keeps its GPU
 	// palette textures between draws.
 	m_field_shift.Reset();
@@ -1377,7 +1380,15 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 	// this disjunction and nowhere else in the function — see its declaration.
 	if (skip_frame || skip_blank || g_gs_device->ShouldSkipPresentingFrame())
 	{
-		if (BeginPresentFrame(true))
+		if (GSFiller::g_at.load(std::memory_order_relaxed) != 0 && skip_frame && !skip_blank && GSFiller::Repeat()) [[unlikely]]
+		{
+			if (BeginPresentFrame(false))
+			{
+				GSFiller::Show();
+				EndPresentFrame();
+			}
+		}
+		else if (BeginPresentFrame(true))
 			EndPresentFrame();
 
 		PerformanceMetrics::Update(registers_written, fb_sprite_frame, skip_frame);
@@ -1530,6 +1541,10 @@ void GSRenderer::VSync(u32 field, bool registers_written, bool idle_frame)
 		else
 			g_gs_device->RemotePlayVSync(nullptr, GSVector4::zero(), GSVector4::zero());
 #endif
+		if (GSFiller::g_at.load(std::memory_order_relaxed) != 0) [[unlikely]]
+			GSFiller::NewPicture(blank_frame ? nullptr : current, src_uv, draw_rect);
+		else if (GSFiller::HoldsAnything()) [[unlikely]]
+			GSFiller::Release();
 
 		if (BeginPresentFrame(false))
 		{

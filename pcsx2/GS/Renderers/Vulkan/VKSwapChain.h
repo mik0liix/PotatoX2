@@ -123,6 +123,8 @@ public:
 	__fi bool IsSizedForFrameGeneration() const { return m_sized_for_frame_generation; }
 
 	VkResult AcquireNextImage();
+	/// Takes the next image if one is free this moment, for the AcquireNextImage that follows; never waits.
+	bool TryAcquireNextImage();
 	void ReleaseCurrentImage();
 	void ResetImageAcquireResult();
 

@@ -540,6 +540,7 @@
     <ClCompile Include="GS\Renderers\OpenGL\GSTextureOGL.cpp">
       <ExcludedFromBuild Condition="'$(Platform)'=='ARM64'">true</ExcludedFromBuild>
     </ClCompile>
+    <ClCompile Include="GS\Renderers\HW\GSFiller.cpp" />
     <ClCompile Include="GS\Renderers\HW\GSTextureCache.cpp" />
     <ClCompile Include="GS\Renderers\HW\GSBurstMemo.cpp" />
     <ClCompile Include="GS\Renderers\HW\GSDrawRow.cpp" />
@@ -1084,6 +1085,7 @@
       <ExcludedFromBuild Condition="'$(Platform)'=='ARM64'">true</ExcludedFromBuild>
     </ClInclude>
     <ClInclude Include="GS\Renderers\HW\GSTextureCache.h" />
+    <ClInclude Include="GS\Renderers\HW\GSFiller.h" />
     <ClInclude Include="GS\Renderers\HW\GSPageList.h" />
     <ClInclude Include="GS\Renderers\SW\GSTextureCacheSW.h" />
     <ClInclude Include="GS\Renderers\SW\GSSwTextureDirty.h" />

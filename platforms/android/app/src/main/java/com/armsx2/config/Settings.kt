@@ -332,6 +332,9 @@ data class EmuCoreSettings(
     /** EmuCore/PotatoMode: maximum performance for a weak device. The core sets itself up on the game's slowest
      *  moments behind a short wait: a coarser picture, late frames skipped. Off by default. */
     val potatoMode: Boolean = false,
+    /** EmuCore/PotatoFiller: in Potato mode, where a picture is late the GPU shows the last one moved on with the
+     *  camera. Off by default. */
+    val potatoFiller: Boolean = false,
     /** RetroAchievements' options, the [Achievements] INI section. */
     val achievements: AchievementsSettings = AchievementsSettings(),
     /** EmuCore/EnablePINE — the IPC server external tools drive the emulator through
@@ -1097,6 +1100,7 @@ data class Settings(
         put("EmuCore", "HostFs", "bool", emuCore.hostFs.toString())
         put("EmuCore", "AutoTune", "bool", emuCore.autoTune.toString())
         put("EmuCore", "PotatoMode", "bool", emuCore.potatoMode.toString())
+        put("EmuCore", "PotatoFiller", "bool", emuCore.potatoFiller.toString())
         put("Achievements", "Enabled", "bool", emuCore.achievements.enabled.toString())
         put("Achievements", "ChallengeMode", "bool", emuCore.achievements.hardcore.toString())
         put("Achievements", "Notifications", "bool", emuCore.achievements.notifications.toString())
@@ -1426,6 +1430,7 @@ data class Settings(
                 hostFs = boolAt("EmuCore/HostFs") ?: this.emuCore.hostFs,
                 autoTune = boolAt("EmuCore/AutoTune") ?: this.emuCore.autoTune,
                 potatoMode = boolAt("EmuCore/PotatoMode") ?: this.emuCore.potatoMode,
+                potatoFiller = boolAt("EmuCore/PotatoFiller") ?: this.emuCore.potatoFiller,
                 achievements = AchievementsSettings(
                 enabled = boolAt("Achievements/Enabled") ?: this.emuCore.achievements.enabled,
                 hardcore = boolAt("Achievements/ChallengeMode") ?: this.emuCore.achievements.hardcore,
@@ -2060,6 +2065,7 @@ data class Settings(
         put("hostFs", emuCore.hostFs)
         put("autoTune", emuCore.autoTune)
         put("potatoMode", emuCore.potatoMode)
+        put("potatoFiller", emuCore.potatoFiller)
         put("achievementsEnabled", emuCore.achievements.enabled)
         put("achievementsHardcore", emuCore.achievements.hardcore)
         put("achievementsNotifications", emuCore.achievements.notifications)
@@ -2416,6 +2422,7 @@ data class Settings(
                     hostFs = json.optBoolean("hostFs", def.emuCore.hostFs),
                     autoTune = json.optBoolean("autoTune", def.emuCore.autoTune),
                     potatoMode = json.optBoolean("potatoMode", def.emuCore.potatoMode),
+                    potatoFiller = json.optBoolean("potatoFiller", def.emuCore.potatoFiller),
                     achievements = AchievementsSettings(
                     enabled = json.optBoolean("achievementsEnabled", def.emuCore.achievements.enabled),
                     hardcore = json.optBoolean("achievementsHardcore", def.emuCore.achievements.hardcore),
@@ -2730,6 +2737,7 @@ data class Settings(
             if (current.emuCore.hostFs != base.emuCore.hostFs) j.put("hostFs", current.emuCore.hostFs)
             if (current.emuCore.autoTune != base.emuCore.autoTune) j.put("autoTune", current.emuCore.autoTune)
             if (current.emuCore.potatoMode != base.emuCore.potatoMode) j.put("potatoMode", current.emuCore.potatoMode)
+            if (current.emuCore.potatoFiller != base.emuCore.potatoFiller) j.put("potatoFiller", current.emuCore.potatoFiller)
             if (current.emuCore.achievements.enabled != base.emuCore.achievements.enabled) j.put("achievementsEnabled", current.emuCore.achievements.enabled)
             if (current.emuCore.achievements.hardcore != base.emuCore.achievements.hardcore) j.put("achievementsHardcore", current.emuCore.achievements.hardcore)
             if (current.emuCore.achievements.notifications != base.emuCore.achievements.notifications) j.put("achievementsNotifications", current.emuCore.achievements.notifications)
@@ -3013,6 +3021,7 @@ data class Settings(
                 hostFs = if (overrides.has("hostFs")) overrides.getBoolean("hostFs") else base.emuCore.hostFs,
                 autoTune = if (overrides.has("autoTune")) overrides.getBoolean("autoTune") else base.emuCore.autoTune,
                 potatoMode = if (overrides.has("potatoMode")) overrides.getBoolean("potatoMode") else base.emuCore.potatoMode,
+                potatoFiller = if (overrides.has("potatoFiller")) overrides.getBoolean("potatoFiller") else base.emuCore.potatoFiller,
                 achievements = AchievementsSettings(
                 enabled = if (overrides.has("achievementsEnabled")) overrides.getBoolean("achievementsEnabled") else base.emuCore.achievements.enabled,
                 hardcore = if (overrides.has("achievementsHardcore")) overrides.getBoolean("achievementsHardcore") else base.emuCore.achievements.hardcore,

@@ -1559,6 +1559,8 @@ private val BASE_EN: Map<String, String> = mapOf(
     "core.potato.hardcore" to "Not available in hardcore mode.",
     "perf.potatoMode.label" to "Potato mode",
     "perf.potatoMode.description" to "For weak devices. Turn it on in the heaviest place: it sets itself up for that spot in about 20 seconds. The picture may get coarser, late frames are skipped.",
+    "perf.potatoFiller.label" to "Filler pictures",
+    "perf.potatoFiller.description" to "For Potato mode: while the next picture is late, the last one moves on with the camera.",
     "perf.autoTune.label" to "Automatic Performance Tuning",
     "perf.autoTune.description" to "When a game keeps missing frames, tries performance settings one at a time and keeps the ones that help, saved per game.",
     "autotune.changes.title" to "Changed by automatic performance tuning",
