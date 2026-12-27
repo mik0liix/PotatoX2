@@ -3998,7 +3998,7 @@ void Host::OnGameChanged(const std::string& title, const std::string& elf_overri
     // contributor to ARMSX2, who wishes you to keep this notice intact.
     if (s_show_free_software_notice.load(std::memory_order_relaxed) && game_loaded) {
         Host::AddKeyedOSDMessage("armsx2_free_software_notice",
-            "You are using ARMSX2, and it should not be sold, or distributed as part of any other "
+            "You are using PotatoX2, built on ARMSX2, and it should not be sold, or distributed as part of any other "
             "app. If you paid for this app, you should get your money back.",
             10.0f);
     }

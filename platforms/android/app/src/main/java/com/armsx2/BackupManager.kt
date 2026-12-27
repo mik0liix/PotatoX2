@@ -139,7 +139,7 @@ object BackupManager {
                     zip.closeEntry()
                 }
             }
-            if (files == 0) BackupResult(false, "not an ARMSX2 backup")
+            if (files == 0) BackupResult(false, "not a PotatoX2 backup")
             else BackupResult(true, "$files files")
         }.getOrElse { BackupResult(false, it.message ?: "restore failed") }
     }

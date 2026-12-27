@@ -1102,7 +1102,7 @@ internal class Ps2Scene(
             else -> 0f
         }
         if (a <= 0f) return
-        val text = "ARMSX2"
+        val text = "PotatoX2"
         val spacing = 2f
         val w = f.width(text) + spacing * (text.length - 1)
         // The BIOS's maker stands with its capitals on rows 216-236; the font's capitals sit on rows 10-31 of its cells.
@@ -1502,7 +1502,7 @@ internal class Ps2Scene(
 
     private companion object {
         /** Circle's way out on the main menu: leave PS2 Mode, close the app, or not. */
-        val EXIT_ROWS = arrayOf("Exit PS2 Mode", "Close ARMSX2", "Cancel")
+        val EXIT_ROWS = arrayOf("Exit PS2 Mode", "Close PotatoX2", "Cancel")
         const val EXIT_MODE = 0
         const val EXIT_APP = 1
         const val EXIT_CANCEL = 2
