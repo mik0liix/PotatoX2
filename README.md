@@ -50,7 +50,7 @@ If your game runs well already, leave it off.
 - **If a game cannot, the mode still tries to help:** it leaves out the drawing of late frames. That saves the drawing, but not the game's own calculations, so it helps less.
 - **It decides as you play.** In easy places the frames come back.
 
-**Filler pictures**, a switch under Potato mode, smooth the movement of the camera between the game's own frames. They do not draw a moving sword or enemy anew.
+**Filler pictures**, a switch under Potato mode, smooth the movement of the camera between the game's own frames. They do not draw a moving sword or enemy anew. They work only in games that can make fewer frames by themselves, the mode checks that; in others they stay out of the way even when switched on.
 
 ## Against ARMSX2
 
