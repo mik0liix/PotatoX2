@@ -1,38 +1,82 @@
-# PotatoX2 🥔
+<div align="center">
 
-A PlayStation 2 emulator for weak Android devices, built on [ARMSX2](https://github.com/ARMSX2/ARMSX2) and [PCSX2](https://pcsx2.net). Most of the code is theirs, and none of this would exist without them. Thank you!
+<img src="docs/potatox2/icon.png" width="140" alt="PotatoX2">
 
-**We do not promise 60. We make the old slipper cope.**
+# PotatoX2
 
-## What is different from ARMSX2
+**A PlayStation 2 emulator for weak Android devices**
 
-- A month of work on speed, more than 180 changes: the emulator's threads are spread over the small cores as well, the cores of the device are measured and shared out by the emulator itself, and the graphics, VU1 and sound do less work for the same picture.
-- **Potato mode**, off by default, for devices that cannot cope: fewer frames, fewer sparks, sometimes a slightly softer picture, but the game does not run in slow motion. Turn it on in a heavy fight: it tries the settings out on that very place and keeps the mildest that hold.
-- **Filler pictures**, for Potato mode: the camera's movement is filled in between the game's own frames.
+*We do not promise 60. We make the old slipper cope.*
 
-If your game runs well as it is, leave Potato mode off.
+[Українською](README.uk.md) · [Problems](../../issues) · [Built on ARMSX2](https://github.com/ARMSX2/ARMSX2)
 
-## Measured
+<img src="docs/potatox2/colossus.jpg" width="560" alt="God of War II, the Colossus fight">
 
-God of War II on an Anbernic RG405M (Unisoc T618), the same fight, with the device held down on purpose (small cores at a third of their clock, GPU at its lowest):
+<sub>A real screen from the console, in play, with Potato mode on and only five of its eight cores left on.</sub>
 
-| | Speed, of 60 | The game's own frames |
-|---|---|---|
-| Potato mode off | 24 | 24 |
-| Potato mode on | about 60 | 24-39 |
+</div>
 
-Tested in play: God of War II and Dragon Ball Z Sparking! Meteor. Other games: please try them and tell us.
+## What it is
 
-## Problems
+A changed version of [ARMSX2](https://github.com/ARMSX2/ARMSX2), which is itself built on [PCSX2](https://pcsx2.net). **Most of the code is theirs**; about 34 thousand lines of the emulator's core are new here. Without their years of work this would not exist. Thank you!
 
-Please report them **here**, not to ARMSX2: the game, the device, what happened, and the newest `ARMSX2_perf_...` file from `Documents/ARMSX2` if there is one. The crash report window inside this version still sends to ARMSX2's side; please do not use it for PotatoX2.
+This is a **first test version**. It was made and tested mostly on one device and one game.
 
-You need your own PS2 BIOS and your own games. Do not ask for them here.
+## What is new
 
-## Building
+- **Less work for the same picture.** December 2026 went into speed: graphics, VU1, sound, the Mali driver.
+- **It arranges its own threads.** It measures the cores of the device and gives the best one to the heaviest thread; the graphics threads can live on the small cores.
+- **Potato mode**, off by default, for devices that cannot cope.
 
-As ARMSX2: see [its README](README-ARMSX2.md). The Android app is in `platforms/android` (`gradlew :app:assembleGithubRelease`).
+<table><tr><td width="50%"><img src="docs/potatox2/warrior.jpg" alt="The potato warrior"></td><td>
 
-## Licence
+### 🥔 Potato mode
 
-GPL-3.0, as PCSX2 and ARMSX2: see [COPYING.GPLv3](COPYING.GPLv3). The built-in Mali driver is a changed [malisx2](https://github.com/bmdhacks/malisx2) (MIT).
+Turn it on **in a heavy fight**. While the potato warrior fights, the mode tries settings out on that very place and keeps the mildest that hold.
+
+**You pay:** fewer frames, half the sparks, sometimes a softer picture, up to a frame of extra input delay.
+
+**You get:** a game that does not run in slow motion.
+
+If your game runs well already, leave it off.
+
+</td></tr></table>
+
+**Filler pictures**, a switch under Potato mode, smooth the movement of the camera between the game's own frames. They do not draw a moving sword or enemy anew.
+
+## What we measured
+
+God of War II, Anbernic RG405M (Unisoc T618, 2019), read from the emulator's own log during real play. **Speed** is how fast the game's time runs, 60 is full speed; **frames** are those the game itself made.
+
+| The console was made weaker on purpose | Potato mode | Speed | Frames |
+|---|---|---|---|
+| All cores and the GPU slowed down, big cores to 1.2 GHz, small to 0.6 GHz | off | **24** | 24 |
+| the same fight | on | **about 60** | 24–39 |
+| One big core and four small ones, clocks like an Amlogic S928X TV box | off | about 40 | about 40 |
+| the same place, the Colossus | on | **about 60** | about 31 |
+
+What these numbers are **not**: one person's play sessions, not a laboratory test; one game; not a comparison with ARMSX2, which we have not measured side by side. The last two rows imitate a TV box's processor. We have not run it on a real TV box.
+
+## What we do not know
+
+- **Other games.** God of War II was tested the most, Dragon Ball Z Sparking! Meteor some, on earlier builds. The rest is up to you to find out.
+- **Other phones.** A friend's Redmi 9 runs God of War II well, in his words. Phones with Adreno graphics have not been tried.
+- Potato mode helps less in games that cannot make fewer frames by themselves.
+
+## Before you install
+
+- Android, 64-bit ARM. You need your **own** PS2 BIOS and games; please do not ask for them here.
+- PotatoX2 and ARMSX2 share an internal name and cannot be installed side by side. Removing ARMSX2 may delete its saves: **copy them first**.
+- Please report problems **[here](../../issues)**, not to ARMSX2: the game, the device, what happened. The crash report window inside this version sends to a server that is not ours, so please do not use it.
+
+## Who made it
+
+Ideas, direction and testing: **mik0liix**. Most of the new code was written together with an AI, Claude by Anthropic, as the commits say.
+
+## Building and licence
+
+Building is as in ARMSX2, see [its README](README-ARMSX2.md); the app is in `platforms/android`, `gradlew :app:assembleGithubRelease`.
+
+GPL-3.0, like PCSX2 and ARMSX2: [COPYING.GPLv3](COPYING.GPLv3). The built-in Mali driver is a changed [malisx2](https://github.com/bmdhacks/malisx2) (MIT).
+
+<sub>PlayStation is a trademark of Sony. God of War belongs to Sony. This project has nothing to do with either and contains no games and no BIOS.</sub>
