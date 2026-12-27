@@ -5540,6 +5540,7 @@ static void SetIopThreadAffinity(u64 mask)
 		INFO_LOG("IOP thread pinned outside the performance tier (mask 0x{:x})", mask);
 	}
 	IopThread::g_thread.GetThreadHandle().SetAffinity(mask);
+	SPU2SetThreadAffinity(slow_cores);
 }
 
 // The prime core. On a part with one core clearly faster than the rest of its performance tier, the

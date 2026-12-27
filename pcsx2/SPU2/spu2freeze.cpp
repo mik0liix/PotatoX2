@@ -95,6 +95,7 @@ s32 SPU2Savestate::FreezeIt(DataBlock& spud)
 // ADPCM cache are not touched.
 void SPU2freezeForFingerprint(std::vector<u8>& out)
 {
+	SPU2Join();
 	out.assign(sizeof(SPU2Savestate::DataBlock), 0);
 	auto& spud = *reinterpret_cast<SPU2Savestate::DataBlock*>(out.data());
 	SPU2Savestate::FreezeIt(spud);

@@ -428,6 +428,7 @@ s32 SPU2freezeLegacy(const void* data, size_t size)
 {
 	using namespace LegacySPU2;
 
+	SPU2Join();
 	if (size != BLOCK_SIZE)
 	{
 		Console.Error("(LegacyState) SPU2 block is %zu bytes, not the %zu an AetherSX2-era block occupies.",

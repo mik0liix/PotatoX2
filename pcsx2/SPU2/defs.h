@@ -71,12 +71,14 @@ struct StereoOut32
 
 extern void (*spu2Mix)();
 extern void (*spu2MixBlock)(u32 samples); // counts Cycles itself
+extern bool (*spu2SelfContained)(u32 samples); // nothing the voices read in so many samples is written by the mix
 extern s16* GetMemPtr(u32 addr);
 extern s16 spu2M_Read(u32 addr);
 extern void spu2M_Write(u32 addr, s16 value);
 extern void spu2M_Write(u32 addr, u16 value);
 MULTI_ISA_DEF(void spu2Mix();)
 MULTI_ISA_DEF(void spu2MixBlock(u32 samples);)
+MULTI_ISA_DEF(bool spu2SelfContained(u32 samples);)
 extern void spu2Output(StereoOut32 out);
 
 static __forceinline s16 SignExtend16(u16 v)
@@ -579,6 +581,8 @@ struct V_Core
 	s32 RevbGetIndexer(s32 offset);
 
 	StereoOut32 ReadInput();
+	/// What a sample at `ReadIndex` does to the auto-DMA: its progress, its end, the refill of the half that was played.
+	void InputProgress(u16 ReadIndex);
 	StereoOut32 ReadInput_HiFi();
 
 	// --------------------------------------------------------------------------
@@ -622,6 +626,8 @@ struct V_Core
 
 	void AutoDMAReadBuffer(int mode);
 	void StartADMAWrite(u16* pMem, u32 sz);
+	/// A write of `size` words now goes to the auto-DMA's input buffer, which no voice reads (StartADMAWrite).
+	bool StreamsOnly(u32 size) const { return (AutoDMACtrl & (Index + 1)) != 0 && size >= 256; }
 	void PlainDMAWrite(u16* pMem, u32 sz);
 	void FinishDMAwrite();
 };
@@ -635,6 +641,12 @@ extern StereoOut32 (*ReverbUpsample)(V_Core& core);
 extern s32 (*ReverbDownsample)(V_Core& core, bool right);
 
 extern V_Core Cores[2];
+
+/// The input of samples whose bookkeeping is done (the sound thread's): core 0's, then core 1's from GIVEN_SAMPLES on.
+/// ReadInput takes them from here while it is set.
+static constexpr u32 GIVEN_SAMPLES = 32;
+extern const StereoOut32* g_spu2_given;
+extern u32 g_spu2_given_at;
 extern V_SPDIF Spdif;
 
 // Output Buffer Writing Position (the same for all data);
@@ -677,6 +689,11 @@ namespace SPU2Savestate
 // registers, CORE 1/2 mixing, AutoDMAs, and some other fancy stuff.  We exclude this range
 // from the cache here:
 static constexpr s32 SPU2_DYN_MEMLINE = 0x2800;
+
+// The flags in the header of an ADPCM block.
+#define XAFLAG_LOOP_END (1ul << 0)
+#define XAFLAG_LOOP (1ul << 1)
+#define XAFLAG_LOOP_START (1ul << 2)
 
 // 8 short words per encoded PCM block. (as stored in SPU2 ram)
 static constexpr int pcm_WordsPerBlock = 8;

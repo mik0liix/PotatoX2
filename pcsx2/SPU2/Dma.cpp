@@ -153,7 +153,7 @@ void V_Core::StartADMAWrite(u16* pMem, u32 sz)
 {
 	int size = sz;
 
-	TimeUpdate(psxRegs.cycle);
+	StreamsOnly(sz) ? SPU2CatchUp(psxRegs.cycle) : TimeUpdate(psxRegs.cycle);
 
 	if (SPU2::MsgAutoDMA())
 	{

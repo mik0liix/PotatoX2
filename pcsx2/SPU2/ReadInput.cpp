@@ -84,8 +84,14 @@ StereoOut32 V_Core::ReadInput_HiFi()
 	return retval;
 }
 
+const StereoOut32* g_spu2_given = nullptr;
+u32 g_spu2_given_at = 0;
+
 StereoOut32 V_Core::ReadInput()
 {
+	if (g_spu2_given) [[unlikely]]
+		return g_spu2_given[Index * GIVEN_SAMPLES + g_spu2_given_at];
+
 	// Bypass mode below leaves this untouched: the input is silence, not whatever the caller's registers held.
 	StereoOut32 retval(0, 0);
 	u16 ReadIndex = OutPos;
@@ -107,6 +113,12 @@ StereoOut32 V_Core::ReadInput()
 	DebugCores[Index].admaWaveformR[OutPos % 0x100] = retval.Right;
 #endif
 
+	InputProgress(OutPos);
+	return retval;
+}
+
+void V_Core::InputProgress(u16 ReadIndex)
+{
 	// Simulate MADR increase, GTA VC tracks the MADR address for calculating a certain point in the buffer
 	if (InputDataTransferred)
 	{
@@ -157,5 +169,4 @@ StereoOut32 V_Core::ReadInput()
 		else if ((AutoDMACtrl & (Index + 1)))
 			AutoDMACtrl |= ~3;
 	}
-	return retval;
 }

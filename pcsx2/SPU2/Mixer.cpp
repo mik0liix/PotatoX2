@@ -21,9 +21,6 @@
 // (the documented requirement that every block in a loop has the LOOP bit set is nonsense according to tests)
 // LOOP/START sets LSA to NAX unless LSA was written manually since sound generation started
 // (see LoopMode, the method by which this is achieved on the real SPU2 is unknown)
-#define XAFLAG_LOOP_END (1ul << 0)
-#define XAFLAG_LOOP (1ul << 1)
-#define XAFLAG_LOOP_START (1ul << 2)
 
 #if MULTI_ISA_COMPILE_ONCE
 // decoded pcm data, used to cache the decoded data so that it needn't be decoded
@@ -731,6 +728,7 @@ static __forceinline void MixSample(const VoiceMixSet* ready)
 
 	spu2Output(Out);
 
+	g_spu2_given_at++;
 	// Update AutoDMA output positioning
 	OutPos++;
 	if (OutPos >= 0x200)
@@ -1073,6 +1071,11 @@ static void MixVoiceBlock(uint coreidx, uint voiceidx, u32 samples, s32 (*RESTRI
 	cur.Store(vc);
 }
 
+bool spu2SelfContained(u32 samples)
+{
+	return BlockIsSelfContained(samples);
+}
+
 void spu2MixBlock(u32 samples)
 {
 	while (samples != 0)
@@ -1133,6 +1136,11 @@ void spu2MixBlock(u32 samples)
 	}
 }
 #else
+bool spu2SelfContained(u32)
+{
+	return false;
+}
+
 void spu2MixBlock(u32 samples)
 {
 	for (; samples != 0; samples--)

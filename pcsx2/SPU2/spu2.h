@@ -113,5 +113,19 @@ extern u64 lClocks;
 extern void CounterUpdate(u32 DMAICounter);
 extern void TimeUpdate(u64 cClocks);
 extern bool SPU2MayWait(u64 clock);
+/// The sound thread (spu2sys.cpp): gives it the samples due, or lets them wait. SPU2Join: the chip is the caller's again.
+extern bool SPU2HandOff(u64 clock);
+namespace SPU2
+{
+	/// Frames made and not yet played. The output stream may be replaced only with the sound thread joined.
+	u32 GetReadyFrames();
+}
+extern void SPU2Join();
+extern void SPU2CatchUp(u64 clock);
+extern bool SPU2Answer(u32 reg, u16* value);
+extern bool SPU2QueueWrite(u32 reg, u16 value);
+extern void SPU2StartThread();
+extern void SPU2StopThread();
+extern void SPU2SetThreadAffinity(u64 mask);
 extern void SPU2_FastWrite(u32 rmem, u16 value);
 

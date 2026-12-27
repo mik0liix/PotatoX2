@@ -19,10 +19,20 @@
 
 #include "common/ARCADE.h"
 #include "common/Console.h"
+#include "common/Threading.h"
 
+#include <algorithm>
+#include <atomic>
+#include <ctime>
+#include <vector>
 #include <cstdlib>
+#include <thread>
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
+#endif
+#if defined(__linux__)
+#include <pthread.h>
+#include <sched.h>
 #endif
 
 s16 spu2regs[0x010000 / sizeof(s16)];
@@ -45,6 +55,7 @@ s32 (*ReverbDownsample)(V_Core& core, bool right);
 // Function pointer for multi-isa mixer 
 void (*spu2Mix)();
 void (*spu2MixBlock)(u32 samples);
+bool (*spu2SelfContained)(u32 samples);
 
 static bool psxmode = false;
 
@@ -326,6 +337,8 @@ enum : u32
 {
 	SPU2_OFF_BLOCK_MIX = 1, // several samples in one go, voice by voice (spu2MixBlock)
 	SPU2_OFF_WAIT = 2, // letting samples wait while nobody can tell (SPU2MayWait)
+	SPU2_OFF_THREAD = 4, // making the samples that waited on a thread of their own (SPU2HandOff)
+	SPU2_OFF_ANSWERS = 8, // answering the game and taking its writes without a join (Answers)
 };
 
 static u32 SPU2Off()
@@ -348,31 +361,582 @@ static u32 SPU2Off()
 // so a sample that raises nothing can as well be made later, together with the ones after it. What a sample can raise: an
 // IRQ on an address, the end of a transfer, and, with auto-DMA running, the refill of an input buffer half, which happens
 // on the samples where the position is a multiple of 0x40 (0x80, or 0x40 in bypass mode: see ReadInput).
-bool SPU2MayWait(u64 clock)
-{
-	static constexpr u32 MAX_WAITING = 32;
-	const u32 waiting = static_cast<u32>(clock - lClocks);
-	if (waiting >= MAX_WAITING * TickInterval || (SPU2Off() & SPU2_OFF_WAIT))
-		return false;
+static constexpr u32 MAX_WAITING = 32;
 
-	bool adma = false;
+// Nothing the next samples do can be seen by the IOP but in the chip's registers and memory. `adma`: auto-DMA is running.
+static bool SamplesRaiseNothing(bool* adma)
+{
+	*adma = false;
 	for (const V_Core& core : Cores)
 	{
 		if (core.IRQEnable || core.DMAICounter > 0 || core.InputDataTransferred != 0)
 			return false;
-		adma |= core.InputDataLeft != 0 || (core.AutoDMACtrl & 3) != 0;
+		*adma |= core.InputDataLeft != 0 || (core.AutoDMACtrl & 3) != 0;
 	}
+	return !psxmode && !Arcade::IsActive();
+}
+
+bool SPU2MayWait(u64 clock)
+{
+	const u32 waiting = static_cast<u32>(clock - lClocks);
+	if (waiting >= MAX_WAITING * TickInterval || (SPU2Off() & SPU2_OFF_WAIT))
+		return false;
+
+	bool adma;
+	if (!SamplesRaiseNothing(&adma))
+		return false;
 	if (adma)
 	{
 		const u32 pos = OutPos & 0x3f;
 		if (pos == 0 || pos + waiting / TickInterval > 0x40)
 			return false;
 	}
-	return !psxmode && !Arcade::IsActive();
+	return true;
+}
+
+// The samples are made on a thread of their own while the IOP goes on. The chip is in two parts then: the registers and the
+// auto-DMA with its bookkeeping stay the IOP's, which takes the input of every sample at its time, and the rest (voices,
+// effects, output) is the sound thread's from the first sample given away until SPU2Join. Whoever touches the chip on the
+// IOP's side (a register, its memory, a transfer, a savestate) joins first, so the game reads what it would have read. An IRQ
+// or a plain transfer in progress keeps the samples on the IOP's side.
+namespace
+{
+	struct SoundThread
+	{
+		struct Block
+		{
+			alignas(16) StereoOut32 input[2 * GIVEN_SAMPLES];
+			u32 samples;
+			/// Register writes, each due before the sample `at`.
+			struct Write
+			{
+				u16 at, reg, value;
+			};
+			static constexpr u32 WRITES = 512;
+			u32 writes;
+			Write write[WRITES];
+		};
+		static constexpr u32 BLOCKS = 32;
+		static constexpr u32 CHECK_BLOCKS = 16; // how often the voices are looked at again (Answers::Contained)
+		static constexpr u32 LOW_FRAMES = 1024; // with less than this ready to be played, what is given away is wanted at once
+		static constexpr u32 WAKE_BLOCKS = 12; // a sleeping thread is woken for so many (8 ms): a wake-up costs more than a block
+
+		std::thread thread;
+		Threading::WorkSema sema;
+		std::atomic<bool> quit{false};
+		Block blocks[BLOCKS];
+		std::atomic<u32> made{0};
+		std::atomic<u32> posted{0}; // written by the IOP's side
+		// The IOP's side only:
+		bool busy = false; // the sound thread's part is given away
+		u16 pos = 0; // OutPos of the next sample to take
+		u32 since_check = 0;
+	};
+} // namespace
+
+static SoundThread s_sound;
+static u64 s_sound_affinity = 0;
+
+// What the game asks of the voices while the sound thread has them: how far each is in its stream, whether it has passed an end,
+// how loud its envelope is. None of it needs a sample of sound: it follows from the block headers, the pitch and the envelope's
+// settings. It is a copy taken when the voices are given away, brought up to date voice by voice when somebody asks, with the
+// same integer steps as the mixer's. Pitch modulation is the exception, as it follows the sound: with it the game waits.
+namespace
+{
+	struct Answers
+	{
+		struct Voice
+		{
+			V_ADSR adsr;
+			u32 next, loop_start, start, read, write;
+			s32 sp;
+			u16 pitch;
+			s8 loop_mode, loop_flags;
+			bool header; // the block header at `next` is still to be looked at
+			u64 at, env_at; // the samples behind it
+		};
+		Voice voices[2][V_Core::NumVoices];
+		u32 endx[2], on[2], off[2];
+		u64 now; // samples given away
+		bool usable;
+		bool moved; // an address was written
+
+		void Take()
+		{
+			now = 0;
+			usable = !(SPU2Off() & SPU2_OFF_ANSWERS);
+			moved = false;
+			for (u32 c = 0; c < 2; c++)
+			{
+				const V_Core& core = Cores[c];
+				endx[c] = core.Regs.ENDX;
+				on[c] = core.KeyOn;
+				off[c] = core.KeyOff;
+				for (u32 v = 0; v < V_Core::NumVoices; v++)
+				{
+					const V_Voice& vc = core.Voices[v];
+					usable &= !vc.Modulated;
+					voices[c][v] = {vc.ADSR, vc.NextA, vc.LoopStartA, vc.StartA, vc.DecPosRead, vc.DecPosWrite, vc.SP, vc.Pitch, vc.LoopMode,
+						vc.LoopFlags, true, 0, 0};
+				}
+			}
+		}
+
+		static void Envelope(Voice& vc, u64 to)
+		{
+			u64 left = to - vc.env_at;
+			vc.env_at = to;
+			V_ADSR& a = vc.adsr;
+			while (left != 0 && a.Phase != V_ADSR::PHASE_STOPPED)
+			{
+				const u8 phase = a.Phase;
+				left--;
+				if (!a.Calculate(0))
+				{
+					a.Value = 0;
+					a.Phase = V_ADSR::PHASE_STOPPED;
+					return;
+				}
+				if (a.Phase != phase)
+					continue;
+				// Until the counter runs over, the level stands still and the phase with it.
+				const V_ADSR::CachedADSR& p = a.CachedPhases[phase];
+				u32 inc = 0x8000 >> std::max(0, p.Shift - 11);
+				if (p.Exp && !p.Decr && a.Value > 0x6000)
+					inc >>= 2;
+				inc = std::max<u32>(1, inc);
+				const u64 n = std::min<u64>(left, (0x7fff - a.Counter) / inc);
+				a.Counter += static_cast<u32>(n) * inc;
+				left -= n;
+			}
+		}
+
+		void Move(u32 c, u32 v)
+		{
+			Voice& vc = voices[c][v];
+			const s32 pitch = std::min<s32>(vc.pitch, 0x3fff);
+			while (vc.at < now)
+			{
+				if (vc.header)
+				{
+					vc.header = false;
+					vc.loop_flags = _spu2mem[vc.next & 0xFFFF8] >> 8;
+					if ((vc.loop_flags & XAFLAG_LOOP_START) && !vc.loop_mode)
+						vc.loop_start = vc.next & 0xFFFF8;
+				}
+				u32 n = 1;
+				if (const s32 have = static_cast<s32>(vc.write - vc.read); have > 12)
+				{
+					if (pitch == 0 && vc.sp < 0x1000)
+					{
+						vc.at = now;
+						return;
+					}
+					if (pitch != 0 && vc.sp < 0x1000)
+					{
+						const s32 due = (std::min(have - 12, 1024) << 12) - vc.sp;
+						n = static_cast<u32>(std::min<u64>((due + pitch - 1) / pitch, now - vc.at));
+					}
+				}
+				else
+				{
+					vc.write += 4;
+					vc.next = (vc.next + 1) & 0xFFFFF;
+					if ((vc.next & 7) == 0)
+					{
+						if (vc.loop_flags & XAFLAG_LOOP_END)
+						{
+							endx[c] |= 1u << v;
+							vc.next = vc.loop_start;
+							if (!(vc.loop_flags & XAFLAG_LOOP))
+							{
+								Envelope(vc, vc.at);
+								vc.adsr.Value = 0;
+								vc.adsr.Phase = V_ADSR::PHASE_STOPPED;
+							}
+						}
+						vc.next = (vc.next + 1) & 0xFFFFF;
+						vc.header = true;
+					}
+				}
+				vc.sp += static_cast<s32>(n) * pitch;
+				vc.read += vc.sp >> 12;
+				vc.sp &= 0xfff;
+				vc.at += n;
+			}
+		}
+
+		void MoveAll(u32 c)
+		{
+			for (u32 v = 0; v < V_Core::NumVoices; v++)
+				Move(c, v);
+		}
+
+		// Before a sample is given away: the voices it starts and stops.
+		void Keys()
+		{
+			for (u32 c = 0; c < 2; c++)
+			{
+				if (!(on[c] | off[c]))
+					continue;
+				for (u32 v = 0; v < V_Core::NumVoices; v++)
+				{
+					const u32 bit = 1u << v;
+					if (!((on[c] | off[c]) & bit))
+						continue;
+					Voice& vc = voices[c][v];
+					Move(c, v);
+					Envelope(vc, now);
+					if (off[c] & bit)
+						vc.adsr.Release();
+					if (!(on[c] & bit))
+						continue;
+					endx[c] &= ~bit;
+					vc.adsr.Attack();
+					vc.loop_mode = 0;
+					vc.loop_flags = 0;
+					vc.sp = 0;
+					vc.next = vc.start | 1;
+					vc.read = 0;
+					vc.write = 0;
+					vc.header = true;
+					moved = true;
+				}
+				on[c] = off[c] = 0;
+			}
+		}
+
+		// Nothing the voices read until the next look is written by either side. BlockIsSelfContained, for the copy.
+		bool Contained()
+		{
+			moved = false;
+			const u32 span = (SoundThread::CHECK_BLOCKS + 1) * GIVEN_SAMPLES * 2 + pcm_WordsPerBlock * 2;
+			u32 from[2] = {0, 0}, to[2] = {0, 0};
+			for (u32 c = 0; c < 2; c++)
+			{
+				const V_Core& core = Cores[c];
+				if (core.FxEnable && core.EffectsStartA < core.EffectsEndA)
+				{
+					from[c] = core.EffectsStartA & 0x3f'ffff;
+					to[c] = ((core.EffectsEndA & 0x3f'ffff) | 0xffff) + 1;
+				}
+			}
+			const auto clear = [&](u32 addr) {
+				const u32 a = addr & 0xFFFF8, z = a + span;
+				return a >= static_cast<u32>(SPU2_DYN_MEMLINE) && z <= 0x100000 && (z <= from[0] || a >= to[0]) && (z <= from[1] || a >= to[1]);
+			};
+			for (u32 c = 0; c < 2; c++)
+			{
+				MoveAll(c);
+				for (const Voice& vc : voices[c])
+				{
+					if (!clear(vc.next) || !clear(vc.loop_start))
+						return false;
+				}
+			}
+			return true;
+		}
+
+		void Write(u32 reg, u16 value)
+		{
+			const u32 c = (reg >> 10) & 1;
+			const u32 off_ = reg & 0x3ff;
+			const auto half = [&](u32& r, bool hi) { r = hi ? ((r & 0xffff) | (value << 16)) : ((r & 0xffff0000) | value); };
+			if (reg >= 0x760)
+				return;
+			if (off_ < 0x180)
+			{
+				const u32 v = off_ >> 4, param = (off_ >> 1) & 7;
+				if (param < 2 || param > 5)
+					return;
+				Voice& vc = voices[c][v];
+				Move(c, v);
+				if (param == 2)
+				{
+					vc.pitch = value;
+					return;
+				}
+				Envelope(vc, now);
+				if (param == 5)
+				{
+					vc.adsr.Value = value;
+					return;
+				}
+				(param == 3 ? vc.adsr.regADSR1 : vc.adsr.regADSR2) = value;
+				vc.adsr.UpdateCache();
+			}
+			else if (off_ >= REG_S_KON && off_ < REG_S_KON + 4)
+				half(on[c], off_ & 2);
+			else if (off_ >= REG_S_KOFF && off_ < REG_S_KOFF + 4)
+				half(off[c], off_ & 2);
+			else if (off_ >= REG_VA_SSA && off_ < REG_A_ESA)
+			{
+				const u32 v = (off_ - REG_VA_SSA) / 12, part = ((off_ - REG_VA_SSA) % 12) >> 1;
+				Voice& vc = voices[c][v];
+				Move(c, v);
+				u32& addr = part < 2 ? vc.start : part < 4 ? vc.loop_start : vc.next;
+				addr = (part & 1) ? ((addr & 0x0F0000) | (value & 0xFFF8)) : ((static_cast<u32>(value & 0x0F) << 16) | (addr & 0xFFF8));
+				if (part < 2)
+					return;
+				if (part < 4)
+					vc.loop_mode = 1;
+				else
+					addr |= 1;
+				vc.header = true;
+				moved = true;
+			}
+			else if (off_ == REG_S_ENDX || off_ == REG_S_ENDX + 2)
+			{
+				MoveAll(c);
+				endx[c] &= (off_ & 2) ? 0xffff : 0xff0000;
+			}
+		}
+	};
+} // namespace
+
+static Answers s_answers;
+static void MixWaiting(u32 ticks);
+
+static void MixGiven(const SoundThread::Block& block)
+{
+	g_spu2_given = block.input;
+	g_spu2_given_at = 0;
+	u32 done = 0;
+	for (u32 i = 0; i < block.writes; i++)
+	{
+		const SoundThread::Block::Write& w = block.write[i];
+		if (w.at != done)
+			MixWaiting(w.at - done);
+		done = w.at;
+		SPU2_FastWrite(w.reg, w.value);
+	}
+	if (done != block.samples)
+		MixWaiting(block.samples - done);
+	g_spu2_given = nullptr;
+}
+
+static void SoundThreadMain()
+{
+	Threading::SetNameOfCurrentThread("SPU2");
+	for (;;)
+	{
+		// Sleeps at once: watching for the next block took 71% of this thread's time (Dragon Ball Sparking Meteor, RG405M).
+		s_sound.sema.WaitForWork();
+		if (s_sound.quit.load(std::memory_order_acquire))
+			return;
+		for (u32 n = s_sound.made.load(std::memory_order_relaxed); n != s_sound.posted.load(std::memory_order_acquire);)
+		{
+			MixGiven(s_sound.blocks[n % SoundThread::BLOCKS]);
+			s_sound.made.store(++n, std::memory_order_release);
+		}
+	}
+}
+
+void SPU2Join()
+{
+	if (!s_sound.busy)
+		return;
+	const u32 posted = s_sound.posted.load(std::memory_order_relaxed);
+	if (s_sound.made.load(std::memory_order_acquire) != posted)
+	{
+		s_sound.sema.NotifyOfWork(); // the last few may not have been worth waking it for
+		s_sound.sema.WaitForEmptyWithSpin();
+	}
+	s_sound.busy = false;
+	// The block that was not full yet.
+	SoundThread::Block& rest = s_sound.blocks[posted % SoundThread::BLOCKS];
+	if (rest.samples != 0 || rest.writes != 0)
+		MixGiven(rest);
+	rest.samples = 0;
+	rest.writes = 0;
+}
+
+void SPU2StartThread()
+{
+	if (s_sound.thread.joinable() || (SPU2Off() & (SPU2_OFF_THREAD | SPU2_OFF_WAIT)) || std::thread::hardware_concurrency() < 4)
+		return;
+	s_sound.quit.store(false, std::memory_order_relaxed);
+	s_sound.sema.Reset();
+	s_sound.thread = std::thread(SoundThreadMain);
+	SPU2SetThreadAffinity(s_sound_affinity);
+}
+
+void SPU2StopThread()
+{
+	if (!s_sound.thread.joinable())
+		return;
+	SPU2Join();
+	s_sound.quit.store(true, std::memory_order_release);
+	s_sound.sema.NotifyOfWork();
+	s_sound.thread.join();
+}
+
+void SPU2SetThreadAffinity(u64 mask)
+{
+	s_sound_affinity = mask;
+#if defined(__linux__)
+	if (mask != 0 && s_sound.thread.joinable())
+	{
+		cpu_set_t set;
+		CPU_ZERO(&set);
+		for (int i = 0; i < 64; i++)
+			if (mask & (u64{1} << i))
+				CPU_SET(i, &set);
+		sched_setaffinity(pthread_gettid_np(s_sound.thread.native_handle()), sizeof(set), &set);
+	}
+#endif
+}
+
+// The IOP's timer asks for the samples up to `clock`. True when they are taken care of: they wait, or the sound thread has them.
+bool SPU2HandOff(u64 clock)
+{
+	if (!s_sound.thread.joinable())
+		return SPU2MayWait(clock);
+
+	const bool irq = Cores[0].IRQEnable || Cores[1].IRQEnable || Cores[0].DMAICounter > 0 || Cores[1].DMAICounter > 0;
+	if (irq || (PlayMode & ~1) != 0 || psxmode || Arcade::IsActive())
+	{
+		SPU2Join();
+		return SPU2MayWait(clock);
+	}
+	if (!s_sound.busy)
+	{
+		// The voices stay clear of what the IOP's side or the mixer itself writes, however far they get before the next join.
+		if (clock - lClocks > 2 * MAX_WAITING * TickInterval || !spu2SelfContained(SoundThread::BLOCKS * GIVEN_SAMPLES))
+			return SPU2MayWait(clock);
+		s_sound.busy = true;
+		s_sound.pos = OutPos;
+		s_sound.since_check = 0;
+		SoundThread::Block& first = s_sound.blocks[s_sound.posted.load(std::memory_order_relaxed) % SoundThread::BLOCKS];
+		first.samples = 0;
+		first.writes = 0;
+		s_answers.Take();
+	}
+
+	while (static_cast<s64>(clock - lClocks) >= static_cast<s64>(TickInterval))
+	{
+		const u32 n = s_sound.posted.load(std::memory_order_relaxed);
+		SoundThread::Block& block = s_sound.blocks[n % SoundThread::BLOCKS];
+		const u16 pos = s_sound.pos;
+		s_answers.Keys();
+		if (s_answers.moved && !s_answers.Contained())
+		{
+			SPU2Join();
+			return SPU2MayWait(clock);
+		}
+		s_answers.now++;
+		for (u32 c = 0; c < 2; c++)
+		{
+			const u32 at = 0x2000 + (c << 10) + pos;
+			block.input[c * GIVEN_SAMPLES + block.samples] = StereoOut32(_spu2mem[at], _spu2mem[at + 0x200]);
+			Cores[c].InputProgress(pos);
+		}
+		s_sound.pos = (pos + 1) & 0x1ff;
+		lClocks += TickInterval;
+		if (++block.samples == GIVEN_SAMPLES)
+		{
+			const bool look = ++s_sound.since_check == SoundThread::CHECK_BLOCKS;
+			if (look)
+				s_sound.since_check = 0;
+			// Modulated voices are not followed (Answers), and a thread this far behind has to be waited for.
+			if ((look && (!s_answers.usable || !s_answers.Contained())) ||
+				n + 2 - s_sound.made.load(std::memory_order_acquire) >= SoundThread::BLOCKS)
+			{
+				SPU2Join(); // makes this one too
+				return true;
+			}
+			SoundThread::Block& next = s_sound.blocks[(n + 1) % SoundThread::BLOCKS];
+			next.samples = 0;
+			next.writes = 0;
+			s_sound.posted.store(n + 1, std::memory_order_release);
+			if ((n + 1) % SoundThread::WAKE_BLOCKS == 0 || SPU2::GetReadyFrames() < SoundThread::LOW_FRAMES)
+				s_sound.sema.NotifyOfWork();
+		}
+	}
+	return true;
+}
+
+static void MixWaiting(u32 ticks)
+{
+	while (ticks != 0)
+	{
+		// Voices are started and stopped by register writes, and nothing writes one in here: only the first sample has any
+		// to start or stop.
+		for (int c = 0; c < 2; c++)
+		{
+			if (Cores[c].KeyOff)
+			{
+				StopVoices(c, Cores[c].KeyOff);
+				Cores[c].KeyOff = 0;
+			}
+
+			if (Cores[c].KeyOn)
+			{
+				StartVoices(c, Cores[c].KeyOn);
+				Cores[c].KeyOn = 0;
+			}
+		}
+
+		if (ticks > 1 && !(SPU2Off() & SPU2_OFF_BLOCK_MIX))
+		{
+			spu2MixBlock(ticks);
+			return;
+		}
+		ticks--;
+		Cycles++;
+		spu2Mix();
+	}
+}
+
+// The registers and the auto-DMA up to `clock`, for an access that has nothing to do with the voices: no join.
+void SPU2CatchUp(u64 clock)
+{
+	if (!s_sound.busy || !SPU2HandOff(clock) || !s_sound.busy)
+		TimeUpdate(clock);
+}
+
+// A register the game reads, from the copy. False: the chip has to be asked.
+bool SPU2Answer(u32 reg, u16* value)
+{
+	if (!s_sound.busy || !s_answers.usable)
+		return false;
+	const u32 c = (reg >> 10) & 1;
+	const u32 off = reg & 0x3ff;
+	u32 word;
+	if (off == REG_S_ENDX || off == REG_S_ENDX + 2)
+	{
+		s_answers.MoveAll(c);
+		word = s_answers.endx[c];
+		*value = static_cast<u16>((off & 2) ? (word >> 16) : word);
+		return true;
+	}
+	if (off < 0x180 && (off & 0xf) == REG_VP_ENVX)
+	{
+		Answers::Voice& vc = s_answers.voices[c][off >> 4];
+		s_answers.Move(c, off >> 4);
+		Answers::Envelope(vc, s_answers.now);
+		*value = static_cast<u16>(vc.adsr.Value);
+		return true;
+	}
+	return false;
+}
+
+// A register the game writes, for the sound thread to write at the same sample. False: it has to be written now.
+bool SPU2QueueWrite(u32 reg, u16 value)
+{
+	if (!s_sound.busy || !s_answers.usable)
+		return false;
+	SoundThread::Block& block = s_sound.blocks[s_sound.posted.load(std::memory_order_relaxed) % SoundThread::BLOCKS];
+	if (block.writes == SoundThread::Block::WRITES)
+		return false;
+	block.write[block.writes++] = {static_cast<u16>(block.samples), static_cast<u16>(reg), value};
+	s_answers.Write(reg, value);
+	return true;
 }
 
 __forceinline void TimeUpdate(u64 cClocks)
 {
+	SPU2Join();
 	u32 dClocks = cClocks - lClocks;
 
 	// Sanity Checks:
@@ -394,39 +958,10 @@ __forceinline void TimeUpdate(u64 cClocks)
 		lClocks = cClocks - dClocks;
 	}
 
-	//Update Mixing Progress
-	while (dClocks >= TickInterval)
+	if (const u32 ticks = dClocks / TickInterval; ticks != 0)
 	{
-		// Voices are started and stopped by register writes, and nothing writes one in here: only the first sample has any
-		// to start or stop.
-		for(int c = 0; c < 2; c++)
-		{
-			if (Cores[c].KeyOff)
-			{
-				StopVoices(c, Cores[c].KeyOff);
-				Cores[c].KeyOff = 0;
-			}
-
-			if (Cores[c].KeyOn)
-			{
-				StartVoices(c, Cores[c].KeyOn);
-				Cores[c].KeyOn = 0;
-			}
-		}
-
-		if (const u32 ticks = dClocks / TickInterval; ticks > 1 && !(SPU2Off() & SPU2_OFF_BLOCK_MIX))
-		{
-			dClocks -= ticks * TickInterval;
-			lClocks += ticks * TickInterval;
-			spu2MixBlock(ticks);
-		}
-		else
-		{
-			dClocks -= TickInterval;
-			lClocks += TickInterval;
-			Cycles++;
-			spu2Mix();
-		}
+		lClocks += ticks * TickInterval;
+		MixWaiting(ticks);
 	}
 
 	CheckDMAProgress(0);

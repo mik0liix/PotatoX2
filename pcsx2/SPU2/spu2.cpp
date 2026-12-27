@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
 // SPDX-License-Identifier: GPL-3.0+
 
+#include "SPU2/regs.h"
 #include "SPU2/spu2.h"
 #include "SPU2/defs.h"
 #include "SPU2/Debug.h"
@@ -73,7 +74,7 @@ void SPU2readDMA4Mem(u16* pMem, u32 size) // size now in 16bit units
 void SPU2writeDMA4Mem(u16* pMem, u32 size) // size now in 16bit units
 {
 	IOP_SIDE_ASSERT();
-	TimeUpdate(psxRegs.cycle);
+	Cores[0].StreamsOnly(size) ? SPU2CatchUp(psxRegs.cycle) : TimeUpdate(psxRegs.cycle);
 
 	SPU2::FileLog("[%10d] SPU2 writeDMA4Mem size %x at address %x\n", Cycles, size << 1, Cores[0].TSA);
 
@@ -82,6 +83,7 @@ void SPU2writeDMA4Mem(u16* pMem, u32 size) // size now in 16bit units
 
 void SPU2interruptDMA4()
 {
+	// (No join: the sound thread uses none of this, and a refill of the auto-DMA gets here while it works.)
 	SPU2::FileLog("[%10d] SPU2 interruptDMA4\n", Cycles);
 	if (Cores[0].DmaMode)
 		Cores[0].Regs.STATX |= 0x80;
@@ -110,7 +112,7 @@ void SPU2readDMA7Mem(u16* pMem, u32 size)
 void SPU2writeDMA7Mem(u16* pMem, u32 size)
 {
 	IOP_SIDE_ASSERT();
-	TimeUpdate(psxRegs.cycle);
+	Cores[1].StreamsOnly(size) ? SPU2CatchUp(psxRegs.cycle) : TimeUpdate(psxRegs.cycle);
 
 	SPU2::FileLog("[%10d] SPU2 writeDMA7Mem size %x at address %x\n", Cycles, size << 1, Cores[1].TSA);
 
@@ -122,10 +124,16 @@ AudioStream* SPU2::GetOutputStream()
 	return s_output_stream.get();
 }
 
+u32 SPU2::GetReadyFrames()
+{
+	return s_output_stream ? s_output_stream->GetBufferedFramesRelaxed() : ~0u;
+}
+
 void SPU2::CreateOutputStream()
 {
 	// The stream the IOP thread writes is replaced: the CPU thread holds the IOP.
 	IOP_SIDE_ASSERT();
+	SPU2Join();
 	// Initialize volume and mute settings on new session.
 	if (!s_output_stream)
 	{
@@ -266,6 +274,7 @@ void SPU2::SetOutputPaused(bool paused)
 	// Both edges follow the same rule. While suppressed in the foreground the stream stays
 	// running, so the resume edge finds it running and does nothing; after the background has
 	// paused it, the resume edge starts it again.
+	SPU2Join();
 	s_output_stream->SetPaused(OutputShouldPause(paused));
 }
 
@@ -284,6 +293,7 @@ void SPU2::UpdateOutputPaused()
 	// Called on the CPU thread (the Android backgrounding hook posts it there), which touches the stream the IOP
 	// thread writes, so it holds the IOP itself: nothing else calls it.
 	IopThread::VmHold iop_hold(IopThread::HoldKind::Emulation);
+	SPU2Join();
 	const VMState state = VMManager::GetState();
 	if (s_output_stream && (state == VMState::Running || state == VMState::Paused))
 		s_output_stream->SetPaused(OutputShouldPause(state == VMState::Paused));
@@ -293,6 +303,7 @@ void SPU2::InternalReset(bool psxmode)
 {
 	spu2Mix = MULTI_ISA_SELECT(spu2Mix);
 	spu2MixBlock = MULTI_ISA_SELECT(spu2MixBlock);
+	spu2SelfContained = MULTI_ISA_SELECT(spu2SelfContained);
 	ReverbDownsample = MULTI_ISA_SELECT(ReverbDownsample);
 	ReverbUpsample = MULTI_ISA_SELECT(ReverbUpsample);
 
@@ -331,6 +342,7 @@ void SPU2::InternalReset(bool psxmode)
 
 void SPU2::Reset(bool psxmode)
 {
+	SPU2Join();
 	InternalReset(psxmode);
 	UpdateSampleRate();
 }
@@ -338,6 +350,7 @@ void SPU2::Reset(bool psxmode)
 void SPU2::OnTargetSpeedChanged()
 {
 	IOP_SIDE_ASSERT();
+	SPU2Join();
 	if (!s_output_stream)
 		return;
 
@@ -378,11 +391,13 @@ bool SPU2::Open()
 	FileLog("[%10d] SPU2 Open\n", Cycles);
 #endif
 
+	SPU2Join();
 	lClocks = psxRegs.cycle;
 
 	InternalReset(false);
 
 	CreateOutputStream();
+	SPU2StartThread();
 #ifdef PCSX2_DEVBUILD
 	WaveDump::Open();
 #endif
@@ -392,6 +407,7 @@ bool SPU2::Open()
 
 void SPU2::Close()
 {
+	SPU2StopThread();
 	FileLog("[%10d] SPU2 Close\n", Cycles);
 
 	s_output_stream.reset();
@@ -413,6 +429,7 @@ bool SPU2::IsRunningPSXMode()
 void SPU2::CheckForConfigChanges(const Pcsx2Config& old_config)
 {
 	IOP_SIDE_ASSERT();
+	SPU2Join();
 	const Pcsx2Config::SPU2Options& opts = EmuConfig.SPU2;
 	const Pcsx2Config::SPU2Options& old_opts = old_config.SPU2;
 
@@ -464,7 +481,7 @@ void SPU2::CheckForConfigChanges(const Pcsx2Config& old_config)
 void SPU2async()
 {
 	IOP_SIDE_ASSERT();
-	if (SPU2MayWait(psxRegs.cycle))
+	if (SPU2HandOff(psxRegs.cycle))
 		return;
 	TimeUpdate(psxRegs.cycle);
 }
@@ -486,6 +503,7 @@ u16 SPU2read(u32 rmem)
 
 	if (omem == 0x1f9001AC)
 	{
+		SPU2Join();
 		// Reads SPU2 RAM, so the samples that were let wait come first.
 		if (psxRegs.cycle - lClocks >= 2 * 768 && psxRegs.cycle > lClocks)
 			TimeUpdate(psxRegs.cycle);
@@ -501,7 +519,20 @@ u16 SPU2read(u32 rmem)
 	}
 	else
 	{
-		TimeUpdate(psxRegs.cycle);
+		const bool ps2 = mem < 0x800 && (rmem >> 16) != 0x1f80;
+		const u32 reg = mem & 0x3ff;
+		// The status, the attributes and the auto-DMA switch are the IOP's side's own; ends and envelopes it can work out.
+		if (ps2 && (reg == REG_S_ENDX || reg == REG_S_ENDX + 2 || (reg < 0x180 && (reg & 0xf) == REG_VP_ENVX)))
+		{
+			SPU2CatchUp(psxRegs.cycle);
+			if (SPU2Answer(mem, &ret))
+				return ret;
+			SPU2Join();
+		}
+		else if (ps2 && (reg == REG_P_STATX || reg == REG_C_ATTR || reg == REG_S_ADMAS))
+			SPU2CatchUp(psxRegs.cycle);
+		else
+			TimeUpdate(psxRegs.cycle);
 
 		if (rmem >> 16 == 0x1f80)
 		{
@@ -534,6 +565,18 @@ void SPU2write(u32 rmem, u16 value)
 	// If the SPU2 isn't in in sync with the IOP, samples can end up playing at rather
 	// incorrect pitches and loop lengths.
 
+	// What only the voices and the volumes hear of goes to whoever makes the sound, for the same sample.
+	const u32 mem = rmem & 0xffff;
+	const u32 reg = mem & 0x3ff;
+	if ((rmem >> 16) != 0x1f80 &&
+		((mem < 0x760 && (reg < REG_S_PMON || (reg >= REG_S_NON && reg <= REG_P_MMIX) || (reg >= REG_S_KON && reg < REG_A_TSA) ||
+							 (reg >= REG_VA_SSA && reg < REG_A_ESA) || (reg >= REG_S_ENDX && reg < REG_P_STATX))) ||
+			(mem >= REG_P_MVOLL && mem < REG_P_MVOLXL) || (mem >= REG_P_MVOLL + 0x28 && mem < REG_P_MVOLXL + 0x28)))
+	{
+		SPU2CatchUp(psxRegs.cycle);
+		if (SPU2QueueWrite(mem, value))
+			return;
+	}
 	TimeUpdate(psxRegs.cycle);
 
 	if (rmem >> 16 == 0x1f80)
@@ -563,6 +606,7 @@ s32 SPU2freeze(FreezeAction mode, freezeData* data)
 	}
 
 	pxAssume(mode == FreezeAction::Load || mode == FreezeAction::Save);
+	SPU2Join();
 
 	if (data->data == nullptr)
 	{
@@ -606,6 +650,7 @@ static void DCFilter(float *input)
 __forceinline void spu2Output(StereoOut32 out)
 {
 	float conv[2];
+
 
 	conv[0] = static_cast<float>(clamp_mix(out.Left)) / INT16_MAX;
 	conv[1] = static_cast<float>(clamp_mix(out.Right)) / INT16_MAX;
