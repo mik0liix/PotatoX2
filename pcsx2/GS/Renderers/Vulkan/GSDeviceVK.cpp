@@ -8796,6 +8796,13 @@ VkShaderModule GSDeviceVK::GetTFXVertexShader(GSHWDrawConfig::VSSelector sel)
 	return it->second;
 }
 
+// The fixed factor for the colour. The alpha's is always 128 of 255 (and a quarter, so that a driver that cuts keeps 128): it turns
+// a factor As / 128 in the shader's alpha back into the byte As (GSRendererHW::EmulateBlending, blend_fade_keeps_alpha).
+static GSVector4 BlendConstantVector(float color)
+{
+	return GSVector4(color, color, color, 128.25f / 255.0f);
+}
+
 std::string GSDeviceVK::BuildTFXFragmentSource(const GSHWDrawConfig::PSSelector& sel)
 {
 	std::stringstream ss;
@@ -9551,7 +9558,7 @@ void GSDeviceVK::EmitRunGroupOrdinary(u32 i, VkCommandBuffer cmdbuf, GSShortRunT
 		vkCmdSetScissor(cmdbuf, 0, 1, &g.scissor);
 	if (flags & DIRTY_FLAG_BLEND_CONSTANTS)
 	{
-		const GSVector4 col(g.blend_constant);
+		const GSVector4 col(BlendConstantVector(g.blend_constant));
 		vkCmdSetBlendConstants(cmdbuf, col.v);
 	}
 	vkCmdDrawIndexed(cmdbuf, g.index_count, 1, g.first_index, g.vertex_offset, 0);
@@ -10500,7 +10507,7 @@ __ri void GSDeviceVK::ApplyBaseState(u32 flags, VkCommandBuffer cmdbuf)
 
 	if (flags & DIRTY_FLAG_BLEND_CONSTANTS)
 	{
-		const GSVector4 col(static_cast<float>(m_blend_constant_color) / 128.0f);
+		const GSVector4 col(BlendConstantVector(static_cast<float>(m_blend_constant_color) / 128.0f));
 		vkCmdSetBlendConstants(cmdbuf, col.v);
 	}
 

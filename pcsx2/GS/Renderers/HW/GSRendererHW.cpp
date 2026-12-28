@@ -9901,6 +9901,7 @@ void GSRendererHW::EmulateBlending(const GSDrawRows::AlphaRange& rt_alpha, DATEO
 	// handled precisely per-draw in force_sw_blending below (features.dual_source_blend). Clamping
 	// the whole unit up was a blanket perf tax on every draw, so it's gone. Per sashkinbro/EmuCoreX.
 	const bool accumulation_wanted = accumulation_blend;
+	const bool fade_wanted = color_dest_blend2;
 	const AccBlendLevel blend_unit = GSConfig.AccurateBlendingUnit;
 	switch (blend_unit)
 	{
@@ -9982,6 +9983,17 @@ void GSRendererHW::EmulateBlending(const GSDrawRows::AlphaRange& rt_alpha, DATEO
 	if (tile_accumulation)
 		accumulation_blend = true;
 
+	// The same for a fade (blend_fade below) whose shader reads the target for a destination alpha test alone.
+	const bool tile_fade = features.framebuffer_fetch && fade_wanted && sw_blending && date_options.enabled && date_options.barrier &&
+		(alpha_c0_eq_less_max_one || m_conf.ps.blend_c == 2) && !PABE && m_conf.ps.dst_fmt != GSLocalMemory::PSM_FMT_16 &&
+		!m_conf.ps.shuffle && !m_channel_shuffle && !m_conf.ps.fbmask && !m_conf.ps.tex_is_fb && m_conf.tex != m_conf.rt && !m_conf.ps.dither &&
+		m_conf.ps.afail == PS_AFAIL::KEEP && !m_conf.ps.IsFeedbackLoopDepth() && !blend_mix;
+	if (tile_fade)
+	{
+		color_dest_blend2 = true;
+		sw_blending = false;
+	}
+
 	// GLES/Vulkan do not guarantee dual-source blending. If the equation would actually use SRC1
 	// (or PABE/blend-mix, which can introduce SRC1 later), emulate the full equation in the shader.
 	// Ordinary one-source HW blends keep their fast path. This is what lets Mali render correctly at
@@ -10025,7 +10037,7 @@ void GSRendererHW::EmulateBlending(const GSDrawRows::AlphaRange& rt_alpha, DATEO
 	// factor and takes 127/256 off (reverse subtract), which turns its rounding into the GS's floor. All inputs have one sign, so
 	// there is no case that goes the other way. As takes the factor road below, a fixed factor is the blend constant.
 	const bool fade_shape = HalfSwBlend() && color_dest_blend2 && !sw_blending && features.src1_blend_in_shader &&
-		(m_conf.ps.blend_c == 0 || m_conf.ps.blend_c == 2) && !m_conf.ps.shuffle && !m_conf.ps.fbmask && !one_barrier &&
+		(m_conf.ps.blend_c == 0 || m_conf.ps.blend_c == 2) && !m_conf.ps.shuffle && !m_conf.ps.fbmask && (!one_barrier || tile_fade) &&
 		m_conf.ps.dst_fmt != GSLocalMemory::PSM_FMT_16;
 	const bool blend_mix_factor_road =
 		(!features.dual_source_blend || features.src1_blend_in_shader) &&
@@ -10098,13 +10110,22 @@ void GSRendererHW::EmulateBlending(const GSDrawRows::AlphaRange& rt_alpha, DATEO
 	// barrier per primitive group -- God of War II's additive glow at ~8000 barriers a frame on a
 	// Mali-G52, against the same picture from one draw here. PABE is excluded: its accumulation form
 	// does write SRC1 (the dst factor becomes SRC1_COLOR).
-	const bool blend_fade = fade_shape && (m_conf.ps.blend_c == 2 || blend_mix_factor_fits_dst_alpha || blend_mix_factor_rides_masked_alpha);
+	//
+	// A fade by As that also writes As as the alpha: both are one number on two scales. The shader's alpha is the factor, As / 128,
+	// and the blender's alpha half multiplies it by the constant 128 / 255 for the target's byte.
+	const bool blend_fade_keeps_alpha = fade_shape && blend_mix_factor_is_alpha && !blend_mix_factor_fits_dst_alpha &&
+		!blend_mix_factor_rides_masked_alpha && alpha_c0_eq_less_max_one && m_conf.colormask.wa && !rt->m_rt_alpha_scale &&
+		g_gs_device->GetRenderAPI() == RenderAPI::Vulkan && m_conf.ps.dst_fmt == GSLocalMemory::PSM_FMT_32 && !m_context->FBA.FBA &&
+		!m_conf.ps.substitute_alpha && m_conf.colormask.logic_op == GSAlphaBitLogicOp::Off &&
+		(m_conf.alpha_test == GSHWDrawConfig::AlphaTestMode::NONE || m_conf.alpha_test == GSHWDrawConfig::AlphaTestMode::KEEP);
+	const bool blend_fade = fade_shape && (m_conf.ps.blend_c == 2 || blend_mix_factor_fits_dst_alpha || blend_mix_factor_rides_masked_alpha ||
+		blend_fade_keeps_alpha);
 	const bool accumulation_without_dual_source = (blendfix & 1) && accumulation_blend && sw_blending && !PABE;
 
 	const bool force_sw_blending =
 		// If we have fbfetch, use software blending when we need the fb value for anything else.
 		// This saves outputting the second color when it's not needed.
-		(features.framebuffer_fetch && (one_barrier || m_conf.require_full_barrier) && !tile_accumulation) ||
+		(features.framebuffer_fetch && (one_barrier || m_conf.require_full_barrier) && !tile_accumulation && !blend_fade) ||
 
 		// If we are doing depth feedback with a second RT we must use SW blending to avoid
 		// mixing dual source blending with multiple render targets.
@@ -10307,6 +10328,11 @@ void GSRendererHW::EmulateBlending(const GSDrawRows::AlphaRange& rt_alpha, DATEO
 		m_conf.ps.blend_mix = 2;
 		m_conf.ps.no_color1 = true;
 		m_conf.blend = {true, GSDevice::CONST_ONE, factor, GSDevice::OP_REV_SUBTRACT, GSDevice::CONST_ONE, GSDevice::CONST_ZERO, fixed, AFIX};
+		if (blend_fade_keeps_alpha)
+		{
+			m_conf.blend.src_factor_alpha = GSDevice::CONST_COLOR;
+			m_conf.blend.constant_enable = true;
+		}
 	}
 	else if (sw_blending)
 	{
