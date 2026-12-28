@@ -24,10 +24,11 @@
 
 A changed version of [ARMSX2](https://github.com/ARMSX2/ARMSX2), which is itself built on [PCSX2](https://pcsx2.net). **Most of the code is theirs**; about 34 thousand lines of the emulator's core are new here. Without their years of work this would not exist. Thank you!
 
-This is **version 2.1**, still a test version. It was made and tested mostly on one device, and mostly in God of War II.
+This is **version 2.2**, still a test version. It was made and tested mostly on one device, and mostly in God of War II.
 
 ## What 2.0 adds
 
+- **New in 2.2: less work for the graphics chip.** On built-in-driver Mali devices, recorded fights in Dragon Ball Z Sparking! Meteor cost it about 8 to 9% less and God of War II about 2% less, with every pixel the same as in 2.1 (7 recorded frames of 4 games, chip held at 384 MHz). Where the processor is what holds a game back, the speed stays the same.
 - **The game no longer waits for the sound.** A thread of its own works the sound out while the game goes on. Always on, in every game. On a console slowed down on purpose, a fight in Dragon Ball Z Sparking! Meteor ran about 5% faster, and in our check the sound itself was the same as before to the bit.
 - **Potato mode: the game does not prepare a frame nobody will see.** Until now a late frame was only not drawn, and the game prepared it all the same. Now it leaves out its own share of the work too. Only in Dragon Ball Z Sparking! Meteor (SLPS-25815) so far: which functions may be left out was found by hand. [Numbers below](#what-we-measured-in-play).
 - **Potato mode: an even step.** Where the game really loses speed, exactly every other frame is left out until it gets easier. Where it keeps up, almost nothing is touched.
