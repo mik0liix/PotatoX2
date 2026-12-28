@@ -10617,61 +10617,6 @@ void GSTextureCache::InjectHashCacheTexture(const HashCacheKey& key, GSTexture* 
 
 // GSTextureCache::Palette
 
-static GSTextureCache::PaletteAlphaFormula s_palette_formulas[256] = {};
-static u32 s_palette_formula_count = 1; // 0 is "none"
-
-const GSTextureCache::PaletteAlphaFormula& GSTextureCache::GetPaletteAlphaFormula(u8 id)
-{
-	return s_palette_formulas[id];
-}
-
-static u8 FindPaletteAlphaFormula(const u32* clut)
-{
-	using Formula = GSTextureCache::PaletteAlphaFormula;
-	const auto alpha = [clut](u32 i) { return static_cast<int>(clut[i] >> 24); };
-	const auto id_of = [](const Formula& f) -> u8 {
-		for (u32 i = 1; i < s_palette_formula_count; i++)
-		{
-			const Formula& o = s_palette_formulas[i];
-			if (o.kind == f.kind && o.x == f.x && o.y == f.y && o.z == f.z)
-				return static_cast<u8>(i);
-		}
-		if (s_palette_formula_count == std::size(s_palette_formulas))
-			return 0;
-		s_palette_formulas[s_palette_formula_count] = f;
-		return static_cast<u8>(s_palette_formula_count++);
-	};
-
-	// Slopes and offsets in halves: with a byte index every step is exact in a 16-bit float.
-	for (const int slope2 : {-2, -1, 1, 2})
-	{
-		for (const int half : {0, 1})
-		{
-			const int offs2 = alpha(0) * 2 + half;
-			u32 i = 0;
-			while (i < 256 && ((static_cast<int>(i) * slope2 + offs2) >> 1) == alpha(i))
-				i++;
-			if (i == 256)
-				return id_of({Formula::Linear, slope2 * 0.5f, offs2 * 0.5f, 0.0f});
-		}
-	}
-
-	// One value everywhere but for at most one index.
-	const int common = (alpha(0) == alpha(1) || alpha(0) == alpha(2)) ? alpha(0) : alpha(1);
-	u32 odd = 256;
-	for (u32 i = 0; i < 256; i++)
-	{
-		if (alpha(i) == common)
-			continue;
-		if (odd != 256)
-			return 0;
-		odd = i;
-	}
-	if (odd == 256)
-		odd = 0;
-	return id_of({Formula::OneOff, static_cast<float>(odd), static_cast<float>(common), static_cast<float>(alpha(odd))});
-}
-
 GSTextureCache::Palette::Palette(const u32* clut, u16 pal, bool need_gs_texture)
 	: m_tex_palette(nullptr)
 	, m_pal(pal)
@@ -10685,8 +10630,6 @@ GSTextureCache::Palette::Palette(const u32* clut, u16 pal, bool need_gs_texture)
 	}
 
 	m_alpha_minmax = GSGetRGBA8AlphaMinMax(m_clut, pal, 1, 0);
-	if (pal == 256)
-		m_alpha_formula = FindPaletteAlphaFormula(m_clut);
 }
 
 GSTextureCache::Palette::~Palette()

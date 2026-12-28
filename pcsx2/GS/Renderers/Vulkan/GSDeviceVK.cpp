@@ -8796,13 +8796,6 @@ VkShaderModule GSDeviceVK::GetTFXVertexShader(GSHWDrawConfig::VSSelector sel)
 	return it->second;
 }
 
-// The fixed factor for the colour. The alpha's is always 128 of 255 (and a quarter, so that a driver that cuts keeps 128): it turns
-// a factor As / 128 in the shader's alpha back into the byte As (GSRendererHW::EmulateBlending, blend_fade_keeps_alpha).
-static GSVector4 BlendConstantVector(float color)
-{
-	return GSVector4(color, color, color, 128.25f / 255.0f);
-}
-
 std::string GSDeviceVK::BuildTFXFragmentSource(const GSHWDrawConfig::PSSelector& sel)
 {
 	std::stringstream ss;
@@ -8873,9 +8866,6 @@ std::string GSDeviceVK::BuildTFXFragmentSource(const GSHWDrawConfig::PSSelector&
 	AddMacro(ss, "PS_SCANMSK", sel.scanmsk);
 	AddMacro(ss, "PS_TEX_IS_FB", sel.tex_is_fb);
 	AddMacro(ss, "PS_TEX_IS_DS", sel.tex_is_ds);
-	AddMacro(ss, "PS_ALPHA_ONLY", sel.alpha_only);
-	AddMacro(ss, "PS_PAL_FORMULA", sel.pal_formula);
-	AddMacro(ss, "PS_COUNT_DOWN", sel.count_down);
 	AddMacro(ss, "PS_NO_COLOR", sel.no_color);
 	AddMacro(ss, "PS_NO_COLOR1", sel.no_color1);
 	AddMacro(ss, "PS_BLEND_FACTOR_IN_ALPHA", sel.blend_factor_in_alpha);
@@ -9559,7 +9549,7 @@ void GSDeviceVK::EmitRunGroupOrdinary(u32 i, VkCommandBuffer cmdbuf, GSShortRunT
 		vkCmdSetScissor(cmdbuf, 0, 1, &g.scissor);
 	if (flags & DIRTY_FLAG_BLEND_CONSTANTS)
 	{
-		const GSVector4 col(BlendConstantVector(g.blend_constant));
+		const GSVector4 col(g.blend_constant);
 		vkCmdSetBlendConstants(cmdbuf, col.v);
 	}
 	vkCmdDrawIndexed(cmdbuf, g.index_count, 1, g.first_index, g.vertex_offset, 0);
@@ -10359,14 +10349,6 @@ void GSDeviceVK::BeginClearRenderPass(VkRenderPass rp, const GSVector4i& rect, f
 	BeginClearRenderPass(rp, rect, &cv, 1);
 }
 
-// Depends on the colour mask, so it is set again wherever a later pass of the draw changes that.
-static void SetAlphaOnly(GSDeviceVK::PipelineSelector& pipe)
-{
-	pipe.ps.alpha_only = pipe.cms.wrgba == 0x8 && !pipe.ps.HasColorROV() && !pipe.ps.no_color;
-	if (!pipe.ps.alpha_only)
-		pipe.ps.pal_formula = 0;
-}
-
 // Measurement (DEBUG_ARMSX2_PASSSTAT=1): who ends render passes, by caller address (addr2line on the binary).
 static void PassStat(void* caller)
 {
@@ -10508,7 +10490,7 @@ __ri void GSDeviceVK::ApplyBaseState(u32 flags, VkCommandBuffer cmdbuf)
 
 	if (flags & DIRTY_FLAG_BLEND_CONSTANTS)
 	{
-		const GSVector4 col(BlendConstantVector(static_cast<float>(m_blend_constant_color) / 128.0f));
+		const GSVector4 col(static_cast<float>(m_blend_constant_color) / 128.0f);
 		vkCmdSetBlendConstants(cmdbuf, col.v);
 	}
 
@@ -11697,7 +11679,7 @@ void GSDeviceVK::DoRenderHW(GSHWDrawConfig& config)
 		m_date_copy.valid = false;
 	}
 
-	if (config.stencil_counter.enable && !config.stencil_counter.on_blender && DrawStencilCounter(config))
+	if (config.stencil_counter.enable && DrawStencilCounter(config))
 		return;
 
 	// The kept copy serves the pass it was taken for, on that pass's target. Every write to the
@@ -12333,37 +12315,6 @@ void GSDeviceVK::DoRenderHW(GSHWDrawConfig& config)
 			}
 		}
 	}
-	else if (config.stencil_counter.enable && config.stencil_counter.on_blender)
-	{
-		const u32 split = config.stencil_counter.minus_start;
-		// Each run's own vertices, from the renderer's copy of the indices: without them malisx2 reads every index back from
-		// write-combined memory.
-		const auto draw_run = [&](u32 offset, u32 count) {
-			if (m_cmd_set_index_range && !m_run_group_open && count > 0 && config.indices && m_index.count == config.nindices)
-			{
-				u16 lo = 0xffff, hi = 0;
-				for (const u16 *i = config.indices + offset, *const end = i + count; i != end; i++)
-				{
-					lo = std::min(lo, *i);
-					hi = std::max(hi, *i);
-				}
-				m_cmd_set_index_range(GetCurrentCommandBuffer(), m_index.start + offset, count, lo, hi);
-			}
-			Draw(config, offset, count);
-		};
-		if (BindDrawPipeline(pipe))
-		{
-			DeclareDrawFeedbackLoop(config, pipe);
-			draw_run(0, split);
-		}
-		pipe.bs.op = OP_REV_SUBTRACT;
-		pipe.ps.count_down = 1;
-		if (BindDrawPipeline(pipe))
-		{
-			DeclareDrawFeedbackLoop(config, pipe);
-			draw_run(split, m_index.count - split);
-		}
-	}
 	else if (BindDrawPipeline(pipe))
 	{
 		DeclareDrawFeedbackLoop(config, pipe);
@@ -12387,7 +12338,6 @@ void GSDeviceVK::DoRenderHW(GSHWDrawConfig& config)
 			pipe.cms.wrgba = 0x8;
 			pipe.dss.zwe = 0;
 		}
-		SetAlphaOnly(pipe);
 		if (BindDrawPipeline(pipe))
 		{
 			DeclareDrawFeedbackLoop(config, pipe);
@@ -12410,7 +12360,6 @@ void GSDeviceVK::DoRenderHW(GSHWDrawConfig& config)
 		pipe.cms = config.alpha_second_pass.colormask;
 		pipe.dss = config.alpha_second_pass.depth;
 		pipe.bs = config.blend;
-		SetAlphaOnly(pipe);
 		// The second pass's selector is a copy of the first's from before the backend set this bit: without it a
 		// no-blend second pass under 16-bit colour wrote its output at 32 bits (converted and divided at 32).
 		pipe.ps.half_out_nb = HalfOutNoBlend() && HalfOutBlendOk(pipe.bs);
@@ -13103,7 +13052,6 @@ void GSDeviceVK::UpdateHWPipelineSelector(GSHWDrawConfig& config, PipelineSelect
 	pipe.bs.constant = 0; // don't dupe states with different alpha values
 	pipe.ps.half_out_nb = HalfOutNoBlend() && HalfOutBlendOk(pipe.bs);
 	pipe.cms.key = config.ps.HasColorROV() ? GSHWDrawConfig::ColorMaskSelector().key : config.colormask.key;
-	SetAlphaOnly(pipe);
 	pipe.topology = static_cast<u32>(config.topology);
 	pipe.rt = config.rt != nullptr && !config.ps.HasColorROV();
 	pipe.ds = config.ds != nullptr && !config.ps.HasDepthROV();

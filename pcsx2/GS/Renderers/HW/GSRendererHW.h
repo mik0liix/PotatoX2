@@ -448,27 +448,6 @@ private:
 	bool NextDrawColClip() const;
 	bool IsColClipCounterDraw() const;
 	bool SetupStencilCounterDraw(GSTextureCache::Target* rt);
-	bool SetupBlenderCounterDraw(GSTextureCache::Target* rt);
-	void NoteFlatFill(GSTextureCache::Target* rt);
-
-	// The last draw to a target, if it filled a rectangle of it with one colour and nothing has written that memory since.
-	struct FlatFill
-	{
-		const GSTexture* tex = nullptr;
-		GSVector4i rect = {}; // native pixels, every one of them filled
-		u32 bp = 0, bp_end = 0; // blocks
-		u32 bw = 0;
-		u8 rgb[3] = {};
-		u8 channels = 0;
-	};
-	FlatFill m_flat_fill;
-	FlatFill m_flat_fill_here; // what the current draw finds on its target
-	void TakeFlatFill();
-	u32 FrameBlocksEnd(u32 bp, u32 bw, u32 psm) const;
-public:
-	/// Something other than a draw may have written a target.
-	void ForgetFlatFill() { m_flat_fill.tex = nullptr; }
-private:
 	bool IsPossibleChannelShuffle() const;
 	bool IsPageCopy() const;
 	bool NextDrawMatchesShuffle() const;
