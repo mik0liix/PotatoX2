@@ -492,7 +492,7 @@
   "bugreport.kind.slow": "Chạy chậm",
   "bugreport.kind.slow.detail": "Tốc độ khung hình thấp hoặc giật ở đoạn này của game",
   "bugreport.kind.title": "Có vấn đề gì?",
-  "bugreport.menu.detail": "Gửi log và ảnh chụp cảnh này cho nhà phát triển ARMSX2",
+  "bugreport.menu.detail": "",
   "bugreport.menu.game": "Báo cáo sự cố của game này",
   "bugreport.menu.title": "Báo cáo sự cố",
   "bugreport.myReports.detail": "Mã báo cáo và trạng thái các báo cáo bạn đã gửi",

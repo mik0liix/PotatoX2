@@ -492,7 +492,7 @@
   "bugreport.kind.slow": "Berjalan lambat",
   "bugreport.kind.slow.detail": "Frame rate rendah atau tersendat di bagian game ini",
   "bugreport.kind.title": "Apa yang salah?",
-  "bugreport.menu.detail": "Kirim log dan tangkapan adegan ini ke pengembang ARMSX2",
+  "bugreport.menu.detail": "",
   "bugreport.menu.game": "Laporkan masalah game ini",
   "bugreport.menu.title": "Laporkan masalah",
   "bugreport.myReports.detail": "Kode laporan dan status laporan yang Anda kirim",

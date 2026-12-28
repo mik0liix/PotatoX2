@@ -492,7 +492,7 @@
  "bugreport.kind.slow": "느리게 동작합니다",
  "bugreport.kind.slow.detail": "게임의 이 부분에서 프레임이 낮거나 끊깁니다",
  "bugreport.kind.title": "어떤 문제인가요?",
- "bugreport.menu.detail": "로그와 이 장면의 캡처를 ARMSX2 개발자에게 전송합니다",
+ "bugreport.menu.detail": "",
  "bugreport.menu.game": "이 게임의 문제 신고",
  "bugreport.menu.title": "문제 신고",
  "bugreport.myReports.detail": "보고서 코드와 전송한 보고서의 상태",

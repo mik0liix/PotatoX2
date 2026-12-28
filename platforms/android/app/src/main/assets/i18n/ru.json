@@ -547,7 +547,7 @@
   "bugreport.kind.slow": "Тормозит",
   "bugreport.kind.slow.detail": "Низкая частота кадров или рывки в этом месте игры",
   "bugreport.kind.title": "Что не так?",
-  "bugreport.menu.detail": "Отправить разработчикам ARMSX2 логи и снимок этой сцены",
+  "bugreport.menu.detail": "",
   "bugreport.menu.game": "Сообщить о проблеме в этой игре",
   "bugreport.menu.title": "Сообщить о проблеме",
   "bugreport.myReports.detail": "Коды отчётов и состояние отправленных вами отчётов",

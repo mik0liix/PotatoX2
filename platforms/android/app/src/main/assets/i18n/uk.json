@@ -547,7 +547,7 @@
   "bugreport.kind.slow": "Гальмує",
   "bugreport.kind.slow.detail": "Низька частота кадрів або ривки в цьому місці гри",
   "bugreport.kind.title": "Що не так?",
-  "bugreport.menu.detail": "Надіслати розробникам ARMSX2 логи та знімок цієї сцени",
+  "bugreport.menu.detail": "Відкриє сторінку PotatoX2 на GitHub у браузері",
   "bugreport.menu.game": "Повідомити про проблему в цій грі",
   "bugreport.menu.title": "Повідомити про проблему",
   "bugreport.myReports.detail": "Коди звітів і стан надісланих вами звітів",

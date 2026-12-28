@@ -487,7 +487,7 @@
  "bugreport.kind.slow": "Va lento",
  "bugreport.kind.slow.detail": "Pocos fotogramas por segundo o tirones en este punto del juego",
  "bugreport.kind.title": "¿Qué ocurre?",
- "bugreport.menu.detail": "Enviar registros y una captura de esta escena a los desarrolladores de ARMSX2",
+ "bugreport.menu.detail": "",
  "bugreport.menu.game": "Informar de un problema con este juego",
  "bugreport.menu.title": "Informar de un problema",
  "bugreport.myReports.detail": "Códigos de informe y estado de los informes que enviaste",

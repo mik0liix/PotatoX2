@@ -492,7 +492,7 @@
  "bugreport.kind.slow": "Działa wolno",
  "bugreport.kind.slow.detail": "Niska liczba klatek lub zacinanie w tym miejscu gry",
  "bugreport.kind.title": "Co jest nie tak?",
- "bugreport.menu.detail": "Wyślij logi i zrzut tej sceny programistom ARMSX2",
+ "bugreport.menu.detail": "",
  "bugreport.menu.game": "Zgłoś problem z tą grą",
  "bugreport.menu.title": "Zgłoś problem",
  "bugreport.myReports.detail": "Kody raportów i stan wysłanych raportów",

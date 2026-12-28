@@ -103,6 +103,7 @@ object BugReport {
     private const val PREFS = "armsx2_bugreport"
 
     private lateinit var app: Context
+    internal val context: Context get() = app
 
     /** For work that outlives the screen that started it. Blocking calls belong here. */
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -290,6 +291,7 @@ object BugReport {
      * [MeteredRule]); [userAsked] is the "Send now" button, which does not wait.
      */
     fun resumePending(userAsked: Boolean = false) {
+        if (REPORT_SERVER.isEmpty()) return
         val root = ReportCollector.bundleRoot(app)
         val dirs = root.listFiles { f -> f.isDirectory && File(f, ReportUploader.STATE_FILE).isFile }.orEmpty()
         val metered = isMetered(app)
@@ -514,6 +516,7 @@ object BugReport {
      * pressed just as an attempt gives up is not lost.
      */
     fun enqueueUpload(dir: File) {
+        if (REPORT_SERVER.isEmpty()) return
         val id = dir.name
         synchronized(lock) {
             stopRequested.remove(id)

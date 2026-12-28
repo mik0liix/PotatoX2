@@ -492,7 +492,7 @@
  "bugreport.kind.slow": "Yavaş çalışıyor",
  "bugreport.kind.slow.detail": "Oyunun bu noktasında düşük kare hızı veya takılma",
  "bugreport.kind.title": "Sorun ne?",
- "bugreport.menu.detail": "Bu sahnenin günlüklerini ve bir görüntüsünü ARMSX2 geliştiricilerine gönderin",
+ "bugreport.menu.detail": "",
  "bugreport.menu.game": "Bu oyundaki bir sorunu bildir",
  "bugreport.menu.title": "Sorun bildir",
  "bugreport.myReports.detail": "Gönderdiğiniz raporların kodları ve durumu",

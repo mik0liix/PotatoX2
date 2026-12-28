@@ -492,7 +492,7 @@
  "bugreport.kind.slow": "ทำงานช้า",
  "bugreport.kind.slow.detail": "เฟรมเรตต่ำหรือกระตุกในช่วงนี้ของเกม",
  "bugreport.kind.title": "มีปัญหาอะไร?",
- "bugreport.menu.detail": "ส่งล็อกและภาพจับของฉากนี้ให้นักพัฒนา ARMSX2",
+ "bugreport.menu.detail": "",
  "bugreport.menu.game": "รายงานปัญหาของเกมนี้",
  "bugreport.menu.title": "รายงานปัญหา",
  "bugreport.myReports.detail": "รหัสรายงานและสถานะของรายงานที่คุณส่ง",

@@ -548,7 +548,7 @@
  "bugreport.kind.slow": "کند اجرا می‌شود",
  "bugreport.kind.slow.detail": "نرخ فریم پایین یا لگ در این نقطه از بازی",
  "bugreport.kind.title": "مشکل چیست؟",
- "bugreport.menu.detail": "ارسال لاگ‌ها و یک ثبت از این صحنه برای توسعه‌دهندگان ARMSX2",
+ "bugreport.menu.detail": "",
  "bugreport.menu.game": "گزارش مشکل این بازی",
  "bugreport.menu.title": "گزارش مشکل",
  "bugreport.myReports.detail": "کدهای گزارش و وضعیت گزارش‌هایی که فرستاده‌اید",

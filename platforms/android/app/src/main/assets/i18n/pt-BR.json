@@ -2077,7 +2077,7 @@
  "bugreport.kind.slow": "Lento",
  "bugreport.kind.slow.detail": "Taxa de quadros baixa ou engasgos neste ponto do jogo",
  "bugreport.kind.title": "O que há de errado?",
- "bugreport.menu.detail": "Envie logs e uma captura desta cena aos desenvolvedores do ARMSX2",
+ "bugreport.menu.detail": "",
  "bugreport.menu.game": "Relatar um problema neste jogo",
  "bugreport.menu.title": "Relatar um problema",
  "bugreport.myReports.detail": "Códigos dos relatórios e o estado dos que você enviou",

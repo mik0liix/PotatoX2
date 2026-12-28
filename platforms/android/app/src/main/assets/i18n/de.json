@@ -367,7 +367,7 @@
  "bugreport.kind.slow": "Läuft langsam",
  "bugreport.kind.slow.detail": "Niedrige Bildrate oder Ruckeln an dieser Stelle im Spiel",
  "bugreport.kind.title": "Was ist das Problem?",
- "bugreport.menu.detail": "Logs und eine Aufnahme dieser Szene an die ARMSX2-Entwickler senden",
+ "bugreport.menu.detail": "",
  "bugreport.menu.game": "Ein Problem mit diesem Spiel melden",
  "bugreport.menu.title": "Problem melden",
  "bugreport.myReports.detail": "Berichtscodes und Status der gesendeten Berichte",

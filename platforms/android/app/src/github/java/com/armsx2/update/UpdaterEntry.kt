@@ -65,8 +65,8 @@ import java.net.URL
  * it is compared directly against the nightly-YYYYMMDD tag — no epoch arithmetic.
  */
 
-private const val LATEST_URL = "https://api.github.com/repos/ARMSX2/ARMSX2/releases/latest"
-private const val RELEASES_URL = "https://api.github.com/repos/ARMSX2/ARMSX2/releases?per_page=20"
+private const val LATEST_URL = "https://api.github.com/repos/mik0liix/PotatoX2/releases/latest"
+private const val RELEASES_URL = "https://api.github.com/repos/mik0liix/PotatoX2/releases?per_page=20"
 
 /** True for a nightly package: it always follows the nightly channel, toggle or not. */
 private val IS_NIGHTLY: Boolean = BuildConfig.CHANNEL == "nightly"
@@ -448,7 +448,7 @@ private fun httpGet(url: String): String {
         conn.connectTimeout = 10_000
         conn.readTimeout = 15_000
         conn.setRequestProperty("Accept", "application/vnd.github+json")
-        conn.setRequestProperty("User-Agent", "ARMSX2-Updater")
+        conn.setRequestProperty("User-Agent", "PotatoX2-Updater")
         conn.inputStream.bufferedReader().use { it.readText() }
     } finally {
         conn.disconnect()
@@ -464,7 +464,7 @@ private suspend fun downloadAndInstall(context: Context, info: UpdateState.Avail
         try {
             conn.connectTimeout = 10_000
             conn.readTimeout = 30_000
-            conn.setRequestProperty("User-Agent", "ARMSX2-Updater")
+            conn.setRequestProperty("User-Agent", "PotatoX2-Updater")
             val total = conn.contentLengthLong
             var read = 0L
             var lastPct = -1

@@ -24,7 +24,7 @@
 
 A changed version of [ARMSX2](https://github.com/ARMSX2/ARMSX2), which is itself built on [PCSX2](https://pcsx2.net). **Most of the code is theirs**; about 34 thousand lines of the emulator's core are new here. Without their years of work this would not exist. Thank you!
 
-This is **version 2.0**, still a test version. It was made and tested mostly on one device, and mostly in God of War II.
+This is **version 2.1**, still a test version. It was made and tested mostly on one device, and mostly in God of War II.
 
 ## What 2.0 adds
 
@@ -33,7 +33,7 @@ This is **version 2.0**, still a test version. It was made and tested mostly on 
 - **Potato mode: an even step.** Where the game really loses speed, exactly every other frame is left out until it gets easier. Where it keeps up, almost nothing is touched.
 - **Fixed:** in games that turn the screen before they draw, Potato mode could hide the fresh frame and show the old one; in Dragon Ball the end of the subtitles went missing with it.
 
-It installs over the first version; saves and settings stay.
+It installs over the earlier ones; saves and settings stay.
 
 ## What is different from ARMSX2
 
@@ -109,8 +109,8 @@ The God of War II numbers are one person's play sessions, not a laboratory test,
 
 - Android, 64-bit ARM. You need your **own** PS2 BIOS and games; please do not ask for them here.
 - PotatoX2 and ARMSX2 share an internal name and cannot be installed side by side. Removing ARMSX2 may delete its saves: **copy them first**.
-- Please report problems **[here](../../issues)**, not to ARMSX2: the game, the device, what happened. The crash report window inside this version sends to a server that is not ours, so please do not use it.
-- Do not use "Check for updates" inside the app either: it looks for ARMSX2's versions. Ours appear in [Releases](https://github.com/mik0liix/PotatoX2/releases).
+- Please report problems **[here](../../issues)**, not to ARMSX2: the game, the device, what happened. "Report a problem" in the app opens that page in the browser; nothing is sent until you send it yourself.
+- From version 2.1 "Check for updates" in the app looks for our versions, the ones in [Releases](https://github.com/mik0liix/PotatoX2/releases). In 2.0 and test-1 it still looks for ARMSX2's, and the crash report window there sends to a server that is not ours: please use neither, and download 2.1 by hand once.
 
 ## Who made it
 

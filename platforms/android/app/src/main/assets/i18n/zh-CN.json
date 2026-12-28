@@ -492,7 +492,7 @@
  "bugreport.kind.slow": "运行缓慢",
  "bugreport.kind.slow.detail": "游戏的这个位置帧率低或卡顿",
  "bugreport.kind.title": "出了什么问题？",
- "bugreport.menu.detail": "将日志和当前场景的截取发送给 ARMSX2 开发者",
+ "bugreport.menu.detail": "",
  "bugreport.menu.game": "报告此游戏的问题",
  "bugreport.menu.title": "报告问题",
  "bugreport.myReports.detail": "报告代码以及你所发送报告的状态",

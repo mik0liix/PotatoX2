@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0+
 package com.armsx2.ui.bugreport
 
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.text.format.Formatter
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
@@ -44,6 +50,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.armsx2.EmuState
 import com.armsx2.GameInfo
+import com.armsx2.BuildConfig
+import com.armsx2.bugreport.REPORT_SERVER
 import com.armsx2.bugreport.BootFailure
 import com.armsx2.bugreport.BugReport
 import com.armsx2.bugreport.BundleItem
@@ -167,9 +175,38 @@ object BugReportFlow {
 
     private fun start(origin: ReportOrigin, kind: ReportKind, keepDump: Boolean = false): Boolean {
         if (session != null) return false
+        if (REPORT_SERVER.isEmpty()) return openIssue(origin, kind)
         session = ReportSession(origin, kind).also { it.keepDumpCopy = keepDump }
         stage = FlowStage.KIND
         workingId = null
+        return true
+    }
+
+    /**
+     * PotatoX2 sends nothing by itself: a new issue on the project's page opens in the browser, with the game and the
+     * device filled in. The user reads it, writes what happened and sends it, or not.
+     */
+    private fun openIssue(origin: ReportOrigin, kind: ReportKind): Boolean {
+        val context = BugReport.context
+        val game = origin.game
+        val name = game?.title?.ifBlank { game.serial }.orEmpty()
+        val title = listOf(name, if (kind == ReportKind.OTHER) "problem" else kind.name.lowercase()).filter { it.isNotBlank() }.joinToString(": ")
+        val body = buildString {
+            append("**What happened, and where in the game:**\n\n\n---\n")
+            if (game != null) append("Game: ${game.title} ${game.serial}\n")
+            append("PotatoX2 ${BuildConfig.VERSION_NAME} (${BuildConfig.GIT_COMMIT})\n")
+            append("Device: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE}\n")
+            append("Driver: ${origin.driverName.ifBlank { "device's own or built in" }}\n")
+        }
+        val uri = Uri.parse("https://github.com/mik0liix/PotatoX2/issues/new").buildUpon()
+            .appendQueryParameter("title", title).appendQueryParameter("body", body).build()
+        Handler(Looper.getMainLooper()).post {
+            try {
+                context.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            } catch (_: ActivityNotFoundException) {
+                Toast.makeText(context, "github.com/mik0liix/PotatoX2/issues", Toast.LENGTH_LONG).show()
+            }
+        }
         return true
     }
 
@@ -882,5 +919,5 @@ internal fun copyCode(context: Context, code: String) {
  * dump or to send it. [saveOnly] is what the action did before this choice existed.
  */
 fun askGsDumpChoice(saveOnly: () -> Unit) {
-    BugReportFlow.gsDumpChoice = GsDumpChoice(saveOnly)
+    if (REPORT_SERVER.isEmpty()) saveOnly() else BugReportFlow.gsDumpChoice = GsDumpChoice(saveOnly)
 }

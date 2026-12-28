@@ -2524,7 +2524,7 @@ private val BASE_EN: Map<String, String> = mapOf(
     "arcade.board.super256" to "Super System 256",
     // Problem reports: the pause menu action, the flow, and My reports.
     "bugreport.menu.title" to "Report a problem",
-    "bugreport.menu.detail" to "Send logs and a capture of this scene to the ARMSX2 developers",
+    "bugreport.menu.detail" to "Opens PotatoX2's page on GitHub in the browser",
     "bugreport.menu.game" to "Report a problem with this game",
     "bugreport.myReports.title" to "My reports",
     "bugreport.myReports.detail" to "Report codes and the state of the reports you sent",

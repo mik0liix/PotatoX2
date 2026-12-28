@@ -9,8 +9,8 @@ import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
 
-/** The report server's address. One constant, so moving to another host is a one-line change. */
-internal const val REPORT_SERVER = "https://reports.ps2ktxpak.net"
+/** No server: ARMSX2's is for ARMSX2, and PotatoX2 has none. Problems go to the project's page (BugReportFlow.openIssue). */
+internal const val REPORT_SERVER = ""
 
 /**
  * A call the server refused or that never got an answer.

@@ -492,7 +492,7 @@
  "bugreport.kind.slow": "بطء في التشغيل",
  "bugreport.kind.slow.detail": "معدل إطارات منخفض أو تقطع عند هذه النقطة من اللعبة",
  "bugreport.kind.title": "ما المشكلة؟",
- "bugreport.menu.detail": "أرسل السجلات ولقطة لهذا المشهد إلى مطوري ARMSX2",
+ "bugreport.menu.detail": "",
  "bugreport.menu.game": "الإبلاغ عن مشكلة في هذه اللعبة",
  "bugreport.menu.title": "الإبلاغ عن مشكلة",
  "bugreport.myReports.detail": "رموز التقارير وحالة التقارير التي أرسلتها",

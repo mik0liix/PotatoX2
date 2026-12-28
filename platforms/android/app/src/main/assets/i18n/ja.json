@@ -492,7 +492,7 @@
   "bugreport.kind.slow": "動作が遅い",
   "bugreport.kind.slow.detail": "ゲームのこの場面でフレームレートが低い、またはカクつく",
   "bugreport.kind.title": "どんな問題ですか？",
-  "bugreport.menu.detail": "ログとこの場面のキャプチャをARMSX2の開発者に送信します",
+  "bugreport.menu.detail": "",
   "bugreport.menu.game": "このゲームの問題を報告",
   "bugreport.menu.title": "問題を報告",
   "bugreport.myReports.detail": "レポートコードと、送信したレポートの状態",
