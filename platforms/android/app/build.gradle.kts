@@ -156,7 +156,7 @@ android {
         manifestPlaceholders["appLabel"] = armsx2AppLabel.get()
         minSdk = armsx2MinSdk.get().toInt()
         targetSdk = 37
-        versionCode = providers.gradleProperty("armsx2.versionCode").orNull?.toInt() ?: 1091
+        versionCode = providers.gradleProperty("armsx2.versionCode").orNull?.toInt() ?: 1092
         versionName = providers.gradleProperty("armsx2.versionName").orNull ?: "2.2"
         // Which release stream this APK came from: "stable" or "nightly". Read by the in-app
         // updater instead of inferring it from versionCode magnitude.

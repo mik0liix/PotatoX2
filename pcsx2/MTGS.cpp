@@ -5,7 +5,6 @@
 #include "GS.h"
 #include "Gif_Unit.h"
 #include "MTGS.h"
-#include "SkipWork.h"
 #include "MTVU.h"
 #include "Host.h"
 #include "IconsFontAwesome.h"
@@ -319,36 +318,8 @@ struct RingCmdPacket_Vsync
 };
 
 std::atomic<u32> g_drop_frames{0}, g_drop_dropped{0}; // the game's frames, and those dropped
-extern u32 g_limiter_lost; // VMManager.cpp
 extern float g_limiter_late; // VMManager.cpp: frames behind the limiter at the last vsync start (less than 0: ahead)
 bool g_drop_vu = false; // EE thread: VU1 programs started now belong to a dropped frame
-
-// Whether a game that leaves out its own work too is to do so. The game is ahead of what is drawn, so that it is late shows only
-// when the queue is full, and between two such moments it looks in time: asked frame by frame, too few frames are left out
-// (Dragon Ball Z Sparking! Meteor at 1.2 GHz: 80% of its speed, and 97% with every other one). So where speed is lost again and
-// again an even step is kept for a while, then it is tried without; where that fails at once, the next time is longer.
-// Only lost speed counts: a small delay is won back anyway, and frames left out for it would be missed for nothing.
-static bool WantsLeavingOut()
-{
-	constexpr u32 SHORT = 60, LONG = 960; // frames of the game
-	static u64 recent = 0;
-	static u32 hold = 0, length = SHORT, since = LONG, lost = 0;
-	const bool loses = std::exchange(lost, g_limiter_lost) != g_limiter_lost;
-	if (hold > 0)
-	{
-		if (--hold == 0)
-			recent = since = 0;
-		return true;
-	}
-	since = std::min(since + 1, LONG);
-	recent = (recent << 1) | (loses ? 1u : 0u);
-	if (std::popcount(recent) >= 2) // (one alone is a hitch, or something was loaded)
-	{
-		length = since < 64 ? std::min(length * 2, LONG) : SHORT;
-		hold = length;
-	}
-	return g_limiter_late > 1.0f;
-}
 
 static void DecideDrop()
 {
@@ -368,17 +339,7 @@ static void DecideDrop()
 	if ((flip || still > 8) && !on_its_way)
 	{
 		// Never two in a row; level 3 only when the game is behind its time.
-		if (SkipWork::IsOn())
-		{
-			// The game leaves out its own share too, a picture ahead.
-			work = SkipWork::WasLeftOut();
-			const bool wanted = level > 0 && (level < 3 || WantsLeavingOut());
-			SkipWork::LeaveOutNext(wanted && !work);
-		}
-		else
-		{
-			work = level > 0 && !work && (level < 3 || g_limiter_late > 0.0f);
-		}
+		work = level > 0 && !work && (level < 3 || g_limiter_late > 0.0f);
 		g_drop_frames.fetch_add(1, std::memory_order_relaxed);
 		g_drop_dropped.fetch_add(work, std::memory_order_relaxed);
 	}

@@ -29,8 +29,6 @@ This is **version 2.2: stable and final**. The project is finished, there will b
 ## What 2.0 adds
 
 - **The game no longer waits for the sound.** A thread of its own works the sound out while the game goes on. Always on, in every game. On a console slowed down on purpose, a fight in Dragon Ball Z Sparking! Meteor ran about 5% faster, and in our check the sound itself was the same as before to the bit.
-- **Potato mode: the game does not prepare a frame nobody will see.** Until now a late frame was only not drawn, and the game prepared it all the same. Now it leaves out its own share of the work too. Only in Dragon Ball Z Sparking! Meteor (SLPS-25815) so far: which functions may be left out was found by hand. [Numbers below](#what-we-measured-in-play).
-- **Potato mode: an even step.** Where the game really loses speed, exactly every other frame is left out until it gets easier. Where it keeps up, almost nothing is touched.
 - **Fixed:** in games that turn the screen before they draw, Potato mode could hide the fresh frame and show the old one; in Dragon Ball the end of the subtitles went missing with it.
 
 It installs over the earlier ones; saves and settings stay.
@@ -58,7 +56,7 @@ If your game runs well already, leave it off.
 **It is not plain frame skipping:**
 
 - **The game itself makes fewer frames.** Many frame skippers let the frame be worked out and then throw it away. Here the game gets less time and makes fewer frames by itself, so that work is never done. God of War II can do this.
-- **If a game cannot, the mode still tries to help:** it leaves out the drawing of late frames. That saves the drawing, but not the game's own calculations, so it helps less. In Dragon Ball Z Sparking! Meteor, from 2.0 on, the game leaves out its share as well.
+- **If a game cannot, the mode still tries to help:** it leaves out the drawing of late frames. That saves the drawing, but not the game's own calculations, so it helps less.
 - **It decides as you play.** In easy places the frames come back.
 
 **Filler pictures**, a switch under Potato mode, smooth the movement of the camera between the game's own frames. They do not draw a moving sword or enemy anew. They work only in games that can make fewer frames by themselves, the mode checks that; in others they stay out of the way even when switched on.
@@ -86,15 +84,6 @@ God of War II, Anbernic RG405M (Unisoc T618, 2019), read from the emulator's own
 | the same fight | on | **about 60** | 24–39 |
 | One big core and four small ones, clocks like an Amlogic S928X TV box | off | about 40 | about 40 |
 | the same place, the Colossus | on | **about 60** | about 31 |
-
-**Dragon Ball Z Sparking! Meteor, version 2.0**, 28 December 2026, the same saved fight, the same slowed down console (1.2 and 0.6 GHz), one run each:
-
-| Potato mode | Speed of the game | Frames on the screen |
-|---|---|---|
-| off | about **70%** | all, but in slow motion |
-| on | **95–100%** | every other one, about 15 a second |
-
-At its normal clocks the same console holds this fight by itself, and Potato mode took away only 5 frames of 990.
 
 The God of War II numbers come from real play. The last two rows of that table imitate a TV box's processor on the same console.
 
