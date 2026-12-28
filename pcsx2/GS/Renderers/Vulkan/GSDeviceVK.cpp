@@ -8866,6 +8866,7 @@ std::string GSDeviceVK::BuildTFXFragmentSource(const GSHWDrawConfig::PSSelector&
 	AddMacro(ss, "PS_SCANMSK", sel.scanmsk);
 	AddMacro(ss, "PS_TEX_IS_FB", sel.tex_is_fb);
 	AddMacro(ss, "PS_TEX_IS_DS", sel.tex_is_ds);
+	AddMacro(ss, "PS_ALPHA_ONLY", sel.alpha_only);
 	AddMacro(ss, "PS_NO_COLOR", sel.no_color);
 	AddMacro(ss, "PS_NO_COLOR1", sel.no_color1);
 	AddMacro(ss, "PS_BLEND_FACTOR_IN_ALPHA", sel.blend_factor_in_alpha);
@@ -10347,6 +10348,12 @@ void GSDeviceVK::BeginClearRenderPass(VkRenderPass rp, const GSVector4i& rect, f
 	cv.depthStencil.depth = depth;
 	cv.depthStencil.stencil = stencil;
 	BeginClearRenderPass(rp, rect, &cv, 1);
+}
+
+// Depends on the colour mask, so it is set again wherever a later pass of the draw changes that.
+static void SetAlphaOnly(GSDeviceVK::PipelineSelector& pipe)
+{
+	pipe.ps.alpha_only = pipe.cms.wrgba == 0x8 && !pipe.ps.HasColorROV() && !pipe.ps.no_color;
 }
 
 // Measurement (DEBUG_ARMSX2_PASSSTAT=1): who ends render passes, by caller address (addr2line on the binary).
@@ -12338,6 +12345,7 @@ void GSDeviceVK::DoRenderHW(GSHWDrawConfig& config)
 			pipe.cms.wrgba = 0x8;
 			pipe.dss.zwe = 0;
 		}
+		SetAlphaOnly(pipe);
 		if (BindDrawPipeline(pipe))
 		{
 			DeclareDrawFeedbackLoop(config, pipe);
@@ -12360,6 +12368,7 @@ void GSDeviceVK::DoRenderHW(GSHWDrawConfig& config)
 		pipe.cms = config.alpha_second_pass.colormask;
 		pipe.dss = config.alpha_second_pass.depth;
 		pipe.bs = config.blend;
+		SetAlphaOnly(pipe);
 		// The second pass's selector is a copy of the first's from before the backend set this bit: without it a
 		// no-blend second pass under 16-bit colour wrote its output at 32 bits (converted and divided at 32).
 		pipe.ps.half_out_nb = HalfOutNoBlend() && HalfOutBlendOk(pipe.bs);
@@ -13052,6 +13061,7 @@ void GSDeviceVK::UpdateHWPipelineSelector(GSHWDrawConfig& config, PipelineSelect
 	pipe.bs.constant = 0; // don't dupe states with different alpha values
 	pipe.ps.half_out_nb = HalfOutNoBlend() && HalfOutBlendOk(pipe.bs);
 	pipe.cms.key = config.ps.HasColorROV() ? GSHWDrawConfig::ColorMaskSelector().key : config.colormask.key;
+	SetAlphaOnly(pipe);
 	pipe.topology = static_cast<u32>(config.topology);
 	pipe.rt = config.rt != nullptr && !config.ps.HasColorROV();
 	pipe.ds = config.ds != nullptr && !config.ps.HasDepthROV();

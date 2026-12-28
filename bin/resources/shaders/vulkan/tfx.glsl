@@ -754,6 +754,7 @@ float trunc_fma(float a, float b, float c) { return trunc(a * b + c); }
 // The texture is the pass's own depth at this pixel, taken from tile memory (GSDeviceVK::DrawReadsPassDepth).
 #ifndef PS_TEX_IS_DS
 #define PS_TEX_IS_DS 0
+#define PS_ALPHA_ONLY 0
 #endif
 #ifndef DEPTH_INPUT_INDEX
 #define DEPTH_INPUT_INDEX 0
@@ -1206,7 +1207,7 @@ TEXP vec4 sample_c(vec2 uv)
 // sample_c for a coordinate already times STScale (GS_COORD16 folds it into its per-draw constants).
 TEXP vec4 sample_c_scaled(vec2 uv)
 {
-#if PS_TEX_IS_FB || PS_REGION_RECT || PS_ADJS || PS_ADJT
+#if PS_TEX_IS_FB || PS_ADJS || PS_ADJT
 	return sample_c(uv / STScale); // not reached: GS_COORD16 is off for these
 #elif PS_ANISOTROPIC_FILTERING > 1
 	return sample_c_af(uv, vsIn.t.w);
@@ -1637,7 +1638,7 @@ HCOL vec4 lerp_gs(HCOL vec4 a, HCOL vec4 b, HCOL float w)
 // 16 is exact, so floor(R) is the same number the separate fract/floor of the default path gives, to the bit; it saves
 // the per-pixel weight of the other axis and the 16-bit round trip of the old weight.
 #if HCOL_ON && PS_HALF_INT && PS_LTF && PS_HALF_LTF2 && !GS_FIXPT && !(defined(HALF_COORD16) && HALF_COORD16 == 0) && \
-	!PS_TEX_IS_FB && !PS_REGION_RECT && !PS_ADJS && !PS_ADJT
+	!PS_TEX_IS_FB && !PS_ADJS && !PS_ADJT
 	#define GS_COORD16 1
 #else
 	#define GS_COORD16 0
@@ -1645,7 +1646,8 @@ HCOL vec4 lerp_gs(HCOL vec4 a, HCOL vec4 b, HCOL float w)
 // One read (the user's chosen compromise, 2026-12-21; no switch back: the exact 2-read form is not playable): the hardware filter takes both weights of the GS
 // coordinate (k / 16, exact in its 8-bit weights) in one bilinear read, and one floor follows. The GS floors the rows
 // first, then the column: this can come out 1 higher on some pixels. Saves a texture read and the second row's maths.
-#if GS_COORD16 && !PS_FST // (sprites keep the two rows: the picture is closer to the GS's)
+// Not under a region clamp nor for a 16-bit source, whose draws come from the exact 4-read form.
+#if GS_COORD16 && !PS_FST && !PS_REGION_RECT && PS_WMS != 2 && PS_WMT != 2 && PS_AEM_FMT != FMT_16 // (sprites keep the two rows: the picture is closer to the GS's)
 	#define GS_LTF1 1
 #else
 	#define GS_LTF1 0
@@ -1676,6 +1678,9 @@ HCOL vec4 sample_color(vec2 st)
 	// integer lerp. All at 16 bits, every step exact.
 	HCOL mat4 c;
 	HCOL vec2 w;
+	#if PS_LTF && PS_HALF_LTF2 && PS_AEM_FMT == FMT_16
+	HCOL float a16 = 0.0f;
+	#endif
 
 	#if PS_LTF == 0 && PS_AEM_FMT == FMT_32 && PS_PAL_FMT == 0 && PS_REGION_RECT == 0 && PS_WMS < 2 && PS_WMT < 2
 	{
@@ -1724,11 +1729,37 @@ HCOL vec4 sample_color(vec2 st)
 		#elif GS_COORD16
 			// Constants from GsCoord0/1, worked out once per draw; the sample points come out already times STScale.
 			vec2 R = floor(fma(st, GsCoord0.xy, vec2(-8.0f)));
+			// A region clamp of the coordinate is the GS's clamp of each texel: below the first texel both are the first, past
+			// the last both are the last, and between them nothing changes. MinMax holds the first and last texel * 16 here.
+			#if PS_REGION_RECT
+				// A rectangle inside a bigger texture: MinMax has its bounds joined with the clamp's, STRange.xy where it starts.
+				R = clamp(R, MinMax.xy, MinMax.zw) + STRange.xy;
+			#else
+			#if PS_WMS == 2
+				R.x = clamp(R.x, MinMax.x, MinMax.z);
+			#endif
+			#if PS_WMT == 2
+				R.y = clamp(R.y, MinMax.y, MinMax.w);
+			#endif
+			#endif
 			float x = fma(R.x, GsCoord0.z, GsCoord0.w);   // (texel + 0.5 + weight) / size = (R.x + 8) / 16 / size
 			float ry = R.y * (1.0f / 16.0f);
 			float iy = floor(ry);                         // texel row = R.y >> 4
 			float y0 = fma(iy, GsCoord1.x, GsCoord1.y);   // its centre
 			w = vec2(0.0f, ry - iy);                      // (R.y & 15) / 16, exact
+			#if PS_AEM_FMT == FMT_16
+			{
+				// A 16-bit source without AEM (the only one sent here): a texel's alpha is TA1 or TA0 by its top bit, so the
+				// hardware cannot blend it. The four come with one gather at the corner they share, half a texel away from any
+				// other choice of them, and are blended as the GS does. The rows below give the colour (nothing, if unused).
+				float rx = R.x * (1.0f / 16.0f);
+				float ix = floor(rx);
+				HCOL vec4 g = textureGather(Texture, vec2(fma(ix, GsCoord0.z * 16.0f, GsCoord0.z * 16.0f), fma(iy, GsCoord1.x, GsCoord1.x)), 3);
+				g = mix(vec4(U8_OF(TA.x)), vec4(U8_OF(TA.y)), greaterThanEqual(g, vec4(0.5f)));
+				HCOL vec4 rows = lerp_gs(vec4(g.w, g.x, 0.0f, 0.0f), vec4(g.z, g.y, 0.0f, 0.0f), rx - ix);
+				a16 = lerp_gs(rows.xxxx, rows.yyyy, w.y).x;
+			}
+			#endif
 		#else
 			vec2 p = st * WH.zw - 0.5f;
 			vec2 i = floor(p);
@@ -1798,8 +1829,19 @@ HCOL vec4 sample_color(vec2 st)
 	#else
 		const uint taps = 1u;
 	#endif
+	#if PS_AEM_FMT == FMT_16
+		// Once, not in every texel's branch: with them ready the choice is a select.
+		HCOL float ta0 = U8_OF(TA.x);
+		HCOL float ta1 = U8_OF(TA.y);
+	#endif
 	for (uint i = 0; i < taps; i++)
 	{
+	#if PS_AEM_FMT == FMT_16
+		// Asked of the value as read (k / 255), so a draw that keeps alpha alone never makes the colour whole. Not black in
+		// 5 bits: some channel has a bit of 0xF8, i.e. the largest is 8 or more.
+		bool top_bit = c[i].a >= 0.5f;
+		bool lit = PS_AEM == 0 || max(max(c[i].r, c[i].g), c[i].b) >= (7.5f / 255.0f);
+	#endif
 	#if GS_B1024
 		// byte + 1024 in one toward-zero fma: c * 255.375 lies in [k, k + 0.62] for the read k / 255 (even 1 ulp off),
 		// and from 1024 to 2047 a 16-bit float steps by 1, so the rounding itself floors to k + 1024.
@@ -1810,7 +1852,7 @@ HCOL vec4 sample_color(vec2 st)
 		#if (PS_AEM_FMT == FMT_24)
 			c[i].a = (PS_AEM == 0 || any(notEqual(c[i].rgb, vec3(0.0f)))) ? U8_OF(TA.x) : 0.0f;
 		#elif (PS_AEM_FMT == FMT_16)
-			c[i].a = (c[i].a >= 127.5f) ? U8_OF(TA.y) : ((PS_AEM == 0 || any(bvec3(gpu_bitwise_and(ivec3(c[i].rgb), ivec3(0xF8))))) ? U8_OF(TA.x) : 0.0f);
+			c[i].a = mix(mix(0.0f, ta0, lit), ta1, top_bit);
 		#endif
 	}
 
@@ -1837,6 +1879,9 @@ HCOL vec4 sample_color(vec2 st)
 		HCOL vec4 t = lerp_gs(lerp_gs(c[0], c[1], w.x), lerp_gs(c[2], c[3], w.x), w.y);
 	#else
 		HCOL vec4 t = c[0];
+	#endif
+	#if PS_LTF && PS_HALF_LTF2 && PS_AEM_FMT == FMT_16
+		t.a = a16;
 	#endif
 	#if PS_AEM_FMT == FMT_32 && PS_PAL_FMT == 0 && PS_RTA_SRC_CORRECTION
 		t.a = trunc_fma(t.a, 0.50390625f, 0.0525f); // trunc(a * 128.5 / 255 + 0.05), exact (halfint.py)
@@ -2448,7 +2493,10 @@ void ps_blend(inout HCOLB vec4 Color, inout HCOLB vec4 As_rgba)
 			C_clamped = min(C_clamped, 1.0f);
 		#endif
 
-		#if PS_BLEND_A == PS_BLEND_B
+		#if PS_BLEND_MIX == 2 && PS_BLEND_A == 2 && PS_BLEND_B == 2
+			// A fade: the blender multiplies Cd and takes this off, its rounding becomes the GS's floor.
+			Color.rgb = vec3(127.0f/256.0f);
+		#elif PS_BLEND_A == PS_BLEND_B
 			Color.rgb = D;
 		// In blend_mix, HW adds on some alpha factor * dst.
 		// Truncating here wouldn't quite get the right result because it prevents the <1 bit here from combining with a <1 bit in dst to form a ≥1 amount that pushes over the truncation.
@@ -2842,6 +2890,10 @@ void main()
 			o_col0.rgb = clamp(fma(Cout.rgb, vec3(1.0f / 255.0f), vec3(-1024.0f * (1.0f / 255.0f))), 0.0f, 1.0f); // saturate
 		#else
 			o_col0.rgb = Cout.rgb / 255.0f;
+		#endif
+		#if PS_ALPHA_ONLY
+			// The colour mask throws the colour away: a constant lets the compiler drop its whole filter and blend.
+			o_col0.rgb = vec3(0.0f);
 		#endif
 		#if !PS_NO_COLOR1
 			o_col1 = alpha_blend;

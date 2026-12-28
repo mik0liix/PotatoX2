@@ -907,6 +907,9 @@ struct alignas(16) GSHWDrawConfig
 				// Set by the Vulkan device, not the renderer: the texture is the open pass's depth buffer, read at the
 				// pixel being drawn, so it comes from tile memory (GSDeviceVK::DrawReadsPassDepth).
 				u32 tex_is_ds : 1;
+				// Set by the Vulkan device, not the renderer: the pipeline's colour mask keeps alpha alone, so the shader
+				// need not work out a colour that is thrown away (tfx.glsl PS_ALPHA_ONLY).
+				u32 alpha_only : 1;
 			};
 
 			struct

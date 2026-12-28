@@ -108,7 +108,8 @@ static bool HalfSwBlend()
 	return mode == 2 || (mode != 0 && GSHWDrawConfig::s_half_color_aref);
 }
 
-// Which of HalfSwBlend's mode groups go to the shader: 1 blend mix, 2 colour-dest blend, 4 zero-to-one range,
+// Which of HalfSwBlend's mode groups go to the shader: 1 blend mix, 2 Cd*Alpha and Cd*(1 - Alpha) (plain Cd never: its colour is
+// not written at all, which is exact and reads nothing; in Dragon Ball that is a sixth of the area), 4 zero-to-one range,
 // 8 multipass group, 16 BLEND_HW2/3. Blend mix and the zero-to-one range stay on the hardware blender (2026-12-21, the user's compromise; no
 // switch back, the exact form is not playable): with the 127/256 bias (tfx.glsl HALF_MIX127) the Mali blender floors
 // as the GS does except where the shader's term would go below 0, and the target read is gone.
@@ -9899,6 +9900,7 @@ void GSRendererHW::EmulateBlending(const GSDrawRows::AlphaRange& rt_alpha, DATEO
 	// cause of Mali needing Full/Maximum by hand was missing hardware dual-source blending, now
 	// handled precisely per-draw in force_sw_blending below (features.dual_source_blend). Clamping
 	// the whole unit up was a blanket perf tax on every draw, so it's gone. Per sashkinbro/EmuCoreX.
+	const bool accumulation_wanted = accumulation_blend;
 	const AccBlendLevel blend_unit = GSConfig.AccurateBlendingUnit;
 	switch (blend_unit)
 	{
@@ -9970,6 +9972,16 @@ void GSRendererHW::EmulateBlending(const GSDrawRows::AlphaRange& rt_alpha, DATEO
 			break;
 	}
 
+	// A sum, Cs*Alpha + Cd or Cd - Cs*Alpha, of a draw whose shader reads the target for its alpha alone (a failed alpha test that
+	// keeps it, a destination alpha test): the shader makes the whole-number Cs*Alpha, the blender adds it to the whole Cd and its
+	// saturate is the GS's clamp, so it is exact, and the shader neither converts, adds nor clamps the destination's colour.
+	const bool tile_accumulation = features.framebuffer_fetch && accumulation_wanted && sw_blending &&
+		COLCLAMP.CLAMP && !PABE && m_conf.ps.blend_c != 1 && m_conf.ps.dst_fmt != GSLocalMemory::PSM_FMT_16 &&
+		!m_conf.ps.shuffle && !m_channel_shuffle && !m_conf.ps.fbmask && !m_conf.ps.tex_is_fb && m_conf.tex != m_conf.rt && !m_conf.ps.dither &&
+		(m_conf.ps.afail == PS_AFAIL::KEEP || m_conf.ps.afail == PS_AFAIL::RGB_ONLY) && !m_conf.ps.IsFeedbackLoopDepth();
+	if (tile_accumulation)
+		accumulation_blend = true;
+
 	// GLES/Vulkan do not guarantee dual-source blending. If the equation would actually use SRC1
 	// (or PABE/blend-mix, which can introduce SRC1 later), emulate the full equation in the shader.
 	// Ordinary one-source HW blends keep their fast path. This is what lets Mali render correctly at
@@ -10008,8 +10020,16 @@ void GSRendererHW::EmulateBlending(const GSDrawRows::AlphaRange& rt_alpha, DATEO
 	                                     blend.dst == GSDevice::INV_SRC1_COLOR;
 	// Where a SRC1 factor is a blend shader (features.src1_blend_in_shader) the road is taken too, without its
 	// alpha pass (blend_mix_factor_alpha_pass needs no dual source).
+	//
+	// A fade, Cd*Alpha or Cd*(1 - Alpha) with Alpha <= 1, is exact on the blender too: the unit multiplies the destination by the
+	// factor and takes 127/256 off (reverse subtract), which turns its rounding into the GS's floor. All inputs have one sign, so
+	// there is no case that goes the other way. As takes the factor road below, a fixed factor is the blend constant.
+	const bool fade_shape = HalfSwBlend() && color_dest_blend2 && !sw_blending && features.src1_blend_in_shader &&
+		(m_conf.ps.blend_c == 0 || m_conf.ps.blend_c == 2) && !m_conf.ps.shuffle && !m_conf.ps.fbmask && !one_barrier &&
+		m_conf.ps.dst_fmt != GSLocalMemory::PSM_FMT_16;
 	const bool blend_mix_factor_road =
-		(!features.dual_source_blend || features.src1_blend_in_shader) && blend_mix && (blend_mix1_factor_shape || blend_mix3_factor_shape) &&
+		(!features.dual_source_blend || features.src1_blend_in_shader) &&
+		((blend_mix && (blend_mix1_factor_shape || blend_mix3_factor_shape)) || fade_shape) &&
 		!blend_ad_alpha_masked && !PABE &&
 		// Only As reaches the blend unit through SRC1; Ad and Af already use DST_ALPHA/CONST_COLOR.
 		m_conf.ps.blend_c == 0 &&
@@ -10078,12 +10098,13 @@ void GSRendererHW::EmulateBlending(const GSDrawRows::AlphaRange& rt_alpha, DATEO
 	// barrier per primitive group -- God of War II's additive glow at ~8000 barriers a frame on a
 	// Mali-G52, against the same picture from one draw here. PABE is excluded: its accumulation form
 	// does write SRC1 (the dst factor becomes SRC1_COLOR).
+	const bool blend_fade = fade_shape && (m_conf.ps.blend_c == 2 || blend_mix_factor_fits_dst_alpha || blend_mix_factor_rides_masked_alpha);
 	const bool accumulation_without_dual_source = (blendfix & 1) && accumulation_blend && sw_blending && !PABE;
 
 	const bool force_sw_blending =
 		// If we have fbfetch, use software blending when we need the fb value for anything else.
 		// This saves outputting the second color when it's not needed.
-		(features.framebuffer_fetch && (one_barrier || m_conf.require_full_barrier)) ||
+		(features.framebuffer_fetch && (one_barrier || m_conf.require_full_barrier) && !tile_accumulation) ||
 
 		// If we are doing depth feedback with a second RT we must use SW blending to avoid
 		// mixing dual source blending with multiple render targets.
@@ -10101,9 +10122,9 @@ void GSRendererHW::EmulateBlending(const GSDrawRows::AlphaRange& rt_alpha, DATEO
 
 		// 16-bit colour: the hardware blend modes that hand the blender fractions (blend mix, the BLEND_HW 2..6
 		// rewrites) would need the colour at 32 bits; blended in the shader they are whole GS numbers, exact at 16.
-		(HalfSwBlend() && (((HalfSwMask() & 1) && blend_mix) || ((HalfSwMask() & 2) && (color_dest_blend || color_dest_blend2)) ||
+		(HalfSwBlend() && (((HalfSwMask() & 1) && blend_mix) || ((HalfSwMask() & 2) && color_dest_blend2 && !blend_fade) ||
 			((HalfSwMask() & 4) && blend_zero_to_one_range) || ((HalfSwMask() & 8) && blend_multipass_group) ||
-			((HalfSwMask() & 16) && (blend_flag & (BLEND_HW2 | BLEND_HW3)))));
+			((HalfSwMask() & 16) && !blend_fade && (blend_flag & (BLEND_HW2 | BLEND_HW3)))));
 
 	if (force_sw_blending)
 	{
@@ -10259,6 +10280,33 @@ void GSRendererHW::EmulateBlending(const GSDrawRows::AlphaRange& rt_alpha, DATEO
 		}
 
 		return;
+	}
+	else if (blend_fade && !force_sw_blending)
+	{
+		const bool inverse = m_conf.ps.blend_b == 1; // (0 - Cd)*Alpha + Cd
+		const bool fixed = m_conf.ps.blend_c == 2;
+		if (!fixed)
+		{
+			if (blend_mix_factor_fits_dst_alpha)
+			{
+				if (!rt->m_rt_alpha_scale)
+				{
+					m_row_acted = true;
+					rt->ScaleRTAlpha();
+					m_conf.rt = rt->m_texture;
+				}
+				new_rt_alpha_scale = true;
+			}
+			else
+				m_conf.ps.blend_factor_in_alpha = 1;
+		}
+		const u8 factor = fixed ? (inverse ? GSDevice::INV_CONST_COLOR : GSDevice::CONST_COLOR) :
+		                          (inverse ? GSDevice::INV_SRC_ALPHA : GSDevice::SRC_ALPHA);
+		// The shader leaves only the rounding term: 0 of everything, PS_BLEND_MIX 2 adds 127/256 (tfx.glsl).
+		m_conf.ps.blend_a = m_conf.ps.blend_b = m_conf.ps.blend_d = 2;
+		m_conf.ps.blend_mix = 2;
+		m_conf.ps.no_color1 = true;
+		m_conf.blend = {true, GSDevice::CONST_ONE, factor, GSDevice::OP_REV_SUBTRACT, GSDevice::CONST_ONE, GSDevice::CONST_ZERO, fixed, AFIX};
 	}
 	else if (sw_blending)
 	{
@@ -11266,7 +11314,9 @@ __ri void GSRendererHW::EmulateTextureSampler(const GSTextureCache::Target* rt, 
 
 		// Select the 32/24/16 bits color (AEM)
 		m_conf.ps.aem_fmt = cpsm.fmt;
-		m_conf.ps.aem = TEXA.AEM;
+		// AEM gives a black texel alpha 0 where another gets TA0: with TA0 = 0 the answer is 0 either way, and the shader does not
+		// have to look at the colour of every texel it filters.
+		m_conf.ps.aem = TEXA.AEM && (TEXA.TA0 != 0);
 
 		// Don't upload AEM if format is 32 bits
 		if (cpsm.fmt)
@@ -11499,14 +11549,48 @@ __ri void GSRendererHW::EmulateTextureSampler(const GSTextureCache::Target* rt, 
 	// mip levels (GS_MIN_FILTER 3 and 5), no depth read as colour. Then it is read at 16 bits, exactly.
 	m_conf.ps.half_int = HalfIntTexels() && tex->m_texture->GetFormat() == GSTexture::Format::Color && !m_conf.sampler.biln &&
 		m_conf.sampler.triln != 3 && m_conf.sampler.triln != 5 && !m_conf.ps.depth_fmt && !psm.depth;
-	// The 2-read filter (PS_HALF_LTF2): a plain 32-bit texture the hardware can blend along a row itself -- no palette,
-	// no AEM, no region clamp/repeat, no feedback read. Its sampler filters linearly; debug.armsx2.halffilt 0 keeps 4 reads.
+	// The 2-read filter (PS_HALF_LTF2): a texture the hardware can blend along a row itself -- no palette, no AEM, no
+	// region repeat, no feedback read. Its sampler filters linearly; debug.armsx2.halffilt 0 keeps 4 reads.
 	m_conf.ps.half_ltf2 = m_conf.ps.half_int && m_conf.ps.ltf && HalfFilt2() &&
-		(m_conf.ps.aem_fmt == 0 || (m_conf.ps.aem_fmt == 1 && m_conf.ps.aem == 0 && HalfLtf24())) && m_conf.ps.pal_fmt == 0 &&
-		m_conf.ps.wms < 2 && m_conf.ps.wmt < 2 && !m_conf.ps.region_rect && !m_conf.ps.tex_is_fb && !m_conf.ps.shuffle &&
-		!m_conf.ps.channel;
-	if (m_conf.ps.half_ltf2)
+		(m_conf.ps.aem_fmt == 0 || (m_conf.ps.aem_fmt == 1 && m_conf.ps.aem == 0 && HalfLtf24()) ||
+			// a 16-bit target read as a texture: the four alphas come with one gather
+			(m_conf.ps.aem_fmt == 2 && m_conf.ps.aem == 0 && !m_conf.ps.adjs && !m_conf.ps.adjt && tex->GetScale() == 1.0f)) && m_conf.ps.pal_fmt == 0 &&
+		((m_conf.ps.wms < 2 && m_conf.ps.wmt < 2) ||
+			(m_conf.ps.wms < 3 && m_conf.ps.wmt < 3 && !m_conf.ps.adjs && !m_conf.ps.adjt && tex->GetScale() == 1.0f)) &&
+		// a rectangle inside a bigger texture: its bounds and the clamp's are one clamp, then the start is added
+		(!m_conf.ps.region_rect || (wms != CLAMP_REPEAT && wmt != CLAMP_REPEAT && tex->GetScale() == 1.0f)) &&
+		((m_conf.ps.wms < 2 && m_conf.ps.wmt < 2 && !m_conf.ps.region_rect) || (tw == miptw && th == mipth)) &&
+		!m_conf.ps.tex_is_fb && !m_conf.ps.shuffle && !m_conf.ps.channel;
+	if (m_conf.ps.half_ltf2 && m_conf.ps.region_rect)
+	{
 		m_conf.sampler.biln = 1;
+		const GSVector4i rr = tex->GetRegionRect();
+		const int last_u = rr.z - 1 - rr.x, last_v = rr.w - 1 - rr.y;
+		const bool clamp_u = (wms == CLAMP_REGION_CLAMP), clamp_v = (wmt == CLAMP_REGION_CLAMP);
+		m_conf.cb_ps.MinMax = GSVector4(static_cast<float>(std::clamp<int>(clamp_u ? m_cached_ctx.CLAMP.MINU : 0, 0, last_u) * 16),
+			static_cast<float>(std::clamp<int>(clamp_v ? m_cached_ctx.CLAMP.MINV : 0, 0, last_v) * 16),
+			static_cast<float>(std::clamp<int>(clamp_u ? m_cached_ctx.CLAMP.MAXU : miptw, 0, last_u) * 16),
+			static_cast<float>(std::clamp<int>(clamp_v ? m_cached_ctx.CLAMP.MAXV : mipth, 0, last_v) * 16));
+		m_conf.cb_ps.STRange = GSVector4(static_cast<float>(rr.x * 16), static_cast<float>(rr.y * 16), 0.0f, 0.0f);
+		// The filter samples the whole texture, not the rectangle.
+		m_conf.cb_ps.STScale = GSVector2(static_cast<float>(miptw) / static_cast<float>(tex->m_texture->GetWidth()),
+			static_cast<float>(mipth) / static_cast<float>(tex->m_texture->GetHeight()));
+	}
+	else if (m_conf.ps.half_ltf2)
+	{
+		m_conf.sampler.biln = 1;
+		// The 2-read filter clamps its coordinate, in sixteenths of a texel, to the region (tfx.glsl GS_COORD16).
+		if (m_conf.ps.wms == CLAMP_REGION_CLAMP)
+		{
+			m_conf.cb_ps.MinMax.x = static_cast<float>(m_cached_ctx.CLAMP.MINU * 16);
+			m_conf.cb_ps.MinMax.z = static_cast<float>(m_cached_ctx.CLAMP.MAXU * 16);
+		}
+		if (m_conf.ps.wmt == CLAMP_REGION_CLAMP)
+		{
+			m_conf.cb_ps.MinMax.y = static_cast<float>(m_cached_ctx.CLAMP.MINV * 16);
+			m_conf.cb_ps.MinMax.w = static_cast<float>(m_cached_ctx.CLAMP.MAXV * 16);
+		}
+	}
 	// Measurement (DEBUG_ARMSX2_H16STAT=1): what the integer filter's pixels are (by the draw rectangle): triangles,
 	// 1:1 sprites on the grid / half a texel off / other offsets, scaled sprites (2:1 down, other).
 	if (m_conf.ps.ltf && m_conf.ps.half_int)
