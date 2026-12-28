@@ -8875,6 +8875,7 @@ std::string GSDeviceVK::BuildTFXFragmentSource(const GSHWDrawConfig::PSSelector&
 	AddMacro(ss, "PS_TEX_IS_DS", sel.tex_is_ds);
 	AddMacro(ss, "PS_ALPHA_ONLY", sel.alpha_only);
 	AddMacro(ss, "PS_PAL_FORMULA", sel.pal_formula);
+	AddMacro(ss, "PS_COUNT_DOWN", sel.count_down);
 	AddMacro(ss, "PS_NO_COLOR", sel.no_color);
 	AddMacro(ss, "PS_NO_COLOR1", sel.no_color1);
 	AddMacro(ss, "PS_BLEND_FACTOR_IN_ALPHA", sel.blend_factor_in_alpha);
@@ -11696,7 +11697,7 @@ void GSDeviceVK::DoRenderHW(GSHWDrawConfig& config)
 		m_date_copy.valid = false;
 	}
 
-	if (config.stencil_counter.enable && DrawStencilCounter(config))
+	if (config.stencil_counter.enable && !config.stencil_counter.on_blender && DrawStencilCounter(config))
 		return;
 
 	// The kept copy serves the pass it was taken for, on that pass's target. Every write to the
@@ -12330,6 +12331,22 @@ void GSDeviceVK::DoRenderHW(GSHWDrawConfig& config)
 				DeclareDrawFeedbackLoop(config, pipe);
 				Draw(config, split, m_index.count - split);
 			}
+		}
+	}
+	else if (config.stencil_counter.enable && config.stencil_counter.on_blender)
+	{
+		const u32 split = config.stencil_counter.minus_start;
+		if (BindDrawPipeline(pipe))
+		{
+			DeclareDrawFeedbackLoop(config, pipe);
+			Draw(config, 0, split);
+		}
+		pipe.bs.op = OP_REV_SUBTRACT;
+		pipe.ps.count_down = 1;
+		if (BindDrawPipeline(pipe))
+		{
+			DeclareDrawFeedbackLoop(config, pipe);
+			Draw(config, split, m_index.count - split);
 		}
 	}
 	else if (BindDrawPipeline(pipe))

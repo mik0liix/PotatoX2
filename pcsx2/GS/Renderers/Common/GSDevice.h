@@ -913,6 +913,9 @@ struct alignas(16) GSHWDrawConfig
 				// The alpha of the palette by a formula instead of a read (GSTextureCache::PaletteAlphaFormula::Kind), its numbers
 				// in STRange. The renderer asks, the Vulkan device takes it back where the pipeline keeps more than alpha.
 				u32 pal_formula : 2;
+				// Set by the Vulkan device, not the renderer: a counter's -step primitives, whose colour is 256 - step, output step
+				// for the blender to subtract (StencilCounter::on_blender).
+				u32 count_down : 1;
 			};
 
 			struct
@@ -1531,6 +1534,7 @@ struct alignas(16) GSHWDrawConfig
 		u32 minus_start; ///< First index of the -step primitives.
 		u8 step[3];      ///< The +step per RGB channel, in the target's 8-bit units (0x08 on a 16-bit target); 0 where unwritten.
 		bool enable;
+		bool on_blender; ///< No stencil: the two runs go to the target itself, ADD and REVERSE SUBTRACT (GSRendererHW::SetupBlenderCounterDraw).
 	} stencil_counter;
 
 	VSConstantBuffer cb_vs;

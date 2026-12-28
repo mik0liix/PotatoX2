@@ -2267,6 +2267,306 @@ bool GSRendererHW::SetupStencilCounterDraw(GSTextureCache::Target* rt)
 	return true;
 }
 
+// One past the last block a draw can write from `bp`, down to the scissor's bottom.
+u32 GSRendererHW::FrameBlocksEnd(u32 bp, u32 bw, u32 psm) const
+{
+	const u32 page_height = GSLocalMemory::m_psm[psm].pgs.y;
+	const u32 rows = (static_cast<u32>(std::max(m_context->scissor.in.w, 1)) + page_height - 1) / page_height;
+	return bp + rows * std::max(bw, 1u) * GS_BLOCKS_PER_PAGE;
+}
+
+// At the start of every draw: a draw on the filled target takes the memory of the fill with it, whatever it goes on to do; one that
+// may write the target's memory under another address ends it; one that writes elsewhere (God of War II clears depth) leaves it.
+void GSRendererHW::TakeFlatFill()
+{
+	m_flat_fill_here.tex = nullptr;
+	if (!m_flat_fill.tex)
+		return;
+	const u32 bp = m_context->FRAME.Block();
+	if (bp == m_flat_fill.bp)
+	{
+		if (m_context->FRAME.FBW == m_flat_fill.bw)
+			m_flat_fill_here = m_flat_fill;
+		m_flat_fill.tex = nullptr;
+		return;
+	}
+	const auto touches = [this](u32 from, u32 psm) {
+		const u32 end = FrameBlocksEnd(from, m_context->FRAME.FBW, psm);
+		return end > GS_MAX_BLOCKS || (from < m_flat_fill.bp_end && m_flat_fill.bp < end);
+	};
+	if (touches(bp, m_context->FRAME.PSM) || (!m_context->ZBUF.ZMSK && touches(m_context->ZBUF.Block(), m_context->ZBUF.PSM)))
+		m_flat_fill.tex = nullptr;
+}
+
+// Remembers a draw that is one flat, unblended, untested sprite: SetupBlenderCounterDraw then knows what the target holds.
+void GSRendererHW::NoteFlatFill(GSTextureCache::Target* rt)
+{
+	const GIFRegALPHA& alpha = m_context->ALPHA;
+	const GSHWDrawConfig::PSSelector& ps = m_conf.ps;
+	if (m_vt.m_primclass != GS_SPRITE_CLASS || m_index->tail != 2 || !rt || m_conf.rt != rt->m_texture || PRIM->TME || PRIM->FGE || PRIM->AA1 ||
+		(PRIM->ABE && !(alpha.A == alpha.B && alpha.D == 0)) || m_cached_ctx.TEST.ATE || m_cached_ctx.TEST.DATE ||
+		(m_cached_ctx.TEST.ZTE && m_cached_ctx.TEST.ZTST != ZTST_ALWAYS) || m_conf.depth.ztst != ZTST_ALWAYS || m_conf.tex || m_conf.blend.enable ||
+		ps.shuffle || ps.channel || ps.fbmask || ps.scanmsk || ps.dither || ps.date || ps.dst_fmt == GSLocalMemory::PSM_FMT_16 ||
+		m_channel_shuffle || m_conf.stencil_counter.enable || g_gs_device->GetColorClipTexture())
+		return;
+	const GSVertex& v = m_vertex->buff[m_index->buff[1]]; // a sprite's colour is its second vertex's
+	const GSVector4i inner = GSVector4i(static_cast<int>(std::ceil(m_vt.m_min.p.x)), static_cast<int>(std::ceil(m_vt.m_min.p.y)),
+		static_cast<int>(std::floor(m_vt.m_max.p.x)), static_cast<int>(std::floor(m_vt.m_max.p.y)));
+	m_flat_fill.tex = m_conf.rt;
+	m_flat_fill.rect = inner.rintersect(m_context->scissor.in);
+	m_flat_fill.bp = m_cached_ctx.FRAME.Block();
+	m_flat_fill.bw = m_cached_ctx.FRAME.FBW;
+	m_flat_fill.bp_end = FrameBlocksEnd(m_flat_fill.bp, m_cached_ctx.FRAME.FBW, m_cached_ctx.FRAME.PSM);
+	m_flat_fill.rgb[0] = v.RGBAQ.R;
+	m_flat_fill.rgb[1] = v.RGBAQ.G;
+	m_flat_fill.rgb[2] = v.RGBAQ.B;
+	m_flat_fill.channels = m_conf.colormask.wrgba & 7;
+}
+
+// A shadow count, Cs + Cd without clamping where every primitive adds +step or -step (256 - step), right after a flat fill of the
+// same channels (God of War II fills green with 127, counts, and reads the top bit). The blender has no wrap, but from a known
+// start it needs none while the count stays inside a byte: the +step primitives are added, the -step ones subtracted, and the
+// shader no longer reads the target. The order is free as no depth is written. How many primitives can cover one pixel is bounded
+// from their bounding boxes on a grid, then from their sides where the boxes say too many; where the bound does not fit, the draw
+// stays as it was.
+bool GSRendererHW::SetupBlenderCounterDraw(GSTextureCache::Target* rt)
+{
+	const GSHWDrawConfig::PSSelector& ps = m_conf.ps;
+	const GIFRegALPHA& alpha = m_context->ALPHA;
+	if (!ps.colclip || m_flat_fill_here.tex != m_conf.rt || !rt || m_conf.rt != rt->m_texture)
+		return false;
+	const u8 channels = m_conf.colormask.wrgba;
+	if (!g_gs_device->Features().framebuffer_fetch || g_gs_device->GetRenderAPI() != RenderAPI::Vulkan || !channels ||
+		(channels & ~m_flat_fill_here.channels) || m_conf.depth.zwe || PRIM->TME || PRIM->FGE || PRIM->AA1 || !PRIM->ABE ||
+		m_draw_env->COLCLAMP.CLAMP || alpha.A != 0 || alpha.B != 2 || alpha.C != 2 || alpha.FIX != 128 || alpha.D != 1)
+		return false;
+	if (m_conf.tex || m_conf.pal || ps.tfx != TFX_NONE || ps.fog || ps.dither || ps.fbmask || ps.shuffle || ps.channel || ps.tex_is_fb ||
+		ps.pabe || ps.date || ps.scanmsk || ps.colclip_hw || ps.HasColorROV() || ps.HasDepthROV() || ps.IsAlphaTesting() || ps.IsFeedbackLoopDepth() ||
+		ps.aa1 != GSHWDrawConfig::PS_AA1::NONE || ps.dst_fmt == GSLocalMemory::PSM_FMT_16 || m_channel_shuffle ||
+		m_conf.vs.expand != GSHWDrawConfig::VSExpand::None || m_conf.alpha_second_pass.enable || m_conf.blend_multi_pass.enable ||
+		m_conf.require_one_barrier || m_conf.require_full_barrier || m_conf.colormask.logic_op != GSAlphaBitLogicOp::Off ||
+		m_conf.destination_alpha != GSHWDrawConfig::DestinationAlphaMode::Off || g_gs_device->GetColorClipTexture() ||
+		m_conf.topology != GSHWDrawConfig::Topology::Triangle || m_conf.indices_per_prim != 3 || (m_conf.nindices % 3) != 0)
+		return false;
+
+	// Inside the filled rectangle; at another scale an edge may round, so the fill must have covered the whole target.
+	const GSVector4i area = GSVector4i(static_cast<int>(std::floor(m_vt.m_min.p.x)), static_cast<int>(std::floor(m_vt.m_min.p.y)),
+		static_cast<int>(std::ceil(m_vt.m_max.p.x)), static_cast<int>(std::ceil(m_vt.m_max.p.y))).rintersect(m_context->scissor.in);
+	const GSVector4i whole = GSVector4i::loadh(rt->GetUnscaledSize());
+	if (area.rempty() || !m_flat_fill_here.rect.rcontains((rt->GetScale() == 1.0f) ? area.rintersect(whole) : whole))
+		return false;
+
+	if (area.z > 1024 || area.w > 1024 || area.x < 0 || area.y < 0)
+		return false;
+	const u16* const idx = m_conf.indices;
+	const GSVertex* const v = m_conf.verts;
+	const u32 nprims = m_conf.nindices / 3;
+	if (nprims > 32767)
+		return false;
+	// The step is the first primitive's, turned round if that one subtracts; every primitive's written channels then hold +step or
+	// -step (or nothing), which is one comparison each.
+	const u32 written = ((channels & 1) ? 0xffu : 0u) | ((channels & 2) ? 0xff00u : 0u) | ((channels & 4) ? 0xff0000u : 0u);
+	GSStencilCounter::Step step;
+	for (u32 p = 0; p < nprims && step.IsZero(); p++)
+	{
+		const GIFRegRGBAQ& c = v[idx[p * 3 + 2]].RGBAQ;
+		step = GSStencilCounter::StepOf(c.R, c.G, c.B, channels, 0xff);
+	}
+	// PS_COUNT_DOWN turns a channel C into 256 - C, which for a channel that does not count would be 256 and not 0.
+	for (int i = 0; i < 3; i++)
+	{
+		if ((channels & (1 << i)) && !step.c[i])
+			return false;
+	}
+	const int first = (channels & 1) ? 0 : (channels & 2) ? 1 : 2;
+	if (step.c[first] > 128)
+		step = step.Negated();
+	const GSStencilCounter::Step back = step.Negated();
+	const u32 plus_colour = step.c[0] | (step.c[1] << 8) | (step.c[2] << 16);
+	const u32 minus_colour = back.c[0] | (back.c[1] << 8) | (back.c[2] << 16);
+	if (plus_colour == 0 || plus_colour == minus_colour)
+		return false;
+
+	// How many of each may cover a pixel before a written channel leaves 0..255.
+	int limit[2] = {0x7ffe, 0x7ffe};
+	for (int i = 0; i < 3; i++)
+	{
+		if (step.c[i])
+		{
+			limit[0] = std::min(limit[0], (255 - m_flat_fill_here.rgb[i]) / step.c[i]);
+			limit[1] = std::min(limit[1], m_flat_fill_here.rgb[i] / step.c[i]);
+		}
+	}
+	// A cell holds both counts, +step ones in the low half and -step ones in the high half. Added to a cell, this sets a half's top
+	// bit where the half is over its limit (the counts stay below 32768).
+	const u32 over = static_cast<u32>(0x7fff - limit[0]) | (static_cast<u32>(0x7fff - limit[1]) << 16);
+	constexpr u32 TOP = 0x80008000u;
+
+	// Counts per 8-pixel cell, kept as differences until summed. First the triangles' boxes, a pixel wider each way: four additions
+	// each. The same walk sorts the indices, +step from the front and -step from the back (the order is free).
+	constexpr int W = 130;
+	static thread_local std::array<u32, W * W> grid;
+	const int cx = (area.z - 1) >> 3, cy = (area.w - 1) >> 3;
+	std::memset(grid.data(), 0, sizeof(u32) * W * (cy + 2));
+	m_stencil_counter_indices.resize(m_conf.nindices);
+	u16* plus_end = m_stencil_counter_indices.data();
+	u16* minus_begin = plus_end + m_conf.nindices;
+	const int ofx = static_cast<int>(m_context->XYOFFSET.OFX), ofy = static_cast<int>(m_context->XYOFFSET.OFY);
+	const bool gouraud = m_conf.vs.iip;
+#ifdef _M_ARM64
+	const int32x2_t low_off = {ofx + 16, ofy + 16}, high_off = {ofx - 16, ofy - 16}, last = {cx, cy};
+#endif
+	for (const u16 *t = idx, *const end = idx + nprims * 3; t != end; t += 3)
+	{
+		// The primitive's colour is its last vertex's (HandleFlatShadedVertices); a gouraud one must be flat.
+		const GSVertex &a = v[t[0]], &c = v[t[1]], &d = v[t[2]];
+		const u32 colour = d.RGBAQ.U32[0] & written;
+		if (gouraud && (((a.RGBAQ.U32[0] ^ d.RGBAQ.U32[0]) | (c.RGBAQ.U32[0] ^ d.RGBAQ.U32[0])) & written))
+			return false;
+		u32 one;
+		u16* out;
+		if (colour == plus_colour)
+		{
+			one = 1;
+			out = plus_end;
+			plus_end += 3;
+		}
+		else if (colour == minus_colour)
+		{
+			one = 0x10000;
+			minus_begin -= 3;
+			out = minus_begin;
+		}
+		else if (colour == 0)
+		{
+			continue;
+		}
+		else
+		{
+			return false;
+		}
+		out[0] = t[0];
+		out[1] = t[1];
+		out[2] = t[2];
+
+#ifdef _M_ARM64
+		const uint16x4_t pa = vreinterpret_u16_u32(vld1_dup_u32(&a.XYZ.U32[0]));
+		const uint16x4_t pc = vreinterpret_u16_u32(vld1_dup_u32(&c.XYZ.U32[0]));
+		const uint16x4_t pd = vreinterpret_u16_u32(vld1_dup_u32(&d.XYZ.U32[0]));
+		const int32x2_t mn = vreinterpret_s32_u32(vget_low_u32(vmovl_u16(vmin_u16(vmin_u16(pa, pc), pd))));
+		const int32x2_t mx = vreinterpret_s32_u32(vget_low_u32(vmovl_u16(vmax_u16(vmax_u16(pa, pc), pd))));
+		const int32x2_t lo = vmax_s32(vshr_n_s32(vsub_s32(mn, low_off), 7), vdup_n_s32(0));
+		const int32x2_t hi = vadd_s32(vmin_s32(vshr_n_s32(vsub_s32(mx, high_off), 7), last), vdup_n_s32(1));
+		const int l = vget_lane_s32(lo, 0), y0 = vget_lane_s32(lo, 1), e = vget_lane_s32(hi, 0), y1 = vget_lane_s32(hi, 1);
+#else
+		const int l = std::max((std::min({a.XYZ.X, c.XYZ.X, d.XYZ.X}) - ofx - 16) >> 7, 0);
+		const int y0 = std::max((std::min({a.XYZ.Y, c.XYZ.Y, d.XYZ.Y}) - ofy - 16) >> 7, 0);
+		const int e = std::min((std::max({a.XYZ.X, c.XYZ.X, d.XYZ.X}) - ofx + 16) >> 7, cx) + 1;
+		const int y1 = std::min((std::max({a.XYZ.Y, c.XYZ.Y, d.XYZ.Y}) - ofy + 16) >> 7, cy) + 1;
+#endif
+		if (e <= l || y1 <= y0)
+			continue;
+		u32* const upper = &grid[y0 * W];
+		u32* const lower = &grid[y1 * W];
+		upper[l] += one;
+		upper[e] -= one;
+		lower[l] -= one;
+		lower[e] += one;
+	}
+	const u32 plus_indices = static_cast<u32>(plus_end - m_stencil_counter_indices.data());
+	const u32 minus_indices = static_cast<u32>(m_stencil_counter_indices.data() + m_conf.nindices - minus_begin);
+	if (plus_indices == 0 || minus_indices == 0)
+		return false;
+
+	GSVector4i hot(INT_MAX, INT_MAX, -1, -1); // the cells over a limit
+	int left = 0; // how many there are
+	for (int y = 0; y <= cy; y++)
+	{
+		u32* const row = &grid[y * W];
+		const u32* const above = y ? row - W : nullptr;
+		u32 run = 0, any = 0;
+		for (int x = 0; x <= cx; x++)
+		{
+			run += row[x];
+			row[x] = run + (above ? above[x] : 0);
+			any |= row[x] + over;
+		}
+		if (any & TOP) [[unlikely]]
+		{
+			for (int x = 0; x <= cx; x++)
+			{
+				if ((row[x] + over) & TOP)
+				{
+					hot = GSVector4i(std::min(hot.x, x), std::min(hot.y, y), std::max(hot.z, x), std::max(hot.w, y));
+					left++;
+				}
+			}
+		}
+	}
+
+	// Long slanted sides fill little of their boxes. Take a triangle off the cells over a limit that lie wholly beyond one of its
+	// sides, until none is over. It is short: the boxes say little too many, and about half of those triangles miss the cell.
+	const auto thin_out = [&](const u16* t, const u16* const end, u32 one) {
+		for (; t != end && left > 0; t += 3)
+		{
+			const auto &a = v[t[0]].XYZ, &c = v[t[1]].XYZ, &d = v[t[2]].XYZ;
+			const int X[3] = {a.X - ofx, c.X - ofx, d.X - ofx}, Y[3] = {a.Y - ofy, c.Y - ofy, d.Y - ofy};
+			// The same cells as its box was added to.
+			const int x0 = std::max((std::min({X[0], X[1], X[2]}) - 16) >> 7, hot.x), x1 = std::min((std::max({X[0], X[1], X[2]}) + 16) >> 7, hot.z);
+			const int y0 = std::max((std::min({Y[0], Y[1], Y[2]}) - 16) >> 7, hot.y), y1 = std::min((std::max({Y[0], Y[1], Y[2]}) + 16) >> 7, hot.w);
+			if (x0 > x1 || y0 > y1)
+				continue;
+			const s64 area2 = static_cast<s64>(X[1] - X[0]) * (Y[2] - Y[0]) - static_cast<s64>(Y[1] - Y[0]) * (X[2] - X[0]);
+			for (int y = y0; y <= y1; y++)
+			{
+				for (int x = x0; x <= x1; x++)
+				{
+					u32& cell = grid[y * W + x];
+					if (!((cell + over) & TOP))
+						continue;
+					bool misses = area2 == 0; // no area, no pixel
+					for (int q = 0; q < 3 && !misses; q++)
+					{
+						const int s = (q == 2) ? 0 : q + 1;
+						const s64 dx = (area2 > 0) ? X[s] - X[q] : X[q] - X[s], dy = (area2 > 0) ? Y[s] - Y[q] : Y[q] - Y[s];
+						// The corner of the cell, a pixel wider each way, that lies farthest to the inside of this side.
+						const int px = (dy > 0) ? x * 128 - 16 : x * 128 + 144, py = (dx > 0) ? y * 128 + 144 : y * 128 - 16;
+						misses = dx * (py - Y[q]) - dy * (px - X[q]) < 0;
+					}
+					if (misses)
+					{
+						cell -= one;
+						left -= !((cell + over) & TOP);
+					}
+				}
+			}
+		}
+	};
+	if (left > 0)
+	{
+		thin_out(m_stencil_counter_indices.data(), plus_end, 1);
+		thin_out(minus_begin, m_stencil_counter_indices.data() + m_conf.nindices, 0x10000);
+		if (left > 0)
+			return false;
+	}
+
+	// Primitives that add nothing leave a gap between the two runs.
+	if (plus_end != minus_begin)
+		std::memmove(plus_end, minus_begin, minus_indices * sizeof(u16));
+	const u32 nplus = plus_indices / 3, nminus = minus_indices / 3;
+	m_conf.indices = m_stencil_counter_indices.data();
+	m_conf.nindices = (nplus + nminus) * 3;
+	m_conf.stencil_counter.enable = true;
+	m_conf.stencil_counter.on_blender = true;
+	std::memcpy(m_conf.stencil_counter.step, step.c, sizeof(step.c));
+	m_conf.stencil_counter.minus_start = nplus * 3;
+	m_conf.ps.blend_a = m_conf.ps.blend_b = m_conf.ps.blend_c = m_conf.ps.blend_d = 0;
+	m_conf.ps.colclip = 0;
+	m_conf.ps.no_color1 = true;
+	m_conf.blend = {true, GSDevice::CONST_ONE, GSDevice::CONST_ONE, GSDevice::OP_ADD, GSDevice::CONST_ONE, GSDevice::CONST_ZERO, false, 0};
+	return true;
+}
+
 bool GSRendererHW::NextDrawColClip() const
 {
 	const int get_next_ctx = (m_state_flush_reason == CONTEXTCHANGE) ? m_env.PRIM.CTXT : m_backed_up_ctx;
@@ -3029,6 +3329,7 @@ void GSRendererHW::HandleManualDeswizzle()
 
 void GSRendererHW::InvalidateVideoMem(const GIFRegBITBLTBUF& BITBLTBUF, const GSVector4i& r)
 {
+	ForgetFlatFill();
 	CopyRunDisarm();
 	PairRunDisarm();
 	if (!m_deferred_scratch_copies.empty() || !m_scratch_mip_cache.empty())
@@ -3127,6 +3428,7 @@ void GSRendererHW::InvalidateLocalMem(const GIFRegBITBLTBUF& BITBLTBUF, const GS
 
 void GSRendererHW::Move()
 {
+	ForgetFlatFill();
 	CopyRunDisarm();
 	PairRunDisarm();
 	MaterializeAllDeferredScratchCopies();
@@ -4474,6 +4776,7 @@ bool GSRendererHW::TryResolveDeferredScratchAlias(const GIFRegTEX0& TEX0, const 
 
 void GSRendererHW::Draw()
 {
+	TakeFlatFill();
 	m_draw_color_dispatch_accepted = false;
 	// A draw that returns before its targets are known leaves no row run behind it.
 	const bool row_run_open = m_row_run.open;
@@ -14025,6 +14328,7 @@ __ri void GSRendererHW::DrawPrims(GSTextureCache::Target* rt, GSTextureCache::Ta
 		m_conf.colclip_native_scale = rt->GetScale();
 	}
 
+	SetupBlenderCounterDraw(rt);
 	m_conf.road = DecideDrawRoad(m_conf, g_gs_device->Features());
 
 	// Completes the row opened at the top of Draw() with the backend view, which only
@@ -14035,10 +14339,11 @@ __ri void GSRendererHW::DrawPrims(GSTextureCache::Target* rt, GSTextureCache::Ta
 	{
 		m_draw_color_dispatch_accepted = rt && m_conf.rt == rt->m_texture && m_conf.colormask.wrgba != 0;
 		// A draw whose state came from the table hands the device that entry's cache with it.
-		if (m_draw_entry != GSDrawRows::StateTable::NONE)
+		if (m_draw_entry != GSDrawRows::StateTable::NONE && !m_conf.stencil_counter.on_blender)
 			g_gs_device->DrawRow(m_conf, m_states.Device(m_draw_entry));
 		else
 			g_gs_device->RenderHW(m_conf);
+		NoteFlatFill(rt);
 	}
 	else
 		m_last_rt = rt;

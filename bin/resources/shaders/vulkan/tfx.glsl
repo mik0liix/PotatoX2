@@ -756,6 +756,7 @@ float trunc_fma(float a, float b, float c) { return trunc(a * b + c); }
 #define PS_TEX_IS_DS 0
 #define PS_ALPHA_ONLY 0
 #define PS_PAL_FORMULA 0
+#define PS_COUNT_DOWN 0
 #endif
 #ifndef DEPTH_INPUT_INDEX
 #define DEPTH_INPUT_INDEX 0
@@ -2822,6 +2823,9 @@ void main()
 
 #else
 	ps_blend(C, alpha_blend);
+	#if PS_COUNT_DOWN
+		C.rgb = 256.0f - C.rgb;
+	#endif
 
 	#if PS_SHUFFLE
 		#if GS_SHUF16
