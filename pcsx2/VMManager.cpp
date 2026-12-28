@@ -3259,6 +3259,7 @@ void VMManager::ResetFrameLimiter()
 
 extern std::atomic<int> g_drop_level;
 float g_limiter_late = 0.0f;
+u32 g_limiter_lost = 0; // how often a delay was written off: the game lost speed
 void VMManager::Internal::Throttle(bool vsync_start)
 {
 	WAITMAP_SCOPE();
@@ -3311,6 +3312,7 @@ void VMManager::Internal::Throttle(bool vsync_start)
 	if (sDeltaTime >= s_limiter_ticks_per_frame * ((g_drop_level.load(std::memory_order_relaxed) >= 3 || PotatoMode::IsPacing()) ? 3 : 1))
 	{
 		// ... Fudge the next frame start over a bit. Prevents fast forward zoomies.
+		g_limiter_lost++;
 		s_limiter_frame_start += (sDeltaTime / s_limiter_ticks_per_frame) * s_limiter_ticks_per_frame;
 		return;
 	}
