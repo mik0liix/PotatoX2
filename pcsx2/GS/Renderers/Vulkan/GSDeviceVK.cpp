@@ -12336,17 +12336,32 @@ void GSDeviceVK::DoRenderHW(GSHWDrawConfig& config)
 	else if (config.stencil_counter.enable && config.stencil_counter.on_blender)
 	{
 		const u32 split = config.stencil_counter.minus_start;
+		// Each run's own vertices, from the renderer's copy of the indices: without them malisx2 reads every index back from
+		// write-combined memory.
+		const auto draw_run = [&](u32 offset, u32 count) {
+			if (m_cmd_set_index_range && !m_run_group_open && count > 0 && config.indices && m_index.count == config.nindices)
+			{
+				u16 lo = 0xffff, hi = 0;
+				for (const u16 *i = config.indices + offset, *const end = i + count; i != end; i++)
+				{
+					lo = std::min(lo, *i);
+					hi = std::max(hi, *i);
+				}
+				m_cmd_set_index_range(GetCurrentCommandBuffer(), m_index.start + offset, count, lo, hi);
+			}
+			Draw(config, offset, count);
+		};
 		if (BindDrawPipeline(pipe))
 		{
 			DeclareDrawFeedbackLoop(config, pipe);
-			Draw(config, 0, split);
+			draw_run(0, split);
 		}
 		pipe.bs.op = OP_REV_SUBTRACT;
 		pipe.ps.count_down = 1;
 		if (BindDrawPipeline(pipe))
 		{
 			DeclareDrawFeedbackLoop(config, pipe);
-			Draw(config, split, m_index.count - split);
+			draw_run(split, m_index.count - split);
 		}
 	}
 	else if (BindDrawPipeline(pipe))
