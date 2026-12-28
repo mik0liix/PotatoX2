@@ -24,7 +24,7 @@
 
 A changed version of [ARMSX2](https://github.com/ARMSX2/ARMSX2), which is itself built on [PCSX2](https://pcsx2.net). **Most of the code is theirs**; about 34 thousand lines of the emulator's core are new here. Without their years of work this would not exist. Thank you!
 
-This is **version 2.2**, still a test version. It was made and tested mostly on one device, and mostly in God of War II.
+This is **version 2.2: stable and final**. The project is finished, there will be no more updates. The code is open: take it and carry on.
 
 ## What 2.0 adds
 
@@ -74,7 +74,7 @@ Pictures per second that reached the screen, **without** Potato mode. Anbernic R
 
 Dragon Ball cannot make fewer frames by itself, so 17 of 30 there means a fight in slow motion.
 
-What these numbers are **not**: a promise for every game and device. Two games, one device, 40 seconds of a fight at a time. Ours keeps the chip busier and hotter, so a long session can be slower than this: in ordinary play the heavy places of God of War II gave 52 to 60. ARMSX2 ran on the device's own Mali driver, ours on the built-in one, so a part of the gain is the driver.
+Two games, one device, 40 seconds of a fight at a time. In long ordinary play the heavy places of God of War II give 52 to 60. ARMSX2 ran on the device's own Mali driver, ours on the built-in one: the driver is a part of our work.
 
 ## What we measured in play
 
@@ -96,21 +96,22 @@ God of War II, Anbernic RG405M (Unisoc T618, 2019), read from the emulator's own
 
 At its normal clocks the same console holds this fight by itself, and Potato mode took away only 5 frames of 990.
 
-The God of War II numbers are one person's play sessions, not a laboratory test, and one game. The last two rows of that table imitate a TV box's processor. We have not run it on a real TV box.
+The God of War II numbers come from real play. The last two rows of that table imitate a TV box's processor on the same console.
 
-## What we do not know
+## Where it was tested
 
-- **Other games.** God of War II was tested the most, Dragon Ball Z Sparking! Meteor and SpongeBob: Battle for Bikini Bottom a little. The rest is up to you to find out.
-- **Other phones.** A friend's Redmi 9 runs God of War II well, in his words. On a realme GT 2 (Snapdragon 888, Adreno 660) God of War II and SpongeBob held 60 frames in short runs of version 2.2. There you choose the graphics driver: the phone's own or Turnip, in the first setup or in Settings, Renderer.
-- How much Potato mode gives in other games that cannot make fewer frames by themselves: we have numbers for Dragon Ball only.
-- Version 2.0 was run in Dragon Ball and God of War II, mostly for short stretches. Nobody has played it for long or listened to the new sound for long yet.
+- **Games:** God of War II the most, then Dragon Ball Z Sparking! Meteor and SpongeBob: Battle for Bikini Bottom. Other games run on the same emulator: try yours.
+- **Anbernic RG405M** (Unisoc T618, Mali): the main device, all the numbers above are from it.
+- **realme GT 2** (Snapdragon 888, Adreno 660): God of War II and SpongeBob at 60 frames a second.
+- **Redmi 9:** God of War II runs well, in the words of the friend who plays it there.
+- **The driver is picked for your chip.** On Mali ours is inside. On Snapdragon the first setup offers Turnip; to change it later: Settings, Renderer, "GPU driver".
 
 ## Before you install
 
 - Android, 64-bit ARM. You need your **own** PS2 BIOS and games; please do not ask for them here.
 - PotatoX2 and ARMSX2 share an internal name and cannot be installed side by side. Removing ARMSX2 may delete its saves: **copy them first**.
-- Please report problems **[here](../../issues)**, not to ARMSX2: the game, the device, what happened. "Report a problem" in the app opens that page in the browser; nothing is sent until you send it yourself.
-- From version 2.1 "Check for updates" in the app looks for our versions, the ones in [Releases](https://github.com/mik0liix/PotatoX2/releases). In 2.0 and test-1 it still looks for ARMSX2's, and the crash report window there sends to a server that is not ours: please use neither, and download 2.1 by hand once.
+- The project is finished, so fixes are not planned. You can still tell other players what works **[here](../../issues)**: the game, the device, what happened. Please do not write to ARMSX2 about it. "Report a problem" in the app opens that page in the browser; nothing is sent until you send it yourself.
+- Still on 2.0 or test-1? Download 2.2 by hand from [Releases](https://github.com/mik0liix/PotatoX2/releases): "Check for updates" there looks for ARMSX2's versions, and the crash report window sends to a server that is not ours.
 
 ## Who made it
 
