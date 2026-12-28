@@ -17,6 +17,7 @@
 //   - both colours are whole 0..255 numbers in the shader (ps.half_int), so Ta -+ Tb clamped once is what the store of
 //     Ta and the blend unit's Cd -+ Tb leave;
 //   - B leaves alpha alone.
+// A depth floored in the shader (ps.zfloor, every GPU but Mali and Apple) is the same in A and B: they share that bit.
 // Two triangles of one draw at the same depth on the same pixel would blend B twice: a draw flat in depth with room
 // for an overlap is left alone.
 //
@@ -74,7 +75,7 @@ namespace
 			   !ps.dither && !ps.fbmask && !ps.quantize_color && !ps.substitute_alpha && !ps.colclip && !ps.colclip_hw &&
 			   !ps.no_color && !ps.pabe && !ps.scanmsk && ps.aa1 == GSShader::PS_AA1::NONE && !ps.fixed_one_a &&
 			   !ps.tcoffsethack && !ps.native_texel_grid && !ps.sprite_edge_clamp && !ps.sprite_ramp && !ps.zclamp &&
-			   !ps.zfloor && !ps.urban_chaos_hle && !ps.tales_of_abyss_hle && !ps.rta_correction && !ps.rta_source_correction &&
+			   !ps.urban_chaos_hle && !ps.tales_of_abyss_hle && !ps.rta_correction && !ps.rta_source_correction &&
 			   !ps.replacement_alpha_snap && !ps.stencil_counter && !ps.fba && ps.dst_fmt == 0 && !ps.HasColorROV() &&
 			   !ps.HasDepthROV() && !ps.IsFeedbackLoopRT() && !ps.IsFeedbackLoopDepth();
 	}
