@@ -24,7 +24,7 @@
 
 A changed version of [ARMSX2](https://github.com/ARMSX2/ARMSX2), which is itself built on [PCSX2](https://pcsx2.net). **Most of the code is theirs**; about 34 thousand lines of the emulator's core are new here. Without their years of work this would not exist. Thank you!
 
-This is **version 2.1**, still a test version. It was made and tested mostly on one device, and mostly in God of War II.
+This is **version 2.2**, still a test version. It was made and tested mostly on one device, and mostly in God of War II.
 
 ## What 2.0 adds
 
@@ -101,7 +101,7 @@ The God of War II numbers are one person's play sessions, not a laboratory test,
 ## What we do not know
 
 - **Other games.** God of War II was tested the most, Dragon Ball Z Sparking! Meteor and SpongeBob: Battle for Bikini Bottom a little. The rest is up to you to find out.
-- **Other phones.** A friend's Redmi 9 runs God of War II well, in his words. Phones with Adreno graphics have not been tried.
+- **Other phones.** A friend's Redmi 9 runs God of War II well, in his words. On a realme GT 2 (Snapdragon 888, Adreno 660) God of War II and SpongeBob held 60 frames in short runs of version 2.2. There you choose the graphics driver: the phone's own or Turnip, in the first setup or in Settings, Renderer.
 - How much Potato mode gives in other games that cannot make fewer frames by themselves: we have numbers for Dragon Ball only.
 - Version 2.0 was run in Dragon Ball and God of War II, mostly for short stretches. Nobody has played it for long or listened to the new sound for long yet.
 
