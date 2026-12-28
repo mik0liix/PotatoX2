@@ -317,6 +317,21 @@ public:
 		u16 pal;
 	};
 
+	/// What a palette does to an alpha index, where a draw that keeps alpha alone can compute it instead of reading the palette.
+	/// It must give the palette's alpha for all 256 indices. Kept in one list for good, so an id always means the same formula.
+	struct PaletteAlphaFormula
+	{
+		enum Kind : u32
+		{
+			None = 0,
+			Linear = 1, // floor(i * x + y)
+			OneOff = 2, // z for the index x, y for every other
+		};
+		u32 kind;
+		float x, y, z;
+	};
+	static const PaletteAlphaFormula& GetPaletteAlphaFormula(u8 id);
+
 	class Palette
 	{
 	private:
@@ -324,8 +339,11 @@ public:
 		GSTexture* m_tex_palette;
 		u16 m_pal;
 		std::pair<u8, u8> m_alpha_minmax;
+		u8 m_alpha_formula = 0;
 
 	public:
+		/// The id for GetPaletteAlphaFormula, 0 when no formula fits.
+		__fi u8 GetAlphaFormula() const { return m_alpha_formula; }
 		Palette(const u32* clut, u16 pal, bool need_gs_texture);
 		~Palette();
 

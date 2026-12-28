@@ -8867,6 +8867,7 @@ std::string GSDeviceVK::BuildTFXFragmentSource(const GSHWDrawConfig::PSSelector&
 	AddMacro(ss, "PS_TEX_IS_FB", sel.tex_is_fb);
 	AddMacro(ss, "PS_TEX_IS_DS", sel.tex_is_ds);
 	AddMacro(ss, "PS_ALPHA_ONLY", sel.alpha_only);
+	AddMacro(ss, "PS_PAL_FORMULA", sel.pal_formula);
 	AddMacro(ss, "PS_NO_COLOR", sel.no_color);
 	AddMacro(ss, "PS_NO_COLOR1", sel.no_color1);
 	AddMacro(ss, "PS_BLEND_FACTOR_IN_ALPHA", sel.blend_factor_in_alpha);
@@ -10354,6 +10355,8 @@ void GSDeviceVK::BeginClearRenderPass(VkRenderPass rp, const GSVector4i& rect, f
 static void SetAlphaOnly(GSDeviceVK::PipelineSelector& pipe)
 {
 	pipe.ps.alpha_only = pipe.cms.wrgba == 0x8 && !pipe.ps.HasColorROV() && !pipe.ps.no_color;
+	if (!pipe.ps.alpha_only)
+		pipe.ps.pal_formula = 0;
 }
 
 // Measurement (DEBUG_ARMSX2_PASSSTAT=1): who ends render passes, by caller address (addr2line on the binary).

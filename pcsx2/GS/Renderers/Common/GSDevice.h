@@ -910,6 +910,9 @@ struct alignas(16) GSHWDrawConfig
 				// Set by the Vulkan device, not the renderer: the pipeline's colour mask keeps alpha alone, so the shader
 				// need not work out a colour that is thrown away (tfx.glsl PS_ALPHA_ONLY).
 				u32 alpha_only : 1;
+				// The alpha of the palette by a formula instead of a read (GSTextureCache::PaletteAlphaFormula::Kind), its numbers
+				// in STRange. The renderer asks, the Vulkan device takes it back where the pipeline keeps more than alpha.
+				u32 pal_formula : 2;
 			};
 
 			struct

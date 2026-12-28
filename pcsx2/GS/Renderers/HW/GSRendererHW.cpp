@@ -11591,6 +11591,15 @@ __ri void GSRendererHW::EmulateTextureSampler(const GSTextureCache::Target* rt, 
 			m_conf.cb_ps.MinMax.w = static_cast<float>(m_cached_ctx.CLAMP.MAXV * 16);
 		}
 	}
+	// A palette whose alpha is a formula of the index: for a draw that keeps alpha alone the shader computes it, one read less.
+	if (tex->m_palette && tex->m_palette_obj && m_conf.ps.pal_fmt == 3 && m_conf.ps.half_int && !m_conf.ps.ltf &&
+		m_conf.ps.aem_fmt == 0 && !m_conf.ps.region_rect && !m_conf.ps.adjs && !m_conf.ps.adjt && !m_conf.ps.shuffle && !m_conf.ps.channel)
+	{
+		const GSTextureCache::PaletteAlphaFormula& f = GSTextureCache::GetPaletteAlphaFormula(tex->m_palette_obj->GetAlphaFormula());
+		m_conf.ps.pal_formula = f.kind;
+		if (f.kind)
+			m_conf.cb_ps.STRange = GSVector4(f.x, f.y, f.z, 0.0f);
+	}
 	// Measurement (DEBUG_ARMSX2_H16STAT=1): what the integer filter's pixels are (by the draw rectangle): triangles,
 	// 1:1 sprites on the grid / half a texel off / other offsets, scaled sprites (2:1 down, other).
 	if (m_conf.ps.ltf && m_conf.ps.half_int)
@@ -13205,6 +13214,7 @@ bool GSRendererHW::FillStateKeys(GSDrawRows::RegKey& r, GSDrawRows::VarKey& k, c
 		k.w[5] = b(tex->m_target, 32) | b(tex->m_target_direct, 33) | b(tex->m_palette != nullptr, 34) | b(tex->IsFromTarget(), 35) |
 		         b(tex->m_texture->IsDepthLike(), 36) | b(tex->m_from_hash_cache && tex->m_from_hash_cache->is_replacement, 37) |
 		         b(tex->m_from_target && tex->m_target_direct && tex->m_from_target->m_rt_alpha_scale, 38) |
+		         (static_cast<u64>(tex->m_palette_obj ? tex->m_palette_obj->GetAlphaFormula() : 0) << 54) |
 		         b(tex->m_32_bits_fmt, 39) | (static_cast<u64>(tex->m_TEX0.PSM) << 40) | (static_cast<u64>(tex->m_TEX0.TW) << 46) |
 		         (static_cast<u64>(tex->m_TEX0.TH) << 50);
 		k.w[4] |= fbits(tex->GetScale()) << 32;

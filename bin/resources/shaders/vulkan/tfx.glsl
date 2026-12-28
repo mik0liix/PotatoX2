@@ -755,6 +755,7 @@ float trunc_fma(float a, float b, float c) { return trunc(a * b + c); }
 #ifndef PS_TEX_IS_DS
 #define PS_TEX_IS_DS 0
 #define PS_ALPHA_ONLY 0
+#define PS_PAL_FORMULA 0
 #endif
 #ifndef DEPTH_INPUT_INDEX
 #define DEPTH_INPUT_INDEX 0
@@ -1672,7 +1673,22 @@ HCOL vec4 sample_color(vec2 st)
 	st += TC_OffsetHack.xy;
 	#endif
 
-#if HCOL_ON && PS_HALF_INT
+#if HCOL_ON && PS_HALF_INT && PS_PAL_FORMULA
+	// Only the alpha is kept and the palette's alpha is a formula of the index, checked for all 256 of them
+	// (GSTextureCache::PaletteAlphaFormula): no second read. Halves up to 511.5 are exact at 16 bits.
+	HCOL float i = U8_OF(sample_c(clamp_wrap_uv(st.xyxy).xy).a);
+	#if PS_RTA_SRC_CORRECTION
+	i = trunc_fma(i, 0.5029296875f, 0.5045f); // as in sample_4_index
+	#endif
+	HCOL float px = STRange.x;
+	HCOL float py = STRange.y;
+	#if PS_PAL_FORMULA == 1
+	return vec4(0.0f, 0.0f, 0.0f, floor(fma(i, px, py)));
+	#else
+	HCOL float pz = STRange.z;
+	return vec4(0.0f, 0.0f, 0.0f, i == px ? pz : py);
+	#endif
+#elif HCOL_ON && PS_HALF_INT
 	// Every texel is a whole 8-bit value (GSRendererHW HalfIntTexels): read at 16 bits and made the integer
 	// exactly (U8_OF4), and a bilinear draw is filtered here the way the GS does it, with 4-bit weights and an
 	// integer lerp. All at 16 bits, every step exact.
