@@ -24,9 +24,18 @@
 
 A changed version of [ARMSX2](https://github.com/ARMSX2/ARMSX2), which is itself built on [PCSX2](https://pcsx2.net). **Most of the code is theirs**; about 34 thousand lines of the emulator's core are new here. Without their years of work this would not exist. Thank you!
 
-This is a **first test version**. It was made and tested mostly on one device, and mostly in God of War II.
+This is **version 2.0**, still a test version. It was made and tested mostly on one device, and mostly in God of War II.
 
-## What is new
+## What 2.0 adds
+
+- **The game no longer waits for the sound.** A thread of its own works the sound out while the game goes on. Always on, in every game. On a console slowed down on purpose, a fight in Dragon Ball Z Sparking! Meteor ran about 5% faster, and in our check the sound itself was the same as before to the bit.
+- **Potato mode: the game does not prepare a frame nobody will see.** Until now a late frame was only not drawn, and the game prepared it all the same. Now it leaves out its own share of the work too. Only in Dragon Ball Z Sparking! Meteor (SLPS-25815) so far: which functions may be left out was found by hand. [Numbers below](#what-we-measured-in-play).
+- **Potato mode: an even step.** Where the game really loses speed, exactly every other frame is left out until it gets easier. Where it keeps up, almost nothing is touched.
+- **Fixed:** in games that turn the screen before they draw, Potato mode could hide the fresh frame and show the old one; in Dragon Ball the end of the subtitles went missing with it.
+
+It installs over the first version; saves and settings stay.
+
+## What is different from ARMSX2
 
 - **Less work for the same picture.** December 2026 went into speed: graphics, VU1, sound, the Mali driver.
 - **It arranges its own threads.** It measures the cores of the device and gives the best one to the heaviest thread; the graphics threads can live on the small cores.
@@ -49,7 +58,7 @@ If your game runs well already, leave it off.
 **It is not plain frame skipping:**
 
 - **The game itself makes fewer frames.** Many frame skippers let the frame be worked out and then throw it away. Here the game gets less time and makes fewer frames by itself, so that work is never done. God of War II can do this.
-- **If a game cannot, the mode still tries to help:** it leaves out the drawing of late frames. That saves the drawing, but not the game's own calculations, so it helps less.
+- **If a game cannot, the mode still tries to help:** it leaves out the drawing of late frames. That saves the drawing, but not the game's own calculations, so it helps less. In Dragon Ball Z Sparking! Meteor, from 2.0 on, the game leaves out its share as well.
 - **It decides as you play.** In easy places the frames come back.
 
 **Filler pictures**, a switch under Potato mode, smooth the movement of the camera between the game's own frames. They do not draw a moving sword or enemy anew. They work only in games that can make fewer frames by themselves, the mode checks that; in others they stay out of the way even when switched on.
@@ -58,7 +67,7 @@ If your game runs well already, leave it off.
 
 Pictures per second that reached the screen, **without** Potato mode. Anbernic RG405M at its normal clocks, the same saved fights, the same default settings, each run started from a cooled chip, 27 December 2026:
 
-| | ARMSX2 3.0.1, the version we started from | PotatoX2, the released version | |
+| | ARMSX2 3.0.1, the version we started from | PotatoX2, the first version (test-1) | |
 |---|---|---|---|
 | **God of War II**, the game's full rate is 60 | 19.0 / 18.1 / 18.2 = **18.4** | 59.9 / 59.8 / 59.9 = **59.9** | **3.2 times** |
 | **Dragon Ball Z Sparking! Meteor**, full rate 30 | 17.1 / 17.1 / 17.2 = **17.1** | 29.4 / 29.3 / 29.3 = **29.3** | **1.7 times** |
@@ -78,13 +87,23 @@ God of War II, Anbernic RG405M (Unisoc T618, 2019), read from the emulator's own
 | One big core and four small ones, clocks like an Amlogic S928X TV box | off | about 40 | about 40 |
 | the same place, the Colossus | on | **about 60** | about 31 |
 
-What these numbers are **not**: one person's play sessions, not a laboratory test; one game. The last two rows imitate a TV box's processor. We have not run it on a real TV box.
+**Dragon Ball Z Sparking! Meteor, version 2.0**, 28 December 2026, the same saved fight, the same slowed down console (1.2 and 0.6 GHz), one run each:
+
+| Potato mode | Speed of the game | Frames on the screen |
+|---|---|---|
+| off | about **70%** | all, but in slow motion |
+| on | **95–100%** | every other one, about 15 a second |
+
+At its normal clocks the same console holds this fight by itself, and Potato mode took away only 5 frames of 990.
+
+The God of War II numbers are one person's play sessions, not a laboratory test, and one game. The last two rows of that table imitate a TV box's processor. We have not run it on a real TV box.
 
 ## What we do not know
 
 - **Other games.** God of War II was tested the most, Dragon Ball Z Sparking! Meteor and SpongeBob: Battle for Bikini Bottom a little. The rest is up to you to find out.
 - **Other phones.** A friend's Redmi 9 runs God of War II well, in his words. Phones with Adreno graphics have not been tried.
-- How much Potato mode gives in games that cannot make fewer frames by themselves: we have no good numbers yet.
+- How much Potato mode gives in other games that cannot make fewer frames by themselves: we have numbers for Dragon Ball only.
+- Version 2.0 was run in Dragon Ball and God of War II, mostly for short stretches. Nobody has played it for long or listened to the new sound for long yet.
 
 ## Before you install
 
