@@ -43,8 +43,8 @@ namespace
 	u32 s_watch_us = 0;
 	// A sleeping worker is woken only when at least this many pieces wait untaken (debug.armsx2.g2hashwake /
 	// DEBUG_ARMSX2_G2HASHWAKE; 0 or 1 = at every publication, the old way). A wake is a futex system call on the GS
-	// back plus a context switch on a little core, dearer than hashing a few pages: small uploads (video in macroblock
-	// strips, small textures) stay on the plate and the GS back eats them in Finish, as it would without the plate.
+	// back plus a context switch on a little core, dearer than hashing a few pages: with fewer waiting the GS back eats
+	// them in Finish. (Uploads of fewer than 32 pages do not come here at all, see GSTextureCache::PlateUpload.)
 	// RG405M GoW2, 4 cool rounds: 32 no worse than waking at every publication (GS back 14.89 vs 14.94 ms).
 	u32 s_wake_min = 32;
 	const u8* s_vm = nullptr; // the local memory they are read from

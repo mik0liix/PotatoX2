@@ -213,6 +213,16 @@ void GSTextureCache::PlateUpload(GSLocalMemory& mem, const GSOffset& off, const 
 	if (!GSHashPlate::Active() || !s_block_hash_cache_enabled || !m_block_hash_cache || m_block_hash_cache->mem_id != mem.Id())
 		return;
 
+	// A small upload stays off the plate: too few pages to wake a worker for, and the plate takes every block of its
+	// pages, looked up or not (a palette, for one, is never hashed by a lookup). Its blocks keep their dirty bits, and the
+	// lookup hashes the ones it reads. This holds for a page still on the plate as well: the lookup finishes the plate
+	// first, then takes the marked blocks afresh.
+	constexpr u32 MIN_PAGES = 32;
+	u32 count = 0;
+	off.pageLooperForRect(r).loopPagesWithBreak([&count](u32) { return ++count < MIN_PAGES; });
+	if (count < MIN_PAGES)
+		return;
+
 	// The pages of the rectangle, with the blocks of each whose identities are not cached (any of the page's, not
 	// only the rectangle's: taking an identity of a block's bytes as they are is what the lookup would do), except
 	// held pages, whose bytes are not in local memory yet: their bits stay set for the lookup, which materialises
