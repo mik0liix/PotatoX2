@@ -1389,7 +1389,7 @@ u32 g_gifZcMask = GifZcRead();
 u32 Gif_P1RingBytes()
 {
 	const char* e = std::getenv("DEBUG_ARMSX2_P1RING");
-	u32 kb = e ? static_cast<u32>(std::strtoul(e, nullptr, 0)) : 256;
+	u32 kb = e ? static_cast<u32>(std::strtoul(e, nullptr, 0)) : 2048;
 #ifdef __ANDROID__
 	char v[PROP_VALUE_MAX] = {};
 	if (!e && __system_property_get("debug.armsx2.p1ring", v) > 0)

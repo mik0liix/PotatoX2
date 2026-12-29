@@ -646,8 +646,11 @@ struct Gif_Unit
 	{
 		gifPath[0].Init(GIF_PATH_1, _1mb * 9, _1mb + _1kb);
 		// Path 1 (VU1 XGKICK, copied by the VU thread, read by the GS thread) wraps within a smaller window, so the
-		// copy and the read hit cache instead of walking 8 MB: debug.armsx2.p1ring KB (default 256; 0: the whole buffer).
-		// GoW2: ~5.5 KB in flight on average, over 256 KB for ~0.2% of kicks (then the VU thread waits for the GS thread).
+		// copy and the read hit cache instead of walking 8 MB: debug.armsx2.p1ring KB (default 2048; 0: the whole buffer).
+		// It was 256 while the GS thread kept up (~5.5 KB in flight on average). Full, it lets the VU thread go on only when
+		// the GS thread has emptied it, which then waits for the VU thread at every packet. RG405M held to 1.2 GHz, 256 -> 2048:
+		// God of War II 38.5 -> 42.3 vps (4 pairs), Dragon Ball Z Sparking! Meteor 54.5 -> 58.9, SpongeBob 34.8 -> 36.3 (2 each);
+		// at full clocks the GS thread's vsync in God of War II 13.3 -> 11.2 ms.
 		if (const u32 ring = Gif_P1RingBytes(); ring && ring < gifPath[0].buffLimit)
 			gifPath[0].buffLimit = ring;
 		gifPath[1].Init(GIF_PATH_2, EePathBufferBytes(GetPhysicalMemory()), _1mb + _1kb);
