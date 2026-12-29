@@ -58,6 +58,17 @@ namespace
 	// A lag bound no test reaches, for tests that are about something else.
 	constexpr s32 kNeverBinds = 1 << 30;
 
+	// The EE's wait makes its slow checks (the stop predicate, the periodic wake) after every doze, or
+	// every kSpinCheckInterval turns when it spins (evoff 4, and hosts without WFE).
+	u64 SlowCheckInterval()
+	{
+#if defined(__aarch64__) && !defined(_MSC_VER)
+		if (!(g_evoff & 4))
+			return 1;
+#endif
+		return kSpinCheckInterval;
+	}
+
 	class Rng
 	{
 	public:
@@ -1315,6 +1326,43 @@ namespace
 		EXPECT_TRUE(found) << "the IOP must continue from the position it was resynchronised to";
 	}
 
+	// The EE dozes on the IOP's line while it waits (DozeOnIop). What the IOP posts then must end the doze at once: a post slept
+	// through is only seen at the next event of the CPU's event stream, tens of microseconds later.
+	TEST_F(IopThreadObject, APostEndsTheEesDozeInALagSpin)
+	{
+		constexpr u32 kSlices = 3000;
+		std::vector<u64> late;
+		late.reserve(kSlices);
+		Rng rng(7);
+		fake.in_slice_hook = [&](u64, u64) {
+			if (late.size() >= kSlices)
+				return;
+			// The post falls anywhere against the EE's look at the queue and its arming of the monitor.
+			for (u32 spin = rng.Below(3000); spin; spin--)
+				SpinHint();
+			const auto posted = Clock::now();
+			thread->CallOnEE([&] {
+				late.push_back(static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - posted).count()));
+			});
+		};
+		StopOnExit stop_on_exit(*thread);
+		Params params = BaseParams();
+		params.lag = 100;
+		ASSERT_TRUE(thread->Start(params));
+		u64 cycle = 0;
+		while (late.size() < kSlices)
+		{
+			cycle += 10000;
+			Publish(cycle);
+			ASSERT_TRUE(thread->CheckLag(cycle));
+		}
+		thread->Stop();
+		std::sort(late.begin(), late.end());
+		std::printf("[   LATE   ] ns: p50 %llu p99 %llu max %llu\n", static_cast<unsigned long long>(late[kSlices / 2]),
+			static_cast<unsigned long long>(late[kSlices * 99 / 100]), static_cast<unsigned long long>(late.back()));
+		EXPECT_LT(late[kSlices / 2], 20000u);
+	}
+
 	TEST_F(IopThreadObject, CallOnEEWhileTheEeIsInALagSpinCompletes)
 	{
 		bool first = true;
@@ -1527,7 +1575,7 @@ namespace
 		Publish(20000);
 		EXPECT_TRUE(thread->CheckLag(20000));
 		const Stats stats = thread->GetStats();
-		EXPECT_GE(stats.lag_spin_iterations, static_cast<u64>(kSpinCheckInterval)) << "only the wake every 1024 iterations was left to recover";
+		EXPECT_GE(stats.lag_spin_iterations, SlowCheckInterval()) << "only the periodic wake was left to recover";
 		EXPECT_GE(stats.wakes_sent, 1u);
 		EXPECT_EQ(stats.lag_spins, 1u);
 	}
@@ -2085,7 +2133,7 @@ namespace
 		}
 	}
 
-	TEST_F(IopThreadObject, TheLagSpinChecksTheStopPredicateEvery1024Iterations)
+	TEST_F(IopThreadObject, TheLagSpinChecksTheStopPredicateEverySlowCheck)
 	{
 		Latch gate;
 		bool first = true;
@@ -2106,7 +2154,7 @@ namespace
 		ASSERT_TRUE(WaitEe([&] { return fake.slices_started.load() == 1; }));
 		EXPECT_FALSE(thread->CheckLag(100000)) << "the predicate fired, so the lag spin gives up";
 		EXPECT_EQ(checks.load(), 3u);
-		EXPECT_EQ(thread->GetStats().lag_spin_iterations, 3u * kSpinCheckInterval);
+		EXPECT_EQ(thread->GetStats().lag_spin_iterations, 3u * SlowCheckInterval());
 		EXPECT_EQ(thread->GetStats().stop_checks, 3u);
 		gate.Open();
 	}

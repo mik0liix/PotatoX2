@@ -316,6 +316,18 @@ if(ARMSX2_BUILD_RECTESTS)
 		"${CMAKE_CURRENT_SOURCE_DIR}/rectests_android_stubs.cpp")
 	target_include_directories(gs_kick_tests PRIVATE "${ARMSX2_ROOT}/pcsx2" "${ARMSX2_GS_TESTS}/..")
 	target_link_libraries(gs_kick_tests PRIVATE PCSX2_FLAGS PCSX2 common android log shaderc)
+	# The IOP thread's suites: --target iop_thread_tests.
+	add_pcsx2_test(iop_thread_tests
+		"${ARMSX2_ROOT}/3rdparty/googletest/googletest/src/gtest_main.cc"
+		"${ARMSX2_ROOT}/tests/ctest/core/StubHost.cpp"
+		"${ARMSX2_ROOT}/tests/ctest/core/iop_thread_tests.cpp"
+		"${ARMSX2_ROOT}/tests/ctest/core/iop_thread_hold_tests.cpp"
+		"${ARMSX2_ROOT}/tests/ctest/core/iop_thread_queue_tests.cpp"
+		"${ARMSX2_ROOT}/tests/ctest/core/iop_thread_threaded_tests.cpp"
+		"${ARMSX2_ROOT}/tests/ctest/core/iop_thread_channels_tests.cpp"
+		"${CMAKE_CURRENT_SOURCE_DIR}/rectests_android_stubs.cpp")
+	target_include_directories(iop_thread_tests PRIVATE "${ARMSX2_ROOT}/pcsx2" "${ARMSX2_ROOT}/tests/ctest/core")
+	target_link_libraries(iop_thread_tests PRIVATE PCSX2_FLAGS PCSX2 common android log shaderc)
 	# The SPU2 mixer against its frozen copy: --target spu2_tests.
 	add_subdirectory("${ARMSX2_ROOT}/tests/ctest/core/spu2" "${CMAKE_BINARY_DIR}/spu2tests" EXCLUDE_FROM_ALL)
 	target_sources(spu2_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/rectests_android_stubs.cpp"

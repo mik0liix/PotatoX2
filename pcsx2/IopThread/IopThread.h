@@ -797,6 +797,7 @@ namespace IopThread
 			std::atomic<u64> pos_pub{0}; // iop_pos
 			std::atomic<bool> idle{false}; // no work: watching or sleeping (statistics and tests)
 			std::atomic<u32> held_gen{0};
+			std::atomic<u32> nudge{0}; // counts what the IOP posted for the EE: ends the EE's doze on this line
 			std::atomic<u64> done_seq{0}; // Lockstep: the last request finished
 		} m_iop;
 

@@ -25,6 +25,7 @@
 // debug.armsx2.evoff (environment DEBUG_ARMSX2_EVOFF in the headless runner): off bits of the cheaper
 // event test (2026-12-13). 1: LagRules::Bound answers from its last result while nothing it looks at
 // has changed. 2: ReplyMonitor::OnEventTest's plain case (not idle, same frame, no wake window) in short.
+// 4: the EE's waits for the IOP spin instead of dozing (DozeOnIop, IopThread.cpp).
 extern const u32 g_evoff;
 
 namespace IopThread

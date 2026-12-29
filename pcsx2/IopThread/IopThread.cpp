@@ -87,6 +87,69 @@ namespace IopThread
 			SpinHint();
 #endif
 		}
+
+		// The EE's waits for the IOP doze on the IOP's line (evoff 4 spins as before). The IOP stores to that line when
+		// it publishes its position, answers a hold, or posts something for the EE to do (`nudge`). `nudged` is the
+		// nudge read before the EE last looked at the queue: it is compared after the monitor is armed, so a post
+		// between that look and the WFE is never slept through.
+		template <class T>
+		__fi void DozeOnIop(const std::atomic<T>& word, T expected, const std::atomic<u32>& nudge, u32 nudged)
+		{
+#if defined(__aarch64__) && !defined(_MSC_VER)
+			if (!(g_evoff & 4)) [[likely]]
+			{
+				T seen;
+				u32 n;
+				if constexpr (sizeof(T) == 8)
+				{
+					__asm__ __volatile__(
+						"sevl\n"
+						"wfe\n"
+						"ldaxr %0, [%2]\n"
+						"ldar  %w1, [%4]\n"
+						"cmp   %0, %3\n"
+						"ccmp  %w1, %w5, #0, eq\n"
+						"b.ne  1f\n"
+						"wfe\n"
+						"1:\n"
+						: "=&r"(seen), "=&r"(n)
+						: "r"(&word), "r"(expected), "r"(&nudge), "r"(nudged)
+						: "cc", "memory");
+				}
+				else
+				{
+					static_assert(sizeof(T) == 4);
+					__asm__ __volatile__(
+						"sevl\n"
+						"wfe\n"
+						"ldaxr %w0, [%2]\n"
+						"ldar  %w1, [%4]\n"
+						"cmp   %w0, %w3\n"
+						"ccmp  %w1, %w5, #0, eq\n"
+						"b.ne  1f\n"
+						"wfe\n"
+						"1:\n"
+						: "=&r"(seen), "=&r"(n)
+						: "r"(&word), "r"(expected), "r"(&nudge), "r"(nudged)
+						: "cc", "memory");
+				}
+				(void)seen;
+				(void)n;
+				return;
+			}
+#endif
+			SpinHint();
+		}
+
+		// A doze ends on an event or the event stream, not every few cycles, so its slow checks come every time.
+		__fi bool SlowCheckDue(u64 iterations)
+		{
+#if defined(__aarch64__) && !defined(_MSC_VER)
+			if (!(g_evoff & 4)) [[likely]]
+				return true;
+#endif
+			return (iterations & (kSpinCheckInterval - 1)) == 0;
+		}
 	} // namespace
 
 	Thread::Thread() = default;
@@ -476,9 +539,10 @@ namespace IopThread
 	{
 		// The time of production is the IOP's now, not the time the item gets into the queue, which is later when the queue is full.
 		const u32 stamp = static_cast<u32>(IopNow());
-		if (m_i2e.TryPush(kind, arg, stamp)) [[likely]]
-			return true;
-		return WaitForI2ESpace(kind, arg, stamp);
+		const bool queued = m_i2e.TryPush(kind, arg, stamp) || WaitForI2ESpace(kind, arg, stamp);
+		// After the item, on the line the EE dozes on.
+		m_iop.nudge.fetch_add(1, std::memory_order_release);
+		return queued;
 	}
 
 	// The IOP waits for the EE here, which the deadlock argument in IopThread.h allows. The EE empties
@@ -669,8 +733,8 @@ namespace IopThread
 		u64 iterations = 0;
 		for (;;)
 		{
-			SpinHint();
 			iterations++;
+			const u32 nudged = m_iop.nudge.load(std::memory_order_acquire);
 			if (m_i2e.MayHaveItems())
 				DrainI2E();
 			const u64 pos = m_iop.pos_pub.load(std::memory_order_acquire);
@@ -680,12 +744,13 @@ namespace IopThread
 				reached = true;
 				break;
 			}
-			if ((iterations & (kSpinCheckInterval - 1)) == 0)
+			if (SlowCheckDue(iterations))
 			{
 				if (ShouldStop())
 					break;
 				WakeIfParked(WakeSite::SpinPeriodic);
 			}
+			DozeOnIop(m_iop.pos_pub, pos, m_iop.nudge, nudged);
 		}
 		m_ee.spinning.store(false, std::memory_order_relaxed);
 		const u64 stall_ns = static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - begin).count());
@@ -848,13 +913,11 @@ namespace IopThread
 				m_hold_sleeps.Add();
 				std::this_thread::sleep_for(kPollSleep);
 			}
-			else
-			{
-				SpinHint();
-			}
 			iterations++;
+			const u32 nudged = m_iop.nudge.load(std::memory_order_acquire);
 			// Pairs with the release store in TryHold(): the IOP's state is visible from here.
-			if (m_iop.held_gen.load(std::memory_order_acquire) == gen)
+			const u32 held = m_iop.held_gen.load(std::memory_order_acquire);
+			if (held == gen)
 				break;
 			if (m_i2e.MayHaveItems())
 				DrainI2E();
@@ -863,11 +926,16 @@ namespace IopThread
 				if (iterations % kSleepingWakeInterval == 0)
 					WakeIfParked(WakeSite::SpinPeriodic);
 			}
-			else if ((iterations & (kSpinCheckInterval - 1)) == 0)
+			else
 			{
-				WakeIfParked(WakeSite::SpinPeriodic);
-				if (may_sleep && std::chrono::steady_clock::now() - begin >= std::chrono::nanoseconds(SPIN_TIME_NS))
-					sleeping = true;
+				if (SlowCheckDue(iterations))
+				{
+					WakeIfParked(WakeSite::SpinPeriodic);
+					if (may_sleep && std::chrono::steady_clock::now() - begin >= std::chrono::nanoseconds(SPIN_TIME_NS))
+						sleeping = true;
+				}
+				if (!sleeping)
+					DozeOnIop(m_iop.held_gen, held, m_iop.nudge, nudged);
 			}
 		}
 		m_ee.spinning.store(false, std::memory_order_relaxed);
