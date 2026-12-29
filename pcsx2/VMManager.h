@@ -468,7 +468,7 @@ namespace VMManager
 
 		/// For a host that places the threads itself (pcsx2-gsrunner -gspin / -gsbackpin): the arbiter steps aside.
 		void DisablePrimeCorePlacement();
-		/// The thread that owns a fast core under the narrow-tier placement (IopThread::kPrime*), -1 before the first
+		/// The narrow-tier placement in force (NarrowPlacement in VMManager.cpp), -1 before the first
 		/// window, -2 when that placement is not in force. Android only; -2 elsewhere.
 		int GetNarrowTierOwner();
 

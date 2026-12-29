@@ -5419,7 +5419,7 @@ void VMManager::EnsureCPUInfoInitialized()
 static std::mutex s_gs_back_thread_mutex;
 static Threading::ThreadHandle s_gs_back_thread_handle;
 static u64 s_gs_back_thread_affinity = 0; // 0 = any processor
-static u64 s_gs_back_fast = 0; // the fast tier while the judge has the back stage there (UpdateNarrowTierLocked), else 0
+static u64 s_gs_back_judged = 0; // where the judge has the back stage (ApplyNarrowLocked); 0: on the little cores
 
 static void SetGSBackThreadAffinityLocked(u64 mask)
 {
@@ -5427,19 +5427,19 @@ static void SetGSBackThreadAffinityLocked(u64 mask)
 	// affinity mode (GSLittleStage.h), the big ones are for the EE, VU1 and GS threads.
 	std::unique_lock lock(s_gs_back_thread_mutex);
 	if (const u64 little = GSLittleStage::Mask())
-		mask = s_gs_back_fast ? s_gs_back_fast : little;
+		mask = s_gs_back_judged ? s_gs_back_judged : little;
 	s_gs_back_thread_affinity = mask;
 	if (s_gs_back_thread_handle)
 		s_gs_back_thread_handle.SetAffinity(mask);
 }
 
-static void SetGSBackFast(u64 fast)
+static void SetGSBackJudged(u64 mask)
 {
 	{
 		std::unique_lock lock(s_gs_back_thread_mutex);
-		if (s_gs_back_fast == fast)
+		if (s_gs_back_judged == mask)
 			return;
-		s_gs_back_fast = fast;
+		s_gs_back_judged = mask;
 	}
 	if (GSLittleStage::Mask() != 0)
 		SetGSBackThreadAffinityLocked(0); // (the mask is chosen there)
@@ -5637,33 +5637,39 @@ static struct
 	u64 all = 0;
 	u64 own = 0; // one fast core: the owner's alone in mode 1
 	int mode = 0;
-	int owner = -1;
-	bool both = false; // Potato mode: the EE and VU1 both keep to the fast tier, the judge rests
+	int cur = -1; // the placement in force (NarrowPlacement), -1 before the first
+	int parked = -1; // the one to go back to once both fast cores are there again
 	IopThread::PrimeArbiter arbiter;
-	// The result judge (UpdateNarrowTierLocked): a trial of two owners, A B B A, or a hold.
-	bool trial = false;
-	int cand[2] = {-1, -1};
+	std::string key; // the game, and "/p" in Potato mode, which leaves other work to the same threads
+	// The judge (UpdateNarrowTierLocked): a trial of `cand` against `base`, A B B A, within a round of them, or a hold.
+	bool trial = false, round = false;
+	bool decided = false; // this game's placement is known (kept from before, or a round has ended)
+	int base = -1, cand = -1, round_start = -1;
 	int slot = 0, in_slot = 0;
-	double sum[2] = {};
-	int count[2] = {};
-	int hold = 0, tries = 0, confirms = 0;
-	bool decided = false; // this game's owner is known (kept from before, or just decided)
-	std::string serial;
-	double evidence = 0.0, smooth = 0.0, gap = 0.0;
+	double vps[4] = {}, draws[4] = {}; // by the slot
+	u32 tried = 0; // in this round, a bit each
+	int losses = 0, spoilt = 0; // in a row
+	int hold = 0, confirms = 0;
+	double busy[4] = {}, smooth = 0.0; // each thread's percent of a core and the vps, smoothed
 } s_narrow;
 
-// The GS back stage on the fast tier beside the owner: judged apart from who the owner is (UpdateNarrowBackLocked).
-static struct
+// Whom the fast tier is kept for. A thread not named goes where the kernel puts it, but for the GS front and back stages,
+// which then keep to the little cores (NarrowFrontMode, GSLittleStage.h). The numbers are in place.txt and the perf file.
+enum NarrowPlacement : int
 {
-	std::string key; // the game, and "/p" in Potato mode, which leaves other work to the same threads
-	bool fast = false, first = false, trial = false;
-	int slot = 0, in_slot = 0, hold = 0, confirms = 0, tries = 0;
-	int owner = -1; // whom it was judged beside
-	double evidence = 0.0;
-	double sum[2] = {};
-	int count[2] = {};
-	double gap = 0.0;
-} s_narrow_back;
+	kNarrowEE = 0, // (these three are IopThread::PrimeContender's own)
+	kNarrowVU,
+	kNarrowFront,
+	kNarrowEEVU, // and the front let free
+	kNarrowEEBack,
+	kNarrowVUBack,
+	kNarrowVUBackFree, // VU1 kept, the back stage let free
+	kNarrowBoth, // Potato mode: the EE and VU1
+	kNarrowBothBack, // Potato mode: and the back stage
+	kNarrowPlacements
+};
+static const char* const s_narrow_names[kNarrowPlacements] = {"EE", "VU1", "GS front", "EE and VU1, GS front free", "EE and GS back",
+	"VU1 and GS back", "VU1, GS back free", "EE and VU1", "EE, VU1 and GS back"};
 
 static int NarrowTierMode()
 {
@@ -5697,7 +5703,7 @@ static void BeginNarrowTierLocked(u64 fast)
 // 0 it stays unpinned. Much of its time it spins on VU1's packets, and on a fast core that pushed the EE onto a slow
 // one. RG405M GoW2, 3 cold rounds each: 0 56.4 vps, 1 57.7, 2 57.6; EE 16.2 -> 14.6 ms a frame, windows below 55 vps
 // 34% -> 18%. (2026-12-04, before the lighter vertex kernel and the fast tier's owner, it lost: 42.3 against 43.8.)
-// A game where the front itself is the bottleneck makes it the owner instead (UpdateNarrowTierLocked).
+// A game where the front itself is the bottleneck has it let free or makes it the owner (NarrowNext).
 static int NarrowFrontMode()
 {
 	static const int mode = [] {
@@ -5708,154 +5714,188 @@ static int NarrowFrontMode()
 	return mode;
 }
 
-static void ApplyNarrowOwnerLocked(int owner)
+static void ApplyNarrowLocked(int p)
 {
-	const int front = (owner != IopThread::kPrimeGSFront && s_narrow.mode == 2) ? NarrowFrontMode() : 0;
-	const auto mask_for = [&](int who) -> u64 {
-		if (front != 0 && who == IopThread::kPrimeGSFront)
-			return s_narrow.all & ~s_narrow.fast;
-		if (front == 2 || (s_narrow.both && who != IopThread::kPrimeGSFront))
-			return s_narrow.fast;
+	const u64 fast = s_narrow.fast, all = s_narrow.all, slow = all & ~fast;
+	const int front = (s_narrow.mode == 2 && p != kNarrowFront && p != kNarrowEEVU) ? NarrowFrontMode() : 0;
+	const bool pair = p == kNarrowEEVU || p == kNarrowBoth || p == kNarrowBothBack || front == 2;
+	const auto mask_for = [&](bool kept) -> u64 {
 		if (s_narrow.mode == 1)
-			return who == owner ? s_narrow.own : (s_narrow.all & ~s_narrow.own);
-		return who == owner ? s_narrow.fast : 0;
+			return kept ? s_narrow.own : (all & ~s_narrow.own);
+		return kept ? fast : 0;
 	};
-	s_vm_thread_handle.SetAffinity(mask_for(IopThread::kPrimeEE));
+	s_vm_thread_handle.SetAffinity(mask_for(pair || p == kNarrowEE || p == kNarrowEEBack));
 	if (EmuConfig.Speedhacks.vuThread)
-		vu1Thread.GetThreadHandle().SetAffinity(mask_for(IopThread::kPrimeVU));
-	MTGS::GetThreadHandle().SetAffinity(mask_for(IopThread::kPrimeGSFront));
-	s_narrow.owner = owner;
-	static const char* const names[] = {"EE", "VU1", "GS front", "GS back"};
-	INFO_LOG("Narrow fast tier: {} owns 0x{:x}", s_narrow.both ? "EE and VU1" : owner >= 0 && owner < 4 ? names[owner] : "?",
-		s_narrow.mode == 1 ? s_narrow.own : s_narrow.fast);
+		vu1Thread.GetThreadHandle().SetAffinity(mask_for(pair || p == kNarrowVU || p == kNarrowVUBack || p == kNarrowVUBackFree));
+	MTGS::GetThreadHandle().SetAffinity(front != 0 ? slow : mask_for(p == kNarrowFront));
+	SetGSBackJudged((p == kNarrowEEBack || p == kNarrowVUBack || p == kNarrowBothBack) ? fast : p == kNarrowVUBackFree ? all : 0);
+	s_narrow.cur = p;
+	INFO_LOG("Narrow fast tier: 0x{:x} for {}", s_narrow.mode == 1 ? s_narrow.own : fast, s_narrow_names[p]);
 }
 
-// Who owns the fast tier is judged by the result, not by who looks busiest: on the RG405M in GoW2 the EE as owner cost
-// 9% against VU1 (51.0 against 56.1 vps) although the EE is as busy, and on a friend's G80 the EE is the busier one by
-// ten points. So the two likeliest owners take turns, A B B A (a scene getting heavier or the phone getting hotter
-// counts the same against both), each for a slot of kNarrowSlot windows of which the first kNarrowSettle are not
-// counted (a move costs a moment of cold caches).
+// Where the four heavy threads go is judged by the frames it gives, not by who looks busiest, and as whole placements: what
+// one thread gains may show only once another has moved too. RG405M held to 1.2 GHz, placements switched in the middle of
+// play, 6 slots each: God of War II, owner EE 40.1 vps, with the front let free 42.7, with VU1 kept to the fast tier as well
+// 44.3; SpongeBob, VU1 and the back stage on the fast tier 36.2, the back stage let free 39.1; Dragon Ball Z Sparking!
+// Meteor, the EE and the back stage 57.6, every neighbour of it less.
 //
-// A trial costs frames (half of it runs with the wrong owner), so it is not repeated by the clock. One clear answer
-// (kNarrowClear), or two that agree, or three in all decide; the decision is kept on this device for this game and a
-// later session starts with it, untried. It is a measurement of this device, not a table shipped with the app. Tried
-// again only when the bottleneck has moved: another heavy thread stays busier than the owner by kNarrowGap points
-// (with the right owner the gap was 5-10 points and never held above 20), and each time that only confirms the owner,
-// the next one waits twice as long. While the frames keep up with the game's own rate nothing is tried.
+// What to try next follows from who holds the frame up: the busiest thread that is not kept to the fast tier, and the
+// placements that would give it room (kNarrowNext). How busy a thread is only picks the candidate (on a slow core the same
+// work looks bigger); the frames decide. A trial takes turns, A B B A (a scene getting heavier or the phone getting hotter
+// counts the same against both), each for kNarrowSlot windows of which the first kNarrowSettle are not counted (a move costs
+// a moment of cold caches). It wins with kNarrowGain on average and with both of its halves; one that is much worse at once
+// is broken off, and one where the scene changed counts for nothing.
+//
+// A round goes on from the winner until two candidates in a row have lost or none is left. The answer is kept on this device
+// for this game, apart for Potato mode, and a later session starts with it, untried: a measurement of this device, not a
+// table shipped with the app. A new round follows only when a thread outside the fast tier stays busier than those in it by
+// kNarrowGap points, after a rest that each round without a change doubles. While the frames keep up with the game's own
+// rate nothing is tried.
 static constexpr int kNarrowSlot = 6; // windows of ~0.5 s
 static constexpr int kNarrowSettle = 2;
-static constexpr int kNarrowBetween = 20; // between the trials of one decision
-static constexpr int kNarrowRest = 240; // after a decision, doubled by each trial that confirms it
-static constexpr double kNarrowGain = 0.02;
-static constexpr double kNarrowClear = 0.08;
+static constexpr int kNarrowRest = 240; // after a round, doubled by each one that changes nothing
+static constexpr double kNarrowGain = 0.03;
+static constexpr double kNarrowHopeless = 0.10;
 static constexpr double kNarrowGap = 20.0;
-static const char* const s_narrow_names[] = {"EE", "VU1", "GS front", "GS back"};
+static constexpr double kNarrowBusy = 60.0; // below this a thread holds nothing up
+static constexpr double kNarrowScene = 0.20; // so different a number of draws is another scene
 
-static std::string NarrowOwnerFile()
+static bool NarrowKeepsVU(int p)
 {
-	return Path::Combine(EmuFolders::Cache, "autoplace/owner.txt");
+	return p == kNarrowVU || p == kNarrowEEVU || p == kNarrowVUBack || p == kNarrowVUBackFree || p == kNarrowBoth || p == kNarrowBothBack;
 }
 
-// Lines "<serial>\t<owner>".
-static int LoadNarrowOwner(const std::string& serial)
+static bool NarrowKeepsEE(int p)
 {
-	const std::optional<std::string> text = FileSystem::ReadFileToString(NarrowOwnerFile().c_str());
-	if (!text.has_value() || serial.empty())
-		return -1;
-	for (const std::string_view line : StringUtil::SplitString(*text, '\n', true))
+	return p == kNarrowEE || p == kNarrowEEVU || p == kNarrowEEBack || p == kNarrowBoth || p == kNarrowBothBack;
+}
+
+static bool NarrowKeepsBack(int p)
+{
+	return p == kNarrowEEBack || p == kNarrowVUBack || p == kNarrowBothBack;
+}
+
+static bool NarrowKeeps(int p, int who)
+{
+	switch (who)
 	{
-		if (line.size() == serial.size() + 2 && line.starts_with(serial) && line[serial.size()] == '\t')
+		case IopThread::kPrimeEE: return NarrowKeepsEE(p);
+		case IopThread::kPrimeVU: return NarrowKeepsVU(p);
+		case IopThread::kPrimeGSFront: return p == kNarrowFront;
+		default: return NarrowKeepsBack(p);
+	}
+}
+
+// Two threads kept to two cores: without both of those online it would be two threads on one.
+static bool NarrowNeedsTwo(int p)
+{
+	return p > kNarrowFront;
+}
+
+static bool NarrowPossible(int p, const IopThread::PrimeLoad& load, bool potato)
+{
+	if (p < 0 || p >= kNarrowPlacements || potato != (p == kNarrowBoth || p == kNarrowBothBack))
+		return false;
+	if (s_narrow.mode != 2 && NarrowNeedsTwo(p))
+		return false;
+	if (NarrowKeepsVU(p) && !load.present[IopThread::kPrimeVU])
+		return false;
+	const bool moves_back = NarrowKeepsBack(p) || p == kNarrowVUBackFree;
+	return !moves_back || (load.present[IopThread::kPrimeGSBack] && GSLittleStage::Mask() != 0);
+}
+
+// The next placement to try, by who holds the frame up; -1 none.
+static int NarrowNext(const IopThread::PrimeLoad& load, bool potato)
+{
+	const int cur = s_narrow.cur;
+	int order[4] = {0, 1, 2, 3};
+	std::sort(std::begin(order), std::end(order), [](int a, int b) { return s_narrow.busy[a] > s_narrow.busy[b]; });
+	// Outside a first round, and in Potato mode always, only where the bottleneck clearly sits outside the fast tier.
+	if (potato || (s_narrow.decided && !s_narrow.round))
+	{
+		double kept = 0.0;
+		for (int i = 0; i < 4; i++)
+			if (NarrowKeeps(cur, i))
+				kept = std::max(kept, s_narrow.busy[i]);
+		if (NarrowKeeps(cur, order[0]) || s_narrow.busy[order[0]] < kept + kNarrowGap)
 		{
-			const int owner = line.back() - '0';
-			return (owner >= 0 && owner < IopThread::kPrimeGSBack) ? owner : -1;
+			// The back stage beside the EE and VU1, and one of the two needs the core back.
+			const double others = std::max(s_narrow.busy[IopThread::kPrimeEE], s_narrow.busy[IopThread::kPrimeVU]);
+			return (cur == kNarrowBothBack && !(s_narrow.tried & (1u << kNarrowBoth)) &&
+					   others >= s_narrow.busy[IopThread::kPrimeGSBack] + kNarrowGap) ? static_cast<int>(kNarrowBoth) : -1;
 		}
+	}
+	const auto usable = [&](int p) { return p >= 0 && !(s_narrow.tried & (1u << p)) && NarrowPossible(p, load, potato); };
+	const bool by_vu = NarrowKeepsVU(cur) && !NarrowKeepsEE(cur);
+	for (const int who : order)
+	{
+		if (!load.present[who] || s_narrow.busy[who] < kNarrowBusy)
+			continue;
+		if (NarrowKeeps(cur, who))
+			continue;
+		int next[4] = {-1, -1, -1, -1};
+		const auto offer = [&](int a, int b, int c, int d) { next[0] = a; next[1] = b; next[2] = c; next[3] = d; };
+		if (potato)
+			offer(who == IopThread::kPrimeGSBack ? kNarrowBothBack : -1, -1, -1, -1);
+		else if (who == IopThread::kPrimeGSFront)
+			offer(kNarrowEEVU, kNarrowFront, -1, -1);
+		else if (who == IopThread::kPrimeGSBack && by_vu)
+			offer(kNarrowVUBack, kNarrowVUBackFree, kNarrowEEBack, -1);
+		else if (who == IopThread::kPrimeGSBack)
+			offer(kNarrowEEBack, kNarrowVUBack, kNarrowVUBackFree, -1);
+		else if (who == IopThread::kPrimeEE && cur == kNarrowVUBack)
+			offer(kNarrowVUBackFree, kNarrowEEBack, kNarrowEE, -1);
+		else if (who == IopThread::kPrimeEE && cur == kNarrowVUBackFree)
+			offer(kNarrowEEBack, kNarrowVUBack, kNarrowEEVU, -1);
+		else if (who == IopThread::kPrimeEE)
+			offer(kNarrowEE, kNarrowEEVU, -1, -1);
+		else if (cur == kNarrowEEBack)
+			offer(kNarrowVUBack, kNarrowVUBackFree, kNarrowVU, -1);
+		else
+			offer(kNarrowVU, kNarrowEEVU, -1, -1);
+		for (const int p : next)
+			if (usable(p))
+				return p;
 	}
 	return -1;
 }
 
-static void SaveNarrowOwner(const std::string& serial, int owner)
+static std::string NarrowFile(const char* name)
 {
-	if (serial.empty())
-		return;
+	return Path::Combine(EmuFolders::Cache, fmt::format("autoplace/{}", name));
+}
+
+// Lines "<key>\t<digit>"; -1 without one. place.txt holds the placements; owner.txt is what versions before it kept.
+static int LoadNarrowPlace(const char* name, const std::string& key)
+{
+	const std::optional<std::string> text = FileSystem::ReadFileToString(NarrowFile(name).c_str());
+	if (!text.has_value() || key.empty())
+		return -1;
+	for (const std::string_view line : StringUtil::SplitString(*text, '\n', true))
+	{
+		if (line.size() == key.size() + 2 && line.starts_with(key) && line[key.size()] == '\t')
+			return (line.back() >= '0' && line.back() <= '9') ? line.back() - '0' : -1;
+	}
+	return -1;
+}
+
+static void SaveNarrowPlace(const std::string& key, int p)
+{
 	std::string out;
-	if (const std::optional<std::string> text = FileSystem::ReadFileToString(NarrowOwnerFile().c_str()))
+	if (const std::optional<std::string> text = FileSystem::ReadFileToString(NarrowFile("place.txt").c_str()))
 	{
 		for (const std::string_view line : StringUtil::SplitString(*text, '\n', true))
 		{
-			if (!(line.starts_with(serial) && line.size() > serial.size() && line[serial.size()] == '\t'))
+			if (!(line.size() > key.size() && line.starts_with(key) && line[key.size()] == '\t'))
 				out.append(line).append("\n");
 		}
 	}
-	out += fmt::format("{}\t{}\n", serial, owner);
+	out += fmt::format("{}\t{}\n", key, p);
 	FileSystem::EnsureDirectoryExists(Path::Combine(EmuFolders::Cache, "autoplace").c_str(), true);
-	FileSystem::WriteStringToFile(NarrowOwnerFile().c_str(), out);
+	FileSystem::WriteStringToFile(NarrowFile("place.txt").c_str(), out);
 }
 
-// The busiest heavy thread that is not the owner, -1 if none does enough to matter.
-static int NarrowChallenger(const IopThread::PrimeLoad& heavy)
-{
-	int other = -1;
-	for (int i = 0; i < IopThread::kPrimeGSBack; i++)
-		if (heavy.present[i] && i != s_narrow.owner && (other < 0 || heavy.busy[i] > heavy.busy[other]))
-			other = i;
-	return (other >= 0 && heavy.busy[other] >= 25.0) ? other : -1;
-}
-
-static void StartNarrowTrialLocked(const IopThread::PrimeLoad& heavy)
-{
-	// The trials of one decision compare the same two threads.
-	if (s_narrow.tries == 0)
-	{
-		const int other = NarrowChallenger(heavy);
-		if (other < 0)
-			return;
-		s_narrow.cand[0] = s_narrow.owner;
-		s_narrow.cand[1] = other;
-		s_narrow.evidence = 0.0;
-	}
-	s_narrow.slot = 0;
-	s_narrow.in_slot = 0;
-	s_narrow.sum[0] = s_narrow.sum[1] = 0.0;
-	s_narrow.count[0] = s_narrow.count[1] = 0;
-	s_narrow.trial = true;
-	if (s_narrow.owner != s_narrow.cand[0])
-		ApplyNarrowOwnerLocked(s_narrow.cand[0]);
-}
-
-static void EndNarrowTrialLocked(const std::string& serial)
-{
-	s_narrow.trial = false;
-	const double a = s_narrow.sum[0] / std::max(s_narrow.count[0], 1);
-	const double b = s_narrow.sum[1] / std::max(s_narrow.count[1], 1);
-	const double d = a > 0.0 ? b / a - 1.0 : 0.0; // above 0: the challenger is faster
-	const bool agrees = s_narrow.tries > 0 && d * s_narrow.evidence > 0.0 && std::abs(d) >= kNarrowGain &&
-						std::abs(s_narrow.evidence) >= kNarrowGain * s_narrow.tries;
-	s_narrow.evidence += d;
-	s_narrow.tries++;
-	const bool decided = std::abs(d) >= kNarrowClear || agrees || s_narrow.tries >= 3;
-	const double mean = std::abs(d) >= kNarrowClear ? d : s_narrow.evidence / s_narrow.tries;
-	const int leader = s_narrow.cand[mean > kNarrowGain ? 1 : 0];
-	INFO_LOG("Narrow fast tier trial {}: {} {:.2f} vps, {} {:.2f} vps -> {}{}", s_narrow.tries,
-		s_narrow_names[s_narrow.cand[0]], a, s_narrow_names[s_narrow.cand[1]], b, s_narrow_names[leader],
-		decided ? ", decided" : "");
-	if (leader != s_narrow.owner)
-		ApplyNarrowOwnerLocked(leader);
-	if (!decided)
-	{
-		s_narrow.hold = kNarrowBetween;
-		return;
-	}
-	const bool confirmed = s_narrow.decided && leader == s_narrow.cand[0];
-	s_narrow.confirms = confirmed ? std::min(s_narrow.confirms + 1, 4) : 0;
-	s_narrow.hold = kNarrowRest << s_narrow.confirms;
-	s_narrow.decided = true;
-	s_narrow.tries = 0;
-	s_narrow.gap = 0.0;
-	if (!confirmed)
-		SaveNarrowOwner(serial, leader);
-}
-
-// Whether both threads still have a fast core each: a phone may switch cores off while the game runs (heat, battery).
+// Whether both fast cores are there: a phone may switch cores off while the game runs (heat, battery).
 // debug.armsx2.online: a hex mask in place of the kernel's list, to try that without switching one off.
 static bool TwoFastCoresOnline()
 {
@@ -5883,300 +5923,235 @@ static bool TwoFastCoresOnline()
 	return std::popcount(s_narrow.fast & online) >= 2;
 }
 
-static void ApplyNarrowBackLocked(bool fast)
+static void EndNarrowRoundLocked()
 {
-	s_narrow_back.fast = fast;
-	SetGSBackFast(fast ? s_narrow.fast : 0);
+	const bool same = s_narrow.decided && s_narrow.cur == s_narrow.round_start;
+	s_narrow.confirms = same ? std::min(s_narrow.confirms + 1, 4) : 0;
+	s_narrow.hold = kNarrowRest << s_narrow.confirms;
+	s_narrow.decided = true;
+	s_narrow.round = false;
+	s_narrow.tried = 0;
+	if (!same)
+	{
+		INFO_LOG("Narrow fast tier: {} kept for {}", s_narrow_names[s_narrow.cur], s_narrow.key);
+		SaveNarrowPlace(s_narrow.key, s_narrow.cur);
+	}
 }
 
-static std::string NarrowBackFile()
+static void EndNarrowTrialLocked(bool wins, const char* why, double a, double b)
 {
-	return Path::Combine(EmuFolders::Cache, "autoplace/back.txt");
+	s_narrow.trial = false;
+	INFO_LOG("Narrow fast tier trial: {} {:.2f} vps, {} {:.2f} vps: {}", s_narrow_names[s_narrow.base], a,
+		s_narrow_names[s_narrow.cand], b, why);
+	const int to = wins ? s_narrow.cand : s_narrow.base;
+	if (to != s_narrow.cur)
+		ApplyNarrowLocked(to);
+	if (wins)
+		SaveNarrowPlace(s_narrow.key, to); // at once: with it the game may keep up, and then the round has no more to do
+	std::fill(std::begin(s_narrow.busy), std::end(s_narrow.busy), 0.0); // known anew for the placement that is in force now
+	s_narrow.hold = 8;
 }
 
-// Lines "<key>\t<0 little, 1 fast>"; -1 not judged on this device yet.
-static int LoadNarrowBack(const std::string& key)
+static void UpdateNarrowTrialLocked(const IopThread::PrimeLoad& load, bool potato)
 {
-	const std::optional<std::string> text = FileSystem::ReadFileToString(NarrowBackFile().c_str());
-	if (!text.has_value())
-		return -1;
-	for (const std::string_view line : StringUtil::SplitString(*text, '\n', true))
+	auto& s = s_narrow;
+	if (s.in_slot >= kNarrowSettle)
 	{
-		if (line.size() == key.size() + 2 && line.starts_with(key) && line[key.size()] == '\t')
-			return line.back() == '1' ? 1 : line.back() == '0' ? 0 : -1;
+		s.vps[s.slot] += load.vps / (kNarrowSlot - kNarrowSettle);
+		s.draws[s.slot] += load.draws / (kNarrowSlot - kNarrowSettle);
 	}
-	return -1;
-}
+	if (++s.in_slot < kNarrowSlot)
+		return;
+	s.in_slot = 0;
 
-static void SaveNarrowBack(const std::string& key, bool fast)
-{
-	std::string out;
-	if (const std::optional<std::string> text = FileSystem::ReadFileToString(NarrowBackFile().c_str()))
+	if (s.slot == 0 && s.vps[0] >= load.target_vps * 0.98)
 	{
-		for (const std::string_view line : StringUtil::SplitString(*text, '\n', true))
-		{
-			if (!(line.size() > key.size() && line.starts_with(key) && line[key.size()] == '\t'))
-				out.append(line).append("\n");
-		}
+		s.trial = false; // it keeps up as it is: nothing to win here
+		s.hold = kNarrowSlot;
+		return;
 	}
-	out += fmt::format("{}\t{}\n", key, fast ? 1 : 0);
-	FileSystem::EnsureDirectoryExists(Path::Combine(EmuFolders::Cache, "autoplace").c_str(), true);
-	FileSystem::WriteStringToFile(NarrowBackFile().c_str(), out);
-}
-
-// The GS back stage lives on the little cores (GSLittleStage.h): with the EE and VU1 busy there is no room for it on two fast
-// ones. But a game may leave them half idle while the back stage alone holds the frame up. RG405M held to 1.2 GHz, moved in
-// the middle of a fight, 4 pairs each: Dragon Ball Z Sparking! Meteor 38.7 -> 54.4 vps (Potato mode 52.3 -> 58.9), God of
-// War II 40.6 -> 28.9. So where it is busier than both of them by kNarrowGap points and the game is late, it is tried there,
-// A B B A as the owners are, and the answer is kept on this device for this game. Once it is there and one of the two has
-// become the busier one, it is tried back, each time later. Returns whether a trial runs: the owners' judge waits meanwhile.
-static bool UpdateNarrowBackLocked(const IopThread::PrimeLoad& load, const std::string& serial, bool potato)
-{
-	auto& s = s_narrow_back;
-	const std::string key = potato ? serial + "/p" : serial;
-	if (serial.empty() || s_narrow.mode != 2 || GSLittleStage::Mask() == 0 || !load.present[IopThread::kPrimeGSBack] ||
-		!load.present[IopThread::kPrimeVU])
+	// Potato mode leaves out frames, more or fewer by the very speed that is judged, so there the draws tell nothing.
+	const auto moved = [&](int x, int y) {
+		return !potato && std::abs(s.draws[x] - s.draws[y]) > kNarrowScene * std::max(s.draws[x], s.draws[y]);
+	};
+	const bool other_scene = (s.slot == 1 && moved(0, 1)) || (s.slot == 2 && moved(1, 2)) || (s.slot == 3 && moved(2, 3));
+	if (other_scene)
 	{
-		if (!s.key.empty())
-		{
-			s = {};
-			ApplyNarrowBackLocked(false);
-		}
-		return false;
+		if (++s.spoilt >= 3)
+			s.tried |= 1u << s.cand; // a scene that never rests: not again in this round
+		EndNarrowTrialLocked(false, "another scene, not counted", s.vps[0], s.vps[1]);
+		return;
 	}
-	if (key != s.key)
+	if (s.slot == 1 && s.vps[1] < s.vps[0] * (1.0 - kNarrowHopeless))
 	{
-		s = {};
-		s.key = key;
-		s.owner = s_narrow.owner;
-		// Potato mode chooses its settings with the stage where it will run, or they would be coarser than the game needs: with
-		// no answer of its own yet, the normal mode's.
-		int kept = LoadNarrowBack(key);
-		s.hold = kept >= 0 ? kNarrowRest : 10;
-		if (kept < 0 && potato)
-			kept = LoadNarrowBack(serial);
-		ApplyNarrowBackLocked(kept == 1 && TwoFastCoresOnline());
-		if (kept >= 0)
-			INFO_LOG("Narrow fast tier: GS back {} was decided for {} before", kept ? "fast" : "little", key);
-		return false;
+		s.tried |= 1u << s.cand;
+		s.losses++;
+		EndNarrowTrialLocked(false, "much worse", s.vps[0], s.vps[1]);
+		return;
 	}
-	if ((s.fast || s.trial) && !TwoFastCoresOnline())
+	if (++s.slot < 4)
 	{
-		ApplyNarrowBackLocked(false); // the phone took a fast core away: nothing learnt about the game
-		s.trial = false;
-		s.hold = kNarrowRest;
-		return false;
+		const int p = (s.slot == 3) ? s.base : s.cand;
+		if (p != s.cur)
+			ApplyNarrowLocked(p);
+		return;
 	}
-
-	if (PotatoMode::IsSettingUp())
-	{
-		if (s.trial)
-			ApplyNarrowBackLocked(s.first); // its moments are measured with one placement
-		s.trial = false;
-		s.hold = std::max(s.hold, 10);
-		return false;
-	}
-	if (s.owner != s_narrow.owner && !s_narrow.trial)
-	{
-		s.owner = s_narrow.owner; // beside another owner the answer may be another
-		s.hold = std::min(s.hold, kNarrowBetween);
-		s.tries = s.confirms = 0;
-		s.evidence = 0.0;
-	}
-
-	const double full = load.target_vps * 0.98;
-	if (s.trial)
-	{
-		static constexpr int order[4] = {0, 1, 1, 0};
-		const int who = order[s.slot];
-		if (s.in_slot >= kNarrowSettle)
-		{
-			s.sum[who] += load.vps;
-			s.count[who]++;
-		}
-		if (++s.in_slot < kNarrowSlot)
-			return true;
-		s.in_slot = 0;
-		const double a = s.sum[0] / std::max(s.count[0], 1);
-		const double b = s.sum[1] / std::max(s.count[1], 1);
-		if (s.slot == 0 && a >= full)
-		{
-			s.trial = false; // it keeps up as it is: nothing to win here
-			s.hold = kNarrowSlot;
-			return false;
-		}
-		// Much worse at once (the fast cores were not free after all): the rest of the trial would only cost frames.
-		const bool hopeless = s.slot == 1 && b < a * 0.85;
-		if (!hopeless && ++s.slot < 4)
-		{
-			const bool fast = order[s.slot] ? !s.first : s.first;
-			if (fast != s.fast)
-				ApplyNarrowBackLocked(fast);
-			return true;
-		}
-		s.trial = false;
-		// One clear answer decides, or two that agree; two that do not leave it where it was.
-		const double d = a > 0.0 ? b / a - 1.0 : 0.0;
-		const bool agrees = s.tries > 0 && d * s.evidence > 0.0 && std::abs(d) >= kNarrowGain && std::abs(s.evidence) >= kNarrowGain;
-		const bool decided = std::abs(d) >= kNarrowClear || agrees || s.tries > 0;
-		const bool moves = d >= kNarrowClear || (agrees && d > 0.0);
-		s.evidence = d;
-		s.tries = decided ? 0 : s.tries + 1;
-		ApplyNarrowBackLocked(moves ? !s.first : s.first);
-		if (!decided)
-		{
-			INFO_LOG("Narrow fast tier: GS back {} {:.2f} vps, {} {:.2f} vps: once more", s.first ? "fast" : "little", a,
-				s.first ? "little" : "fast", b);
-			s.hold = kNarrowBetween;
-			return false;
-		}
-		s.confirms = moves ? 0 : std::min(s.confirms + 1, 4);
-		s.hold = kNarrowRest << s.confirms;
-		s.gap = 0.0;
-		INFO_LOG("Narrow fast tier: GS back {} {:.2f} vps, {} {:.2f} vps -> {}", s.first ? "fast" : "little", a,
-			s.first ? "little" : "fast", b, s.fast ? "fast" : "little");
-		SaveNarrowBack(key, s.fast);
-		return false;
-	}
-
-	const double back = load.busy[IopThread::kPrimeGSBack];
-	const double others = std::max(load.busy[IopThread::kPrimeEE], load.busy[IopThread::kPrimeVU]);
-	s.gap = s.gap * 0.8 + (s.fast ? others - back : back - others) * 0.2;
-	if (s.hold > 0)
-		s.hold--;
-	else if ((potato || s_narrow.decided || NarrowChallenger(load) < 0) && !s_narrow.trial && s.gap >= kNarrowGap &&
-			 load.target_vps > 0.0 && load.vps < full && TwoFastCoresOnline())
-	{
-		s.trial = true;
-		s.first = s.fast;
-		s.slot = s.in_slot = 0;
-		s.sum[0] = s.sum[1] = 0.0;
-		s.count[0] = s.count[1] = 0;
-		return true;
-	}
-	return false;
+	const double a = (s.vps[0] + s.vps[3]) * 0.5, b = (s.vps[1] + s.vps[2]) * 0.5;
+	const bool wins = b >= a * (1.0 + kNarrowGain) && s.vps[1] > s.vps[0] && s.vps[2] > s.vps[3];
+	s.tried |= 1u << s.cand;
+	s.spoilt = 0;
+	s.losses = wins ? 0 : s.losses + 1;
+	EndNarrowTrialLocked(wins, wins ? "faster" : "no faster", a, b);
 }
 
 static void UpdateNarrowTierLocked(const IopThread::PrimeLoad& load, const std::string& serial)
 {
-	// Only the EE, VU1 and GS front contend for the ownership; the GS back thread has a judge of its own.
-	IopThread::PrimeLoad heavy = load;
-	heavy.present[IopThread::kPrimeGSBack] = false;
-	// Potato mode places by force: VU1 has time to spare there (it skips the late frames), and either of the two costs the
-	// frame its time on a slow core. The judge neither tries nor records anything meanwhile: its trials would mix with
-	// the mode's own, and what it knows of the game is about the normal mode. RG405M held to 1.23 GHz, GoW2, 10 runs each:
-	// VU1 alone confined 16.95 ms, the EE alone 17.25, both 16.56 (+- 0.07), slowest quarter second 82 / 81 / 88% speed.
-	// Without two fast cores left there is nothing to force: the judge manages, as it does on a phone that never had them.
-	if (PotatoMode::IsOn() && s_narrow.mode == 2 && heavy.present[IopThread::kPrimeVU] && TwoFastCoresOnline())
-	{
-		if (!s_narrow.both)
-		{
-			s_narrow.both = true;
-			s_narrow.trial = false;
-			ApplyNarrowOwnerLocked(IopThread::kPrimeEE);
-		}
-		UpdateNarrowBackLocked(load, serial, true);
-		return;
-	}
-	if (s_narrow.both)
-	{
-		s_narrow.both = false;
-		s_vm_thread_handle.SetAffinity(0);
-		vu1Thread.GetThreadHandle().SetAffinity(0);
-		s_narrow.owner = -1; // starts over as for a new game, from what was decided before
-	}
-
-	// debug.armsx2.narrowowner: 0/1/2 a fixed owner (EE, VU1, GS front), b the busiest (the arbiter), for measuring.
+	auto& s = s_narrow;
+	// debug.armsx2.narrowowner: a digit, a fixed placement (NarrowPlacement), b the busiest owner (the arbiter), for measuring.
 	static const int fixed = [] {
 		char value[PROP_VALUE_MAX] = {};
 		if (__system_property_get("debug.armsx2.narrowowner", value) > 0)
-		{
-			if (value[0] >= '0' && value[0] <= '2')
-				return value[0] - '0';
-			if (value[0] == 'b')
-				return 3;
-		}
+			return (value[0] >= '0' && value[0] < '0' + kNarrowPlacements) ? value[0] - '0' : value[0] == 'b' ? 99 : -1;
 		return -1;
 	}();
+	// Only the EE, VU1 and GS front contend where nothing has been judged yet.
+	const auto busiest = [&] {
+		IopThread::PrimeLoad heavy = load;
+		heavy.present[IopThread::kPrimeGSBack] = false;
+		return IopThread::PrimeArbiterUpdate(s.arbiter, heavy);
+	};
 	if (fixed >= 0)
 	{
-		const int owner = (fixed < 3 && heavy.present[fixed]) ? fixed : IopThread::PrimeArbiterUpdate(s_narrow.arbiter, heavy);
-		if (owner >= 0 && owner != s_narrow.owner)
-			ApplyNarrowOwnerLocked(owner);
+		const int p = (fixed < kNarrowPlacements &&
+						  (NarrowPossible(fixed, load, false) || NarrowPossible(fixed, load, true))) ? fixed : busiest();
+		if (p >= 0 && p != s.cur)
+			ApplyNarrowLocked(p);
 		return;
 	}
 
-	if (s_narrow.owner < 0 || !heavy.present[s_narrow.owner] || serial != s_narrow.serial)
+	// Potato mode keeps the EE and VU1 both to the fast tier: VU1 has time to spare there (it skips the late frames), and
+	// either of the two costs the frame its time on a slow core. RG405M held to 1.23 GHz, GoW2, 10 runs each: VU1 alone
+	// confined 16.95 ms, the EE alone 17.25, both 16.56 (+- 0.07), slowest quarter second 82 / 81 / 88% speed. Only the back
+	// stage's place is judged there. Without two fast cores left it is judged as the normal mode is.
+	const bool may_pair = s.mode == 2 && load.present[IopThread::kPrimeVU];
+	const bool online = !may_pair || TwoFastCoresOnline();
+	const bool potato = may_pair && online && PotatoMode::IsOn();
+	const std::string key = potato ? serial + "/p" : serial;
+	if (key != s.key || s.cur < 0 || !NarrowPossible(s.parked >= 0 ? s.parked : s.cur, load, potato))
 	{
-		// A new game: what this device decided for it before, else the busiest until the first trial, which follows
-		// once the game has settled.
-		s_narrow.serial = serial;
-		const int kept = LoadNarrowOwner(serial);
-		s_narrow.decided = kept >= 0 && heavy.present[kept];
-		s_narrow.arbiter = {};
-		const int owner = s_narrow.decided ? kept : IopThread::PrimeArbiterUpdate(s_narrow.arbiter, heavy);
-		if (owner >= 0 && owner != s_narrow.owner)
-			ApplyNarrowOwnerLocked(owner);
-		if (s_narrow.decided)
-			INFO_LOG("Narrow fast tier: {} was decided for {} before", s_narrow_names[owner], serial);
-		s_narrow.hold = s_narrow.decided ? kNarrowRest : 10;
-		s_narrow.trial = false;
-		s_narrow.tries = s_narrow.confirms = 0;
-		s_narrow.gap = s_narrow.smooth = 0.0;
+		if (key != s.key || s.cur >= 0)
+			s.arbiter = {};
+		s.key = key;
+		s.trial = s.round = false;
+		s.tried = 0;
+		s.parked = -1;
+		s.losses = s.spoilt = s.confirms = 0;
+		s.smooth = 0.0;
+		std::fill(std::begin(s.busy), std::end(s.busy), 0.0);
+		int p = LoadNarrowPlace("place.txt", key);
+		s.decided = NarrowPossible(p, load, potato);
+		if (s.decided)
+		{
+			INFO_LOG("Narrow fast tier: {} was decided for {} before", s_narrow_names[p], key);
+		}
+		else if (potato)
+		{
+			// Potato mode chooses its settings with the stage where it will run, or they would be coarser than the game
+			// needs: with no answer of its own yet, the normal mode's.
+			const int normal = LoadNarrowPlace("place.txt", serial);
+			p = ((NarrowKeepsBack(normal) || normal == kNarrowVUBackFree) && NarrowPossible(kNarrowBothBack, load, true)) ?
+					kNarrowBothBack : kNarrowBoth;
+		}
+		else
+		{
+			p = LoadNarrowPlace("owner.txt", serial); // a place to start from
+			if (p > kNarrowFront || !NarrowPossible(p, load, false))
+				p = busiest();
+		}
+		s.hold = s.decided ? kNarrowRest : 10;
+		if (p >= 0 && p != s.cur)
+			ApplyNarrowLocked(p);
+		else if (p < 0)
+			s.cur = -1; // asked again at the next window
 		return;
 	}
 
-	if (UpdateNarrowBackLocked(load, serial, false))
+	if (s.parked >= 0)
+	{
+		if (online)
+		{
+			ApplyNarrowLocked(s.parked);
+			s.parked = -1;
+		}
 		return;
+	}
+	if (!online && (s.trial || NarrowNeedsTwo(s.cur)))
+	{
+		// The phone took a fast core away: one thread keeps the other, and nothing is learnt about the game.
+		s.parked = s.trial ? s.base : s.cur;
+		s.trial = false;
+		ApplyNarrowLocked(NarrowKeepsEE(s.parked) ? kNarrowEE : NarrowKeepsVU(s.parked) ? kNarrowVU : kNarrowFront);
+		return;
+	}
+	if (PotatoMode::IsSettingUp())
+	{
+		if (s.trial && s.cur != s.base)
+			ApplyNarrowLocked(s.base); // its moments are measured with one placement
+		s.trial = false;
+		s.hold = std::max(s.hold, 10);
+		return;
+	}
+	if (s.trial)
+	{
+		UpdateNarrowTrialLocked(load, potato);
+		return;
+	}
 
 	// Smoothed: single windows jump by several frames either way, and one window at the full rate must not count as the
 	// game keeping up.
-	s_narrow.smooth = s_narrow.smooth > 0.0 ? s_narrow.smooth * 0.8 + load.vps * 0.2 : load.vps;
-	const double full = load.target_vps * 0.98;
-	const bool keeping = load.target_vps > 0.0 && s_narrow.smooth >= full;
-	if (s_narrow.trial)
+	for (int i = 0; i < 4; i++)
 	{
-		static constexpr int order[4] = {0, 1, 1, 0};
-		const int who = order[s_narrow.slot];
-		if (s_narrow.in_slot >= kNarrowSettle)
-		{
-			s_narrow.sum[who] += load.vps;
-			s_narrow.count[who]++;
-		}
-		if (++s_narrow.in_slot < kNarrowSlot)
-			return;
-		s_narrow.in_slot = 0;
-		// The owner alone keeps up over a whole slot: there is nothing to win here. (The challenger keeping up is its win.)
-		if (s_narrow.slot == 0 && load.target_vps > 0.0 && s_narrow.sum[0] >= full * s_narrow.count[0])
-		{
-			s_narrow.trial = false;
-			s_narrow.hold = kNarrowSlot;
-			return;
-		}
-		if (++s_narrow.slot < 4)
-		{
-			const int next = s_narrow.cand[order[s_narrow.slot]];
-			if (next != s_narrow.owner && heavy.present[next])
-				ApplyNarrowOwnerLocked(next);
-			return;
-		}
-		EndNarrowTrialLocked(serial);
+		const double busy = load.present[i] ? load.busy[i] : 0.0;
+		s.busy[i] = s.busy[i] > 0.0 ? s.busy[i] * 0.8 + busy * 0.2 : busy;
+	}
+	s.smooth = s.smooth > 0.0 ? s.smooth * 0.8 + load.vps * 0.2 : load.vps;
+	if (s.hold > 0)
+	{
+		s.hold--;
 		return;
 	}
+	if (serial.empty() || load.target_vps <= 0.0 || s.smooth >= load.target_vps * 0.98 || load.vps <= 0.0)
+		return;
 
-	const int other = NarrowChallenger(heavy);
-	const double gap = other >= 0 ? heavy.busy[other] - heavy.busy[s_narrow.owner] : 0.0;
-	s_narrow.gap = s_narrow.gap * 0.9 + gap * 0.1;
-	if (s_narrow.hold > 0)
-		s_narrow.hold--;
-	else if (!keeping && (!s_narrow.decided || s_narrow.tries > 0 || s_narrow.gap >= kNarrowGap))
-		StartNarrowTrialLocked(heavy);
+	const int next = (s.losses >= (s.decided ? 1 : 2)) ? -1 : NarrowNext(load, potato);
+	if (next < 0 || (NarrowNeedsTwo(next) && !online))
+	{
+		if (s.round)
+		{
+			s.losses = 0;
+			EndNarrowRoundLocked();
+		}
+		return;
+	}
+	if (!s.round)
+	{
+		s.round = true;
+		s.round_start = s.cur;
+		s.tried = 1u << s.cur;
+		s.losses = s.spoilt = 0;
+	}
+	s.trial = true;
+	s.base = s.cur;
+	s.cand = next;
+	s.slot = s.in_slot = 0;
+	std::fill(std::begin(s.vps), std::end(s.vps), 0.0);
+	std::fill(std::begin(s.draws), std::end(s.draws), 0.0);
 }
 
 int VMManager::Internal::GetNarrowTierOwner()
 {
 	std::unique_lock lock(s_prime_mutex);
-	return !s_narrow.fast ? -2 : s_narrow.both ? 8 : s_narrow.owner; // 8: the EE and VU1 both
+	return !s_narrow.fast ? -2 : s_narrow.cur;
 }
 #else
 static void BeginNarrowTierLocked(u64) {}
@@ -6236,8 +6211,7 @@ void VMManager::SetEmuThreadAffinities()
 	s_prime_split = {};
 #if defined(__ANDROID__)
 	s_narrow = {}; // the narrow-tier placement, if any, is made again below
-	s_narrow_back = {};
-	SetGSBackFast(0);
+	SetGSBackJudged(0);
 #endif
 
 	// The IOP thread runs beside the EE, so it is one more busy thread that wants a processor of its own. In

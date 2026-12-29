@@ -415,7 +415,7 @@ static void PerfFileAppendWindow(const char* line)
 	s_perffile_pending += stamp;
 	s_perffile_pending += line;
 	{
-		char narrow[24]; // the narrow-tier placement: -2 not in force, else the owner (0 EE, 1 VU1, 2 GS front)
+		char narrow[24]; // the narrow-tier placement: -2 not in force, else NarrowPlacement (0 EE, 1 VU1, 2 GS front, ...)
 		std::snprintf(narrow, sizeof(narrow), " narrow=%d", VMManager::Internal::GetNarrowTierOwner());
 		s_perffile_pending += narrow;
 		// Render pass fusion this window: runs drawn fused / runs that fell back to their own order.
@@ -651,6 +651,7 @@ void PerformanceMetrics::Update(bool gs_register_write, bool fb_blit, bool is_sk
 		load.busy[IopThread::kPrimeGSBack] = s_gs_back_thread_usage;
 		load.vps = s_fps;
 		load.target_vps = GetVerticalFrequency();
+		load.draws = g_perfmon.Get(GSPerfMon::DrawCalls);
 		VMManager::Internal::UpdatePrimeCorePlacement(load);
 	}
 

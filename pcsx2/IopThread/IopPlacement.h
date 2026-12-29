@@ -159,6 +159,8 @@ namespace IopThread
 		/// The window's emulated vertical syncs per second and the game's own rate (0: not known); the narrow-tier
 		/// placement judges owners by them.
 		double vps = 0.0, target_vps = 0.0;
+		/// Draw calls a frame: a trial over two different scenes says nothing.
+		double draws = 0.0;
 	};
 
 	/// A challenger takes the prime core after being this far above the owner (percentage points) for this many

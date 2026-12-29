@@ -221,7 +221,7 @@ object ThreadMapWriter {
                     "max_mhz=${(readInt("/sys/devices/system/cpu/cpu$c/cpufreq/cpuinfo_max_freq") ?: 0) / 1000}")
             }
             // The planner's own view: its measured core speeds and the settings its trials chose.
-            for (f in listOf("coremap.txt", "trials.txt")) {
+            for (f in listOf("coremap.txt", "trials.txt", "place.txt")) {
                 val file = File(context.getExternalFilesDir(null), "cache/autoplace/$f")
                 runCatching { file.readLines() }.getOrNull()?.forEach { appendLine("# $f: $it") }
             }
