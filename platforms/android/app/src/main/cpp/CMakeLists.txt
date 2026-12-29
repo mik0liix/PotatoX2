@@ -312,6 +312,7 @@ if(ARMSX2_BUILD_RECTESTS)
 		"${ARMSX2_GS_TESTS}/gs_kick_kernel_tests.cpp"
 		"${ARMSX2_GS_TESTS}/gs_kick_decide_tests.cpp"
 		"${ARMSX2_GS_TESTS}/gs_kick_convert_tests.cpp"
+		"${ARMSX2_GS_TESTS}/gs_backqueue_tests.cpp"
 		"${CMAKE_CURRENT_SOURCE_DIR}/rectests_android_stubs.cpp")
 	target_include_directories(gs_kick_tests PRIVATE "${ARMSX2_ROOT}/pcsx2" "${ARMSX2_GS_TESTS}/..")
 	target_link_libraries(gs_kick_tests PRIVATE PCSX2_FLAGS PCSX2 common android log shaderc)

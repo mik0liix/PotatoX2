@@ -224,6 +224,13 @@ namespace
 	{
 		GSVertexKickKernel::DecideVector<n, keyed, every>(p, s, c, per, kb, a, o);
 	}
+	// The same pass handed its constants ready made, as GSState hands them over.
+	template <u32 n, bool keyed, bool every>
+	void ReadyThunk(const u8* p, size_t s, u32 c, u32 per, const DecideBounds& kb, u64* a, VectorDecided& o)
+	{
+		const GSVertexKickKernel::DecideReady ready = GSVertexKickKernel::MakeDecideReady<keyed>(kb);
+		GSVertexKickKernel::DecideVector<n, keyed, every>(p, s, c, per, ready, a, o);
+	}
 	template <u32 n, bool keyed, bool every>
 	void WideThunk(const u8* p, size_t s, u32 c, u32 per, const DecideBounds& kb, u64* a, VectorDecided& o)
 	{
@@ -234,6 +241,8 @@ namespace
 		&OldThunk<2, true, false>, &OldThunk<3, false, true>, nullptr, &OldThunk<3, true, true>, nullptr};
 	constexpr DecideFn kNew[8] = {&NewThunk<3, false, false>, &NewThunk<2, false, false>, &NewThunk<3, true, false>,
 		&NewThunk<2, true, false>, &NewThunk<3, false, true>, nullptr, &NewThunk<3, true, true>, nullptr};
+	constexpr DecideFn kReady[8] = {&ReadyThunk<3, false, false>, &ReadyThunk<2, false, false>, &ReadyThunk<3, true, false>,
+		&ReadyThunk<2, true, false>, &ReadyThunk<3, false, true>, nullptr, &ReadyThunk<3, true, true>, nullptr};
 	constexpr DecideFn kWide[8] = {&WideThunk<3, false, false>, &WideThunk<2, false, false>, &WideThunk<3, true, false>,
 		&WideThunk<2, true, false>, &WideThunk<3, false, true>, nullptr, &WideThunk<3, true, true>, nullptr};
 
@@ -320,9 +329,11 @@ namespace
 	{
 		const u32 cls = DecideClass(c.n, c.keyed, c.every);
 		const Result ref = RunDecide(kOld[cls], p, step, count, period, kb);
-		for (int which = 0; which < 2; which++)
+		static constexpr const char* names[3] = {"DecideVector, ", "DecideVectorWide, ", "DecideVector with ready constants, "};
+		const DecideFn fns[3] = {kNew[cls], kWide[cls], kReady[cls]};
+		for (int which = 0; which < 3; which++)
 		{
-			const Result got = RunDecide(which ? kWide[cls] : kNew[cls], p, step, count, period, kb);
+			const Result got = RunDecide(fns[which], p, step, count, period, kb);
 			if (ref.accept[0] == got.accept[0] && ref.accept[1] == got.accept[1] && ref.out.any == got.out.any &&
 				ref.out.minx == got.out.minx && ref.out.miny == got.out.miny && ref.out.maxx == got.out.maxx &&
 				ref.out.maxy == got.out.maxy)
@@ -330,7 +341,7 @@ namespace
 				continue;
 			}
 			return ::testing::AssertionFailure()
-				   << (which ? "DecideVectorWide, " : "DecideVector, ") << c.name << " count " << count << " step " << step
+				   << names[which] << c.name << " count " << count << " step " << step
 				   << " period " << period << " of (" << kb.ofx << "," << kb.ofy << ") ltrb (" << kb.l << "," << kb.t << ","
 				   << kb.r << "," << kb.b << ") bias (" << kb.bias_x << "," << kb.bias_y << ") step " << kb.step << std::hex
 				   << ": accept " << ref.accept[0] << ":" << ref.accept[1] << " against " << got.accept[0] << ":"

@@ -10,6 +10,8 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstddef>
+#include <cstring>
 #include <limits>
 #include <type_traits>
 
@@ -60,11 +62,16 @@ namespace GSVertexKickKernel
 	//
 	// The executed-path walker puts the break-even at 4.3 vertices on a triangle
 	// strip: the kernel arm costs 314 instructions a call plus 49.25 a vertex
-	// against the per-vertex batch's 111 plus 96. An M2 A/B at 0, 2, 4, 6 and 8
-	// on the four titles that reach this arm (sotc, spiderman3, stuntman,
-	// katamari) could not separate any two of them -- every threshold's three
-	// reps overlap every other's -- so the value is the arithmetic's, rounded up
-	// to cover the instantiations whose fixed cost is higher than the strip's.
+	// against the per-vertex batch's 111 plus 96. The value is that rounded up.
+	//
+	// Do not lower it on the strength of tags all of one size: with those a Cortex-A55
+	// is ahead with the kernel from four vertices. In games' dumps four harms streams
+	// of short tags: against six it costs the front thread 14 to 16% in Neo Contra, 3%
+	// in Kingdom Hearts and 1% in Dragon Ball, for nothing in God of War II and 1%
+	// gained in SpongeBob. Why the two disagree has not been looked into.
+	//
+	// The value GSState starts with; debug.armsx2.gskickmin / DEBUG_ARMSX2_GSKICKMIN
+	// sets another.
 	static constexpr u32 kMinKernelVertices = 6;
 
 	// At or below this many vertices a chunk is decided one vertex at a time: the
@@ -78,7 +85,34 @@ namespace GSVertexKickKernel
 	{
 		kOffStripRuns = 1, // a strip's drawn runs each take the general step and a conversion job of their own
 		kOffCheckLast = 2, // the textured fold mends Q and steps round NaNs at every vertex
+		kOffPairFold = 4,  // the textured fold takes position and colour a vertex at a time, X and Y included
+		// 8 is GSState's own: kKickOffEnvMarks
+		kOffReady = 16,    // GSState makes the invariants and the decision pass's constants anew for every chunk
+		kOffRingPair = 64, // the ring's two entries are made one after the other
+		kOffTagRepeat = 512, // GSState::Transfer's: a tag that repeats the last is taken apart again
 	};
+
+	// What the decision pass compares with: the class's scissor and offset.
+	struct DecideBounds
+	{
+		int ofx, ofy;     // XYOFFSET plus the band bias
+		int l, t, r, b;   // in the same biased space
+		int bias_x, bias_y;
+		u32 step;         // 1 << the grid's shift; unused where the class has no grid
+	};
+
+#ifdef ARCH_ARM64
+	// The same as DecideVector holds it in registers. It depends on the offset, the
+	// scissor and the grid alone, so GSState keeps it from chunk to chunk.
+	struct DecideReady
+	{
+		uint16x8_t near_edge, far_edge; // the scissor in raw space, X and Y in turn
+		uint16x8_t offset, offset_less_one;
+		uint16x8_t lowbits;             // step - 1, or the key's fifteen
+		DecideBounds kb;
+		bool wide;                      // does not fit sixteen bits: DecideVectorWide's
+	};
+#endif
 
 	// Batch invariants. Everything here is fixed for the whole of a kernel entry:
 	// only a flush, a buffer switch or a register write can change any of them,
@@ -122,6 +156,10 @@ namespace GSVertexKickKernel
 		// Read once per chunk, when the parse constants are built.
 		bool keep_gif_q;
 		u32 kick_off = 0; // KickOff bits
+#ifdef ARCH_ARM64
+		bool decide_ready = false; // `decide` was made from xyof, bounds and grid above
+		DecideReady decide;
+#endif
 	};
 
 	// The buffer cursor is NOT marshalled. Every field of it -- head, tail, next,
@@ -310,14 +348,6 @@ namespace GSVertexKickKernel
 	// an empty box (sprites) and reject themselves. The lanes past the end of the
 	// chunk repeat its last vertex and reject themselves the same way.
 	// ------------------------------------------------------------------------
-	struct DecideBounds
-	{
-		int ofx, ofy;     // XYOFFSET plus the band bias
-		int l, t, r, b;   // in the same biased space
-		int bias_x, bias_y;
-		u32 step;         // 1 << the grid's shift; unused where the class has no grid
-	};
-
 	struct VectorDecided
 	{
 		int minx, miny, maxx, maxy; // union of the accepted primitives' raw window boxes
@@ -347,6 +377,59 @@ namespace GSVertexKickKernel
 		}
 		k.step = 1u << band_shift;
 		return k;
+	}
+
+	template <bool keyed>
+	__forceinline_odr DecideReady MakeDecideReady(const DecideBounds& kb)
+	{
+		const auto both = [](u32 x, u32 y) __attribute__((always_inline))
+		{
+			return vreinterpretq_u16_u32(vdupq_n_u32(x | (y << 16)));
+		};
+		// The scissor in raw space; an edge below zero is the same test at zero.
+		const int el = std::max(kb.l + kb.ofx, 0);
+		const int et = std::max(kb.t + kb.ofy, 0);
+		const int er = std::max(kb.r + kb.ofx, 0);
+		const int eb = std::max(kb.b + kb.ofy, 0);
+		const u32 low = keyed ? 15u : (kb.step - 1);
+
+		DecideReady d;
+		d.near_edge = both(static_cast<u32>(el), static_cast<u32>(et));
+		d.far_edge = both(static_cast<u32>(er), static_cast<u32>(eb));
+		d.offset = both(static_cast<u32>(kb.ofx) & 0xFFFFu, static_cast<u32>(kb.ofy) & 0xFFFFu);
+		// ~(min - offset) is (offset - 1) - min modulo 2^16.
+		d.offset_less_one = vsubq_u16(d.offset, vdupq_n_u16(1));
+		d.lowbits = vdupq_n_u16(static_cast<u16>(low));
+		d.kb = kb;
+		d.wide = ((static_cast<u32>(el | et | er | eb) | low) >> 16) != 0;
+		return d;
+	}
+
+	// DecideVector takes either form: the bounds, to make its constants from, or the constants.
+	template <bool keyed>
+	__forceinline_odr DecideReady ReadyFor(const DecideBounds& kb)
+	{
+		return MakeDecideReady<keyed>(kb);
+	}
+	template <bool keyed>
+	__forceinline_odr const DecideReady& ReadyFor(const DecideReady& ready)
+	{
+		return ready;
+	}
+
+	// Whether two sets agree in all that GSState keeps from chunk to chunk.
+	inline bool SameReadyInvariants(const Invariants& a, const Invariants& b)
+	{
+		const auto same = [](const auto& x, const auto& y) { return std::memcmp(&x, &y, sizeof(x)) == 0; };
+		return same(a.xyof, b.xyof) && same(a.bounds, b.bounds) && same(a.grid.round_add, b.grid.round_add) &&
+			same(a.grid.round_mask, b.grid.round_mask) && same(a.grid.phase, b.grid.phase) && a.grid.shift == b.grid.shift &&
+			a.grid.sprite_shift == b.grid.sprite_shift && a.grid.band_bias_x == b.grid.band_bias_x &&
+			a.grid.band_bias_y == b.grid.band_bias_y && a.last_out == b.last_out &&
+			a.track_native_rect == b.track_native_rect && a.keep_gif_q == b.keep_gif_q &&
+			a.decide_ready == b.decide_ready && same(a.decide.near_edge, b.decide.near_edge) &&
+			same(a.decide.far_edge, b.decide.far_edge) && same(a.decide.offset, b.decide.offset) &&
+			same(a.decide.offset_less_one, b.decide.offset_less_one) && same(a.decide.lowbits, b.decide.lowbits) &&
+			same(a.decide.kb, b.decide.kb) && a.decide.wide == b.decide.wide;
 	}
 
 	alignas(16) inline constexpr u32 kDecideLaneMask[16][4] = {
@@ -436,32 +519,23 @@ namespace GSVertexKickKernel
 		}
 	}
 
-	template <u32 n, bool keyed, bool every>
+	template <u32 n, bool keyed, bool every, class Constants>
 	__noinline void DecideVector(const u8* RESTRICT pxyz, size_t step_bytes, u32 count, u32 period,
-		const DecideBounds& kb, u64* RESTRICT accept, VectorDecided& out)
+		const Constants& constants, u64* RESTRICT accept, VectorDecided& out)
 	{
-		// The scissor in raw space; an edge below zero is the same test at zero.
-		const int el = std::max(kb.l + kb.ofx, 0);
-		const int et = std::max(kb.t + kb.ofy, 0);
-		const int er = std::max(kb.r + kb.ofx, 0);
-		const int eb = std::max(kb.b + kb.ofy, 0);
-		const u32 low = keyed ? 15u : (kb.step - 1);
-		if (((static_cast<u32>(el | et | er | eb) | low) >> 16) != 0) [[unlikely]]
+		const DecideReady& ready = ReadyFor<keyed>(constants);
+		const DecideBounds& kb = ready.kb;
+		if (ready.wide) [[unlikely]]
 		{
 			DecideVectorWide<n, keyed, every>(pxyz, step_bytes, count, period, kb, accept, out);
 			return;
 		}
 
-		const auto both = [](u32 x, u32 y) __attribute__((always_inline))
-		{
-			return vreinterpretq_u16_u32(vdupq_n_u32(x | (y << 16)));
-		};
-		const uint16x8_t near_edge = both(static_cast<u32>(el), static_cast<u32>(et));
-		const uint16x8_t far_edge = both(static_cast<u32>(er), static_cast<u32>(eb));
-		const uint16x8_t offset = both(static_cast<u32>(kb.ofx) & 0xFFFFu, static_cast<u32>(kb.ofy) & 0xFFFFu);
-		// ~(min - offset) is (offset - 1) - min modulo 2^16.
-		const uint16x8_t offset_less_one = vsubq_u16(offset, vdupq_n_u16(1));
-		const uint16x8_t lowbits = vdupq_n_u16(static_cast<u16>(low)); // step - 1, or the key's fifteen
+		const uint16x8_t near_edge = ready.near_edge;
+		const uint16x8_t far_edge = ready.far_edge;
+		[[maybe_unused]] const uint16x8_t offset = ready.offset;
+		[[maybe_unused]] const uint16x8_t offset_less_one = ready.offset_less_one;
+		const uint16x8_t lowbits = ready.lowbits;
 		alignas(16) static constexpr u32 lane_bits[4] = {1, 2, 4, 8};
 		const uint32x4_t bits = vld1q_u32(lane_bits);
 		alignas(16) static constexpr u16 lane_bits8[8] = {1, 2, 4, 8, 16, 32, 64, 128};
@@ -624,6 +698,12 @@ namespace GSVertexKickKernel
 		const ConvertJob* jobs_end;
 		GSVertexKernels::FmmAcc* acc;   // triangle classes: read at entry, written at exit
 		const Invariants* inv;
+		// The caller folds X and Y of every vertex the jobs fold into acc->pmin and
+		// pmax itself, so a loop may leave those two lanes alone (one that folds
+		// them all the same changes nothing). Such a loop also leaves the S and T
+		// lanes of cmin and cmax as they were: nothing reads them (FmmFinish takes
+		// the colour lane alone).
+		bool xy_known = false;
 	};
 
 #ifdef ARCH_ARM64
@@ -793,6 +873,185 @@ namespace GSVertexKickKernel
 			m1 = v1;
 		}
 	};
+
+	// The textured Gouraud stretch, two vertices a turn, as if every Q were a
+	// positive number and no coordinate a NaN, and one check when it is done.
+	// FMIN hands a NaN on from any input, so one anywhere in the stretch is a
+	// NaN in the bound at the end; a Q of zero, the other value the parse would
+	// have mended, leaves a Q bound that is not above zero. Either way the
+	// bounds are put back and the stretch is taken again by the loop that looks
+	// at every vertex, over the same slots. True if the stretch is done.
+	//
+	// `by_two` (args.xy_known) folds what is left of the position and the colour
+	// two vertices at a time as well: Z and the fog word side by side out of the
+	// two m[1], and the colours out of the vector the divide's Q comes from.
+	template <GSVertexKernels::PackedLayout layout, bool clamp, bool by_two>
+	__forceinline_odr bool FoldStqRun(const ConvertParse<layout, clamp>& parse, const GIFPackedReg* RESTRICT rv, u32 stride,
+		GSVertex* RESTRICT out, u32 n, uint8x16_t pat_pos, uint32x4_t& pmin, uint32x4_t& pmax, uint32x4_t& tmin, uint32x4_t& tmax,
+		uint8x16_t& cmin, uint8x16_t& cmax)
+	{
+		const auto put = [](GSVertex* RESTRICT to, uint32x4_t m0, uint32x4_t m1) __attribute__((always_inline))
+		{
+			to->m[0] = vreinterpretq_s32_u32(m0);
+			to->m[1] = vreinterpretq_s32_u32(m1);
+		};
+		[[maybe_unused]] const auto fold_position = [&](uint32x4_t m1) __attribute__((always_inline))
+		{
+			const uint32x4_t pos = vreinterpretq_u32_u8(vqtbl1q_u8(vreinterpretq_u8_u32(m1), pat_pos));
+			pmin = vminq_u32(pmin, pos);
+			pmax = vmaxq_u32(pmax, pos);
+		};
+		[[maybe_unused]] const auto fold_colour = [&](uint32x4_t m0) __attribute__((always_inline))
+		{
+			cmin = vminq_u8(cmin, vreinterpretq_u8_u32(m0));
+			cmax = vmaxq_u8(cmax, vreinterpretq_u8_u32(m0));
+		};
+		const uint32x4_t pmin0 = pmin, pmax0 = pmax;
+		const uint8x16_t cmin0 = cmin, cmax0 = cmax;
+		const float32x4_t tmin_f = vreinterpretq_f32_u32(tmin), tmax_f = vreinterpretq_f32_u32(tmax);
+		float32x4_t stlo = vcombine_f32(vget_low_f32(tmin_f), vget_low_f32(tmin_f));
+		float32x4_t sthi = vcombine_f32(vget_low_f32(tmax_f), vget_low_f32(tmax_f));
+		float32x4_t qlo = vcombine_f32(vget_high_f32(tmin_f), vget_high_f32(tmin_f));
+		float32x4_t qhi = vcombine_f32(vget_high_f32(tmax_f), vget_high_f32(tmax_f));
+		// {Z, Z, fog word, fog word} and {colour, Q, colour, Q} of the two vertices.
+		[[maybe_unused]] uint32x4_t zflo = vzip2q_u32(pmin, pmin), zfhi = vzip2q_u32(pmax, pmax);
+		[[maybe_unused]] uint8x16_t cqlo = vdupq_n_u8(0xFF), cqhi = vdupq_n_u8(0);
+
+		const auto pair = [&](uint32x4_t a0, uint32x4_t b0) __attribute__((always_inline))
+		{
+			if constexpr (by_two)
+			{
+				// Seen through, the first of the two zips and the parse's lookups become one
+				// lookup in four registers, which costs an in-order core more than both.
+				a0 = Unfolded(a0);
+				b0 = Unfolded(b0);
+			}
+			const float32x4_t st = vreinterpretq_f32_u64(vzip1q_u64(vreinterpretq_u64_u32(a0), vreinterpretq_u64_u32(b0)));
+			const uint32x4_t cq = vreinterpretq_u32_u64(vzip2q_u64(vreinterpretq_u64_u32(a0), vreinterpretq_u64_u32(b0)));
+			const float32x4_t q = vreinterpretq_f32_u32(vtrn2q_u32(cq, cq));
+			const float32x4_t v = vdivq_f32(st, q);
+			stlo = vminq_f32(stlo, v);
+			sthi = vmaxq_f32(sthi, v);
+			qlo = vminq_f32(qlo, q);
+			qhi = vmaxq_f32(qhi, q);
+			if constexpr (by_two)
+			{
+				cqlo = vminq_u8(cqlo, vreinterpretq_u8_u32(cq));
+				cqhi = vmaxq_u8(cqhi, vreinterpretq_u8_u32(cq));
+			}
+		};
+		[[maybe_unused]] const auto pair_depth_fog = [&](uint32x4_t a1, uint32x4_t b1) __attribute__((always_inline))
+		{
+			const uint32x4_t zf = vtrn2q_u32(a1, b1);
+			zflo = vminq_u32(zflo, zf);
+			zfhi = vmaxq_u32(zfhi, zf);
+		};
+
+		for (; n >= 2; n -= 2, rv += 2 * stride, out += 2)
+		{
+			uint32x4_t a0, a1, b0, b1;
+			parse.template Parse<false>(rv, a0, a1);
+			parse.template Parse<false>(rv + stride, b0, b1);
+			put(out, a0, a1);
+			put(out + 1, b0, b1);
+			if constexpr (by_two)
+			{
+				pair_depth_fog(a1, b1);
+				pair(a0, b0);
+			}
+			else
+			{
+				fold_position(a1);
+				fold_position(b1);
+				pair(a0, b0);
+				fold_colour(a0);
+				fold_colour(b0);
+			}
+		}
+		if (n != 0)
+		{
+			uint32x4_t a0, a1;
+			parse.template Parse<false>(rv, a0, a1);
+			put(out, a0, a1);
+			if constexpr (by_two)
+			{
+				pair_depth_fog(a1, a1);
+				pair(a0, a0);
+			}
+			else
+			{
+				fold_position(a1);
+				pair(a0, a0);
+				fold_colour(a0);
+			}
+		}
+
+		const float32x2_t slo = vmin_f32(vget_low_f32(stlo), vget_high_f32(stlo));
+		const float32x2_t shi = vmax_f32(vget_low_f32(sthi), vget_high_f32(sthi));
+		const float32x2_t qmn = vmin_f32(vget_low_f32(qlo), vget_high_f32(qlo));
+		const float32x2_t qmx = vmax_f32(vget_low_f32(qhi), vget_high_f32(qhi));
+		const uint32x2_t good = vand_u32(vceq_f32(slo, slo), vcgtz_f32(qmn));
+		if (vget_lane_u64(vreinterpret_u64_u32(good), 0) != ~0ull) [[unlikely]]
+		{
+			pmin = pmin0;
+			pmax = pmax0;
+			cmin = cmin0;
+			cmax = cmax0;
+			return false;
+		}
+		tmin = vreinterpretq_u32_f32(vcombine_f32(slo, qmn));
+		tmax = vreinterpretq_u32_f32(vcombine_f32(shi, qmx));
+		if constexpr (by_two)
+		{
+			pmin = vcombine_u32(vget_low_u32(pmin), vpmin_u32(vget_low_u32(zflo), vget_high_u32(zflo)));
+			pmax = vcombine_u32(vget_low_u32(pmax), vpmax_u32(vget_low_u32(zfhi), vget_high_u32(zfhi)));
+			cmin = vminq_u8(cmin, vcombine_u8(vdup_n_u8(0xFF), vmin_u8(vget_low_u8(cqlo), vget_high_u8(cqlo))));
+			cmax = vmaxq_u8(cmax, vcombine_u8(vdup_n_u8(0), vmax_u8(vget_low_u8(cqhi), vget_high_u8(cqhi))));
+		}
+		return true;
+	}
+
+	// The indices of eight primitives of a strip, from its first vertex.
+	alignas(16) inline constexpr u16 kStripIndices[3][8] = {
+		{0, 1, 2, 1, 2, 3, 2, 3}, {4, 3, 4, 5, 4, 5, 6, 5}, {6, 7, 6, 7, 8, 7, 8, 9}};
+
+	// The two rings' entries for two consecutive vertices, `at` being the first's
+	// place: MakeCullMirrorEntry for both at once, X and Y side by side. Not for a
+	// class without a grid, whose bands are TrimKey.
+	__forceinline_odr void RingLastTwo(GSBackQueue::VertexBuff* RESTRICT vertex_buf, u32 at, const GIFPackedReg* RESTRICT rxyz,
+		u32 stride, const Invariants& inv, int band_shift)
+	{
+		using GSVertexKernels::CullMirrorEntry;
+		static_assert(sizeof(CullMirrorEntry) == 16 && offsetof(CullMirrorEntry, xyp) == 0 && offsetof(CullMirrorEntry, meta) == 8);
+		static_assert(GSVertexKernels::kCullMetaBandXMask == 0xFFFFFFFull && GSVertexKernels::kCullMetaBandYMask == (0xFFFFFFFull << 28));
+
+		const uint32x4_t raw = vcombine_u32(vld1_u32(&rxyz->U32[0]), vld1_u32(&rxyz[stride].U32[0]));
+		const int32x4_t window = vsubq_s32(vreinterpretq_s32_u32(vandq_u32(raw, vdupq_n_u32(0xFFFFu))), inv.xyof.v4s);
+		const int32x2_t bias = vld1_s32(&inv.grid.band_bias_x);
+		const int32x4_t band = vshlq_s32(vsubq_s32(window, vcombine_s32(bias, bias)), vdupq_n_s32(-band_shift));
+
+		static_assert(sizeof(inv.bounds) == 16);
+		const int32x4_t bounds = vld1q_s32(reinterpret_cast<const s32*>(&inv.bounds));
+		const int32x4_t near_edge = vcombine_s32(vget_low_s32(bounds), vget_low_s32(bounds));
+		const int32x4_t far_edge = vcombine_s32(vget_high_s32(bounds), vget_high_s32(bounds));
+		const int32x4_t c = (band_shift == 4) ? band : window;
+		alignas(16) static constexpr u32 k_near[4] = {1, 4, 1, 4};
+		alignas(16) static constexpr u32 k_far[4] = {2, 8, 2, 8};
+		const uint32x4_t outcode = vorrq_u32(vandq_u32(vcltq_s32(c, near_edge), vld1q_u32(k_near)),
+			vandq_u32(vcgeq_s32(c, far_edge), vld1q_u32(k_far)));
+
+		// {band X, band Y} a lane pair: X's 28 bits stay, Y's come down from 32 to 28.
+		const uint64x2_t b = vreinterpretq_u64_s32(band);
+		const uint64x2_t meta = vorrq_u64(vorrq_u64(vandq_u64(b, vdupq_n_u64(GSVertexKernels::kCullMetaBandXMask)),
+			vandq_u64(vshrq_n_u64(b, 4), vdupq_n_u64(GSVertexKernels::kCullMetaBandYMask))), vshlq_n_u64(vpaddlq_u32(outcode), 56));
+		const uint64x2_t xyp = vreinterpretq_u64_s32(window);
+
+		const u32 slot0 = at & 3, slot1 = (at + 1) & 3;
+		vertex_buf->xy[slot0] = GSVector4i(vreinterpretq_s32_u64(vdupq_laneq_u64(xyp, 0)));
+		vertex_buf->xy[slot1] = GSVector4i(vreinterpretq_s32_u64(vdupq_laneq_u64(xyp, 1)));
+		vst1q_u64(reinterpret_cast<u64*>(&vertex_buf->kick_ring[slot0]), vzip1q_u64(xyp, meta));
+		vst1q_u64(reinterpret_cast<u64*>(&vertex_buf->kick_ring[slot1]), vzip2q_u64(xyp, meta));
+	}
 #endif // ARCH_ARM64
 
 	// `triangle`: the class keeps fused vertex-trace bounds (strips and lists).
@@ -878,75 +1137,6 @@ namespace GSVertexKickKernel
 			cmax = vmaxq_u8(cmax, vreinterpretq_u8_u32(m0));
 		};
 
-		// The textured Gouraud stretch, two vertices a turn, as if every Q were a
-		// positive number and no coordinate a NaN, and one check when it is done.
-		// FMIN hands a NaN on from any input, so one anywhere in the stretch is a
-		// NaN in the bound at the end; a Q of zero, the other value the parse would
-		// have mended, leaves a Q bound that is not above zero. Either way the
-		// bounds are put back and the stretch is taken again by the loop that looks
-		// at every vertex, over the same slots. True if the stretch is done.
-		const auto fold_stq_run = [&](const GIFPackedReg* RESTRICT rv, GSVertex* RESTRICT out, u32 n) __attribute__((always_inline))
-		{
-			const uint32x4_t pmin0 = pmin, pmax0 = pmax;
-			const uint8x16_t cmin0 = cmin, cmax0 = cmax;
-			const float32x4_t tmin_f = vreinterpretq_f32_u32(tmin), tmax_f = vreinterpretq_f32_u32(tmax);
-			float32x4_t stlo = vcombine_f32(vget_low_f32(tmin_f), vget_low_f32(tmin_f));
-			float32x4_t sthi = vcombine_f32(vget_low_f32(tmax_f), vget_low_f32(tmax_f));
-			float32x4_t qlo = vcombine_f32(vget_high_f32(tmin_f), vget_high_f32(tmin_f));
-			float32x4_t qhi = vcombine_f32(vget_high_f32(tmax_f), vget_high_f32(tmax_f));
-
-			const auto pair = [&](uint32x4_t a0, uint32x4_t b0) __attribute__((always_inline))
-			{
-				const float32x4_t st = vreinterpretq_f32_u64(vzip1q_u64(vreinterpretq_u64_u32(a0), vreinterpretq_u64_u32(b0)));
-				const uint32x4_t cq = vreinterpretq_u32_u64(vzip2q_u64(vreinterpretq_u64_u32(a0), vreinterpretq_u64_u32(b0)));
-				const float32x4_t q = vreinterpretq_f32_u32(vtrn2q_u32(cq, cq));
-				const float32x4_t v = vdivq_f32(st, q);
-				stlo = vminq_f32(stlo, v);
-				sthi = vmaxq_f32(sthi, v);
-				qlo = vminq_f32(qlo, q);
-				qhi = vmaxq_f32(qhi, q);
-			};
-
-			for (; n >= 2; n -= 2, rv += 2 * stride, out += 2)
-			{
-				uint32x4_t a0, a1, b0, b1;
-				parse.template Parse<false>(rv, a0, a1);
-				parse.template Parse<false>(rv + stride, b0, b1);
-				put(out, a0, a1);
-				put(out + 1, b0, b1);
-				fold_position(a1);
-				fold_position(b1);
-				pair(a0, b0);
-				fold_colour(a0);
-				fold_colour(b0);
-			}
-			if (n != 0)
-			{
-				uint32x4_t a0, a1;
-				parse.template Parse<false>(rv, a0, a1);
-				put(out, a0, a1);
-				fold_position(a1);
-				pair(a0, a0);
-				fold_colour(a0);
-			}
-
-			const float32x2_t slo = vmin_f32(vget_low_f32(stlo), vget_high_f32(stlo));
-			const float32x2_t shi = vmax_f32(vget_low_f32(sthi), vget_high_f32(sthi));
-			const float32x2_t qmn = vmin_f32(vget_low_f32(qlo), vget_high_f32(qlo));
-			const float32x2_t qmx = vmax_f32(vget_low_f32(qhi), vget_high_f32(qhi));
-			const uint32x2_t good = vand_u32(vceq_f32(slo, slo), vcgtz_f32(qmn));
-			if (vget_lane_u64(vreinterpret_u64_u32(good), 0) != ~0ull) [[unlikely]]
-			{
-				pmin = pmin0;
-				pmax = pmax0;
-				cmin = cmin0;
-				cmax = cmax0;
-				return false;
-			}
-			tmin = vreinterpretq_u32_f32(vcombine_f32(slo, qmn));
-			tmax = vreinterpretq_u32_f32(vcombine_f32(shi, qmx));
-			return true;
-		};
 		[[maybe_unused]] const bool check_last = (inv.kick_off & kOffCheckLast) == 0;
 
 		uint32x4_t m0, m1;
@@ -1015,7 +1205,9 @@ namespace GSVertexKickKernel
 						rv += stride;
 					} while (++out != end);
 				}
-				else if (!check_last || !fold_stq_run(rv, out, n - only))
+				else if (!check_last || !(args.xy_known ?
+						FoldStqRun<layout, clamp, true>(parse, rv, stride, out, n - only, pat_pos, pmin, pmax, tmin, tmax, cmin, cmax) :
+						FoldStqRun<layout, clamp, false>(parse, rv, stride, out, n - only, pat_pos, pmin, pmax, tmin, tmax, cmin, cmax)))
 				{
 					do
 					{
@@ -1149,6 +1341,13 @@ namespace GSVertexKickKernel
 		u32 scalar_decided = 0;
 
 #ifdef ARCH_ARM64
+		// The raw X and Y bounds of the vertices of the chunk's drawn primitives, as
+		// far as those vertices are the chunk's own. The fused bounds take the same
+		// vertices: a primitive's are folded unless they were already, and what is
+		// folded belongs to some drawn primitive. So for a textured Gouraud draw the
+		// conversion leaves X and Y to this pass, which has them.
+		bool xy_known = false;
+		int rawx0 = 0xFFFF, rawy0 = 0xFFFF, rawx1 = 0, rawy1 = 0;
 		if (count <= kScalarDecideVertices)
 		{
 			// Too few vertices to pay for the four-wide pass's entry and exit.
@@ -1165,14 +1364,20 @@ namespace GSVertexKickKernel
 			else if constexpr (prim == GS_SPRITE)
 				period = pending ? 0x555u : 0xAAAu;
 
-			const DecideBounds kb = MakeDecideBounds(inv, band_shift);
 			const u8* const pxyz = reinterpret_cast<const u8*>(rxyz);
 			const size_t step_bytes = stride * sizeof(GIFPackedReg);
 			VectorDecided vd;
-			if (band_shift == 0)
-				DecideVector<n, true, strip>(pxyz, step_bytes, count, period, kb, accept, vd);
+			const auto decide = [&](const auto& constants) __attribute__((always_inline))
+			{
+				if (band_shift == 0)
+					DecideVector<n, true, strip>(pxyz, step_bytes, count, period, constants, accept, vd);
+				else
+					DecideVector<n, false, strip>(pxyz, step_bytes, count, period, constants, accept, vd);
+			};
+			if (inv.decide_ready) [[likely]]
+				decide(inv.decide);
 			else
-				DecideVector<n, false, strip>(pxyz, step_bytes, count, period, kb, accept, vd);
+				decide(MakeDecideBounds(inv, band_shift));
 			if (vd.any)
 			{
 				const GSVector4i bbox = GSVertexKernels::RoundCullRect<primclass>(
@@ -1185,6 +1390,36 @@ namespace GSVertexKickKernel
 			if (pending != 0)
 				DecideScalar<prim>(rxyz, stride, n - 1, pending, vertex_buf, inv, band_shift, accept, sd);
 			scalar_decided = sd.count;
+
+			if constexpr (primclass == GS_TRIANGLE_CLASS)
+			{
+				// TME and IIP without FST: the one loop that makes use of it.
+				if ((inv.shade & 7u) == 5u && (inv.kick_off & kOffPairFold) == 0)
+				{
+					xy_known = true;
+					if (vd.any)
+					{
+						// Window to raw: plus the offset DecideVector took off.
+						rawx0 = vd.minx + inv.xyof.I32[0];
+						rawy0 = vd.miny + inv.xyof.I32[1];
+						rawx1 = vd.maxx + inv.xyof.I32[0];
+						rawy1 = vd.maxy + inv.xyof.I32[1];
+					}
+					// A primitive begun before the chunk takes the chunk's vertices up to
+					// the one that completes it, the first or the second; the ones from
+					// before are folded whole out of the buffer, in pass two.
+					const u32 seam = static_cast<u32>(accept[0] & 3u);
+					for (u32 j = 0; (seam >> j) != 0; j++)
+					{
+						const int x = static_cast<int>(rxyz[j * stride].U32[0] & 0xFFFFu);
+						const int y = static_cast<int>(rxyz[j * stride].U32[1] & 0xFFFFu);
+						rawx0 = std::min(rawx0, x);
+						rawy0 = std::min(rawy0, y);
+						rawx1 = std::max(rawx1, x);
+						rawy1 = std::max(rawy1, y);
+					}
+				}
+			}
 		}
 #else
 		DecideScalar<prim>(rxyz, stride, count, pending, vertex_buf, inv, band_shift, accept, sd);
@@ -1430,11 +1665,9 @@ namespace GSVertexKickKernel
 			{
 				if (iip && (inv.kick_off & kOffStripRuns) == 0)
 				{
-					alignas(16) static constexpr u16 k_index[3][8] = {
-						{0, 1, 2, 1, 2, 3, 2, 3}, {4, 3, 4, 5, 4, 5, 6, 5}, {6, 7, 6, 7, 8, 7, 8, 9}};
-					const uint16x8_t pat0 = vld1q_u16(k_index[0]);
-					const uint16x8_t pat1 = vld1q_u16(k_index[1]);
-					const uint16x8_t pat2 = vld1q_u16(k_index[2]);
+					const uint16x8_t pat0 = vld1q_u16(kStripIndices[0]);
+					const uint16x8_t pat1 = vld1q_u16(kStripIndices[1]);
+					const uint16x8_t pat2 = vld1q_u16(kStripIndices[2]);
 					const u32 delta = base - done; // chunk vertex j goes to slot j + delta
 					u32 at = done;
 					for (;;)
@@ -1495,7 +1728,11 @@ namespace GSVertexKickKernel
 		// ---- pass three: conversion ---------------------------------------------
 		if (job != jobs)
 		{
+#ifdef ARCH_ARM64
+			const ConvertArgs args = {rin, vbuff, jobs, job, &acc, &inv, xy_known};
+#else
 			const ConvertArgs args = {rin, vbuff, jobs, job, &acc, &inv};
+#endif
 			if (inv.clamp_enabled)
 				ConvertJobs<layout, primclass == GS_TRIANGLE_CLASS, true>(args);
 			else
@@ -1505,7 +1742,14 @@ namespace GSVertexKickKernel
 		if constexpr (primclass == GS_TRIANGLE_CLASS)
 		{
 			if (fmm_dirty)
+			{
+				if (xy_known)
+				{
+					acc.pmin = acc.pmin.min_u32(GSVector4i(rawx0, rawy0, -1, -1));
+					acc.pmax = acc.pmax.max_u32(GSVector4i(rawx1, rawy1, 0, 0));
+				}
 				vertex_buf->fmm_acc = acc;
+			}
 		}
 #endif
 
@@ -1568,6 +1812,13 @@ namespace GSVertexKickKernel
 		// entries are the only ones any decision can read before they are written
 		// again; the per-vertex kick keeps four because a mask of three is cheaper
 		// than a modulus, not because the older two are read.
+#ifdef ARCH_ARM64
+		if (count >= 2 && band_shift != 0 && (inv.kick_off & kOffRingPair) == 0)
+		{
+			RingLastTwo(vertex_buf, xy_tail0 + count - 2, rxyz + (count - 2) * stride, stride, inv, band_shift);
+		}
+		else
+#endif
 		{
 			GSVector4i* RESTRICT xy_ring = vertex_buf->xy;
 			GSVertexKernels::CullMirrorEntry* RESTRICT kick_ring = vertex_buf->kick_ring;
@@ -1606,4 +1857,5 @@ namespace GSVertexKickKernel
 		*native_acc_out = native_acc_rect;
 		return acc_rect;
 	}
+
 } // namespace GSVertexKickKernel

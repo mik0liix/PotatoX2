@@ -409,6 +409,17 @@ protected:
 	GSVertexKernels::CullBounds m_cull_bounds_band = {};
 	GSVertexKernels::CullBounds m_cull_bounds_raw = {};
 
+	// What the packed kick kernel is given and keeps from chunk to chunk: [0] triangles, [1] sprites. Made from m_xyof,
+	// the bounds above and the cull grid, which UpdateScissor and SetCullGrid alone write: those two drop the class's bit
+	// in m_kick_ready when any of them moves. A bit set also says that the scissor is not empty and the offset fits its
+	// sixteen bits. PRIM's bits, m_v, the latched Q and the depth clamp are not kept: the kernel's caller reads them anew.
+	GSVertexKickKernel::Invariants m_kick_inv[2] = {};
+	u32 m_kick_ready = 0;
+	void MakeKickInvariants(GSVertexKickKernel::Invariants& inv, bool sprite);
+	template<u32 prim> bool KickInvariantsReady();
+	void CheckKickInvariants(bool sprite);
+	__fi bool KickScissorUsable() const { return !m_scissor_invalid && (m_xyof.U32[0] | m_xyof.U32[1]) <= 0xFFFFu; }
+
 	void RefreshKickMirror();
 
 	// One kick-mirror entry for a vertex of `primclass`. Which coordinate space
@@ -469,6 +480,7 @@ protected:
 	template<u32 prim, GSVertexKernels::PackedLayout layout> void KickPackedStagedRun(const GIFPackedReg* RESTRICT r, u32 count);
 	void SnapshotDrawEnvironment();
 	void SnapshotDrawEnvironmentForChunk();
+	void CheckEnvironmentMarks(GSBackQueue::DrawRecord& rec, u32 look_prev, u32 look_env);
 	template<u32 prim, GSVertexKernels::PackedLayout layout> void KickPackedOneLegacy(const GIFPackedReg* RESTRICT rv, u64 uvfog, GSLimit24BitDepth depth_clamp);
 	template<u32 prim> bool KickKernelApplies();
 	// Which (prim, layout) pairs stage 3c instantiates a fused handler for.
@@ -563,6 +575,8 @@ protected:
 	// suite can drive one register run through both arms and compare every byte
 	// the kick leaves behind.
 	static bool s_fused_kick_use_kernel;
+	// The fewest vertices of a tag the kernel is given (debug.armsx2.gskickmin); fewer go a vertex at a time.
+	static u32 s_min_kernel_vertices;
 	/// Garland 2, vertices: the off bits of the new fused layouts (DEBUG_ARMSX2_KICKOFF / debug.armsx2.kickoff).
 	static u32 KickOff();
 	/// Self-test (DEBUG_ARMSX2_VTXHASH=1): a hash of every draw's vertices and indices, one line a vsync, for
@@ -570,6 +584,10 @@ protected:
 	void NoteDrawHash();
 public:
 	void PrintDrawHash();
+	/// The parts of the kick switched off (GSVertexKickKernel::KickOff), for a test that is about one of them.
+	static u32 KickOffBits();
+	/// For a test or a bench that holds both settings in one run. The thread that kicks, between tags.
+	static void SetKickOffBits(u32 bits);
 protected:
 
 
@@ -745,6 +763,7 @@ public:
 	__fi void SetCullGrid(const GSVertexKernels::CullGrid& grid)
 	{
 		m_cull_grid = grid;
+		m_kick_ready = 0;
 		m_track_native_draw_rect = GSConfig.UserHacks_DrawBuffering && grid.shift != 4;
 	}
 	bool m_mipmap = false;
@@ -770,6 +789,8 @@ public:
 	u32 m_target_offset = 0;
 	u8 m_scanmask_used = 0;
 	u32 m_dirty_gs_regs = 0;
+	// Front side of the two-object split: what the next draw record has to compare (see FlushPrim).
+	GSEnvironmentMarks m_env_marks;
 	int m_backed_up_ctx = 0;
 	std::vector<GSUploadQueue> m_draw_transfers;
 	NoGapsType m_primitive_covers_without_gaps;

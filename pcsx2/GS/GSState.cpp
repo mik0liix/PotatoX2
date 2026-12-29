@@ -37,6 +37,13 @@
 #include <bit>
 #include <thread>
 
+#if defined(__clang__)
+#pragma clang diagnostic ignored "-Winvalid-offsetof" // the two macros below; see GSDrawingEnvironment.h
+#endif
+// The marks of one register's block (GSEnvironmentMarks): of the environment, and of its context `i`.
+#define GS_ENV_BLOCK(reg) GSEnvironmentMarks::Block(offsetof(GSDrawingEnvironment, reg))
+#define GS_CTX_BLOCK(i, reg) GSEnvironmentMarks::ContextBlock(i, offsetof(GSDrawingContext, reg))
+
 #if defined(__linux__)
 #include <sched.h>
 #include <sys/prctl.h>
@@ -550,6 +557,8 @@ void GSState::Reset(bool hardware_reset)
 	memcpy(&m_prev_env, &m_env, sizeof(m_prev_env));
 
 	ResetDrawBuffers();
+
+	m_env_marks.All();
 
 	m_perfmon_draw.Reset();
 	m_perfmon_frame.Reset();
@@ -1315,7 +1324,11 @@ void GSState::FlushBuffers(bool flush_base_only, bool use_flush_reason, GSFlushR
 
 		m_index = &m_index_buffers[0];
 		m_vertex = &m_vertex_buffers[0];
-		m_prev_env.SCANMSK = scanmsk;
+		if (m_prev_env.SCANMSK.U64 != scanmsk.U64)
+		{
+			m_prev_env.SCANMSK = scanmsk;
+			m_env_marks.Prev(GS_ENV_BLOCK(SCANMSK));
+		}
 		return;
 	}
 
@@ -1365,6 +1378,7 @@ void GSState::FlushBuffers(bool flush_base_only, bool use_flush_reason, GSFlushR
 			}
 			else if (restore_env)
 				memcpy(&m_env, &m_temp_env, sizeof(m_env));
+			m_env_marks.All();
 
 			if (use_flush_reason && (i == current_idx || flush_reason == VSYNC))
 				FlushDraw(flush_reason);
@@ -1384,6 +1398,7 @@ void GSState::FlushBuffers(bool flush_base_only, bool use_flush_reason, GSFlushR
 	std::memcpy(&m_prev_env.CTXT[1], &m_env_buffers[m_current_buffer_idx].m_env.CTXT[1], 96);
 	std::memcpy(&m_prev_env.CTXT[ctx].offset, &m_env_buffers[m_current_buffer_idx].m_env.CTXT[ctx].offset, sizeof(m_env_buffers[m_current_buffer_idx].m_env.CTXT[ctx].offset));
 	std::memcpy(&m_prev_env.CTXT[ctx].scissor, &m_env_buffers[m_current_buffer_idx].m_env.CTXT[ctx].scissor, sizeof(m_env_buffers[m_current_buffer_idx].m_env.CTXT[ctx].scissor));
+	m_env_marks.All();
 }
 
 void GSState::PushBuffer()
@@ -1579,6 +1594,7 @@ bool GSState::CanBufferNewDraw()
 				std::memcpy(&m_prev_env.CTXT[1], &m_env_buffers[i].m_env.CTXT[1], 96);
 				std::memcpy(&m_prev_env.CTXT[ctx].offset, &m_env_buffers[i].m_env.CTXT[ctx].offset, sizeof(m_env_buffers[i].m_env.CTXT[ctx].offset));
 				std::memcpy(&m_prev_env.CTXT[ctx].scissor, &m_env_buffers[i].m_env.CTXT[ctx].scissor, sizeof(m_env_buffers[i].m_env.CTXT[ctx].scissor));
+				m_env_marks.All();
 
 				UpdateContext();
 
@@ -2544,7 +2560,9 @@ void GSState::GIFPackedRegHandlerNOP(const GIFPackedReg* RESTRICT r)
 bool GSState::s_fused_kick_use_kernel = true;
 
 // GSVertexKickKernel::KickOff: debug.armsx2.gskickoff / DEBUG_ARMSX2_GSKICKOFF.
-static const u32 s_kick_off = [] {
+// GS front thread only: a batch copies it into its Invariants once, so a chunk is taken one way from end to end.
+static constexpr u32 kKickOffEnvMarks = 8; // a draw record compares every block of both environments
+static u32 s_kick_off = [] {
 	u32 off = 0;
 	if (const char* e = std::getenv("DEBUG_ARMSX2_GSKICKOFF"); e && *e)
 		off = static_cast<u32>(std::atoi(e));
@@ -2555,6 +2573,150 @@ static const u32 s_kick_off = [] {
 #endif
 	return off;
 }();
+
+u32 GSState::KickOffBits()
+{
+	return s_kick_off;
+}
+
+void GSState::SetKickOffBits(u32 bits)
+{
+	s_kick_off = bits;
+}
+
+// debug.armsx2.gskickmin / DEBUG_ARMSX2_GSKICKMIN: the fewest vertices of a tag the kernel is given. Unset or 0 is the default.
+static u32 KickMinFrom(const char* text)
+{
+	const int n = std::atoi(text);
+	return (n > 0) ? static_cast<u32>(std::min(n, 0x8000)) : GSVertexKickKernel::kMinKernelVertices;
+}
+
+u32 GSState::s_min_kernel_vertices = [] {
+	u32 n = GSVertexKickKernel::kMinKernelVertices;
+	if (const char* e = std::getenv("DEBUG_ARMSX2_GSKICKMIN"); e && *e)
+		n = KickMinFrom(e);
+#if defined(__ANDROID__)
+	char v[PROP_VALUE_MAX] = {};
+	if (__system_property_get("debug.armsx2.gskickmin", v) > 0)
+		n = KickMinFrom(v);
+#endif
+	return n;
+}();
+
+#ifdef ARCH_ARM64
+// debug.armsx2.kickstat=1 (read once, at the start): what the packed kick kernel is given, a line every 65536 chunks. GS front
+// thread only. "Left over" are vertices of a strip converted after its last drawn primitive, without the last two, which the
+// next primitive may use: no index names them, and the next drawn primitive or PRIM write takes their slots.
+static const bool s_kick_stat = [] {
+	const char* e = std::getenv("DEBUG_ARMSX2_KICKSTAT");
+	bool on = e && *e == '1';
+#if defined(__ANDROID__)
+	char v[PROP_VALUE_MAX] = {};
+	if (__system_property_get("debug.armsx2.kickstat", v) > 0)
+		on = v[0] == '1';
+#endif
+	return on;
+}();
+
+static __noinline void NoteKickChunk(const u8* pxyz, size_t step_bytes, u32 count, const GSVertexKickKernel::DecideBounds& kb,
+	bool strip, bool drew, bool first_of_draw, u32 left_before, u32 left_after)
+{
+	static u64 s_chunks, s_vertices, s_drew, s_draws, s_left, s_inside, s_inside_vertices, s_size[5];
+
+	bool inside = true; // every vertex within the scissor: neither of the kernel's two scissor compares can reject
+	for (u32 i = 0; i < count && inside; i++)
+	{
+		const u32* const w = reinterpret_cast<const u32*>(pxyz + i * step_bytes);
+		const int x = static_cast<int>(w[0] & 0xFFFFu) - kb.ofx;
+		const int y = static_cast<int>(w[1] & 0xFFFFu) - kb.ofy;
+		inside = x >= kb.l && x < kb.r && y >= kb.t && y < kb.b;
+	}
+
+	s_chunks++;
+	s_vertices += count;
+	s_drew += drew;
+	s_draws += first_of_draw;
+	if (strip)
+		s_left += drew ? left_after : (left_after - std::min(left_before, left_after));
+	s_inside += inside;
+	s_inside_vertices += inside ? count : 0;
+	s_size[count < 16 ? 0 : count < 32 ? 1 : count < 64 ? 2 : count < 128 ? 3 : 4]++;
+
+	if ((s_chunks & 0xFFFF) != 0)
+		return;
+	const double c = static_cast<double>(s_chunks), v = static_cast<double>(s_vertices);
+	Console.WriteLn("KICKSTAT chunks %llu, vertices a chunk %.1f, draws %llu, vertices a draw %.0f | sizes <16 %.1f%% <32 %.1f%% <64 %.1f%% "
+					"<128 %.1f%% 128 %.1f%% | chunks that drew %.1f%% | left over %.1f%% of vertices | inside the scissor %.1f%% of chunks, %.1f%% of vertices",
+		static_cast<unsigned long long>(s_chunks), v / c, static_cast<unsigned long long>(s_draws),
+		v / static_cast<double>(std::max<u64>(s_draws, 1)), 100.0 * s_size[0] / c, 100.0 * s_size[1] / c, 100.0 * s_size[2] / c,
+		100.0 * s_size[3] / c, 100.0 * s_size[4] / c, 100.0 * s_drew / c, 100.0 * s_left / v, 100.0 * s_inside / c,
+		100.0 * s_inside_vertices / v);
+	s_chunks = s_vertices = s_drew = s_draws = s_left = s_inside = s_inside_vertices = 0;
+	std::fill(std::begin(s_size), std::end(s_size), 0);
+}
+
+// The same switch: the GIF tags the front takes, a line every 65536 tags with a loop count. A tag repeats when everything
+// but NLOOP and EOP is what the tag before it on the same path held. Sizes are vertices a tag, for the tags one handler
+// call takes whole; "short" are those under six, whatever gskickmin says.
+static __noinline void NoteTag(int index, const u8* mem, const GIFPath& path, u32 prim)
+{
+	static u32 s_last[4][4];
+	static bool s_last_short[4];
+	static u64 s_tags, s_repeat, s_ad, s_ad_regs, s_vertex, s_vertex_repeat, s_pre, s_short_vertices, s_short_strip, s_short_fan, s_short_pre,
+		s_short_repeat, s_short_run, s_size[7];
+
+	u32 w[4];
+	std::memcpy(w, mem, sizeof(w));
+	w[0] &= 0xFFFF0000u; // without NLOOP and EOP
+	const bool repeat = std::memcmp(w, s_last[index], sizeof(w)) == 0;
+	std::memcpy(s_last[index], w, sizeof(w));
+
+	s_tags++;
+	s_repeat += repeat;
+	bool is_short = false;
+	if (path.tag.FLG == GIF_FLG_PACKED && path.type == GIFPath::TYPE_ADONLY)
+	{
+		s_ad++;
+		s_ad_regs += path.nloop * path.nreg;
+	}
+	else if (path.tag.FLG == GIF_FLG_PACKED && path.type != GIFPath::TYPE_UNKNOWN)
+	{
+		const u32 count = path.nloop;
+		is_short = count < 6;
+		s_vertex++;
+		s_vertex_repeat += repeat;
+		s_pre += path.tag.PRE;
+		s_size[count < 6 ? count - 1 : count < 16 ? 5 : 6]++;
+		if (is_short)
+		{
+			s_short_vertices += count;
+			s_short_strip += prim == GS_TRIANGLESTRIP;
+			s_short_fan += prim == GS_TRIANGLEFAN;
+			s_short_pre += path.tag.PRE;
+			s_short_repeat += repeat;
+			s_short_run += repeat && s_last_short[index];
+		}
+	}
+	s_last_short[index] = is_short;
+
+	if ((s_tags & 0xFFFF) != 0)
+		return;
+	const double t = static_cast<double>(s_tags) / 100.0, v = static_cast<double>(std::max<u64>(s_vertex, 1)) / 100.0;
+	const u64 shorts = s_size[0] + s_size[1] + s_size[2] + s_size[3] + s_size[4];
+	const double sh = static_cast<double>(std::max<u64>(shorts, 1)) / 100.0;
+	Console.WriteLn("KICKSTAT tags %llu, repeat the last %.1f%% | A+D %.1f%%, registers each %.1f | vertex tags %.1f%%, of them repeat %.1f%%, "
+					"with PRIM %.1f%% | vertices 1: %.1f%% 2: %.1f%% 3: %.1f%% 4: %.1f%% 5: %.1f%% 6-15: %.1f%% 16-: %.1f%% | under 6: %llu, vertices %llu, "
+					"strips %.1f%%, fans %.1f%%, with PRIM %.1f%%, repeat %.1f%%, repeat one under 6 %.1f%%",
+		static_cast<unsigned long long>(s_tags), s_repeat / t, s_ad / t,
+		static_cast<double>(s_ad_regs) / static_cast<double>(std::max<u64>(s_ad, 1)), s_vertex / t, s_vertex_repeat / v, s_pre / v,
+		s_size[0] / v, s_size[1] / v, s_size[2] / v, s_size[3] / v, s_size[4] / v, s_size[5] / v, s_size[6] / v,
+		static_cast<unsigned long long>(shorts), static_cast<unsigned long long>(s_short_vertices), s_short_strip / sh, s_short_fan / sh, s_short_pre / sh,
+		s_short_repeat / sh, s_short_run / sh);
+	s_tags = s_repeat = s_ad = s_ad_regs = s_vertex = s_vertex_repeat = s_pre = 0;
+	s_short_vertices = s_short_strip = s_short_fan = s_short_pre = s_short_repeat = s_short_run = 0;
+	std::fill(std::begin(s_size), std::end(s_size), 0);
+}
+#endif
 
 u32 GSState::KickOff()
 {
@@ -2639,6 +2801,105 @@ template <u32 prim>
 static constexpr bool KickKernelCarriesPrim()
 {
 	return prim == GS_TRIANGLESTRIP || prim == GS_TRIANGLELIST || prim == GS_SPRITE;
+}
+
+// Everything in it follows from the offset, the cull bounds and the grid, or is fixed when the object is made.
+__noinline void GSState::MakeKickInvariants(GSVertexKickKernel::Invariants& inv, bool sprite)
+{
+	const int shift = sprite ? m_cull_grid.sprite_shift : m_cull_grid.shift;
+	inv.xyof = m_xyof;
+	inv.grid = m_cull_grid;
+	inv.bounds = (shift == 4) ? m_cull_bounds_band : m_cull_bounds_raw;
+	inv.track_native_rect = m_track_native_draw_rect;
+	inv.keep_gif_q = m_keep_gif_q;
+	inv.last_out = &m_v;
+#ifdef ARCH_ARM64
+	const GSVertexKickKernel::DecideBounds kb = GSVertexKickKernel::MakeDecideBounds(inv, shift);
+	inv.decide = (shift == 0) ? GSVertexKickKernel::MakeDecideReady<true>(kb) : GSVertexKickKernel::MakeDecideReady<false>(kb);
+	inv.decide_ready = true;
+#endif
+}
+
+// False where the kernel must not be entered: an empty scissor, or an offset with more than its sixteen bits.
+template <u32 prim>
+__fi bool GSState::KickInvariantsReady()
+{
+	constexpr bool sprite = (prim == GS_SPRITE);
+	constexpr u32 bit = sprite ? 2u : 1u;
+	if (m_kick_ready & bit) [[likely]]
+		return true;
+	if (!KickScissorUsable())
+		return false;
+	MakeKickInvariants(m_kick_inv[sprite ? 1 : 0], sprite);
+	m_kick_ready |= bit;
+	return true;
+}
+
+// debug.armsx2.gskickcheck=1 (read once, at the start): before every chunk, what is kept is held to the same made anew.
+// A chunk that would have gone with stale values is counted, named in the log (the first 32) and mended.
+static const bool s_kick_check = [] {
+	const char* e = std::getenv("DEBUG_ARMSX2_GSKICKCHECK");
+	bool on = e && *e == '1';
+#if defined(__ANDROID__)
+	char v[PROP_VALUE_MAX] = {};
+	if (__system_property_get("debug.armsx2.gskickcheck", v) > 0)
+		on = v[0] == '1';
+#endif
+	return on;
+}();
+
+// The same switch: a tag taken for a repeat of the last is held to the same tag taken apart.
+static __noinline void CheckTagRepeat(GIFPath& path, const u8* mem)
+{
+	static u64 s_tags = 0, s_wrong = 0;
+	GIFPath fresh = {};
+	fresh.SetTag(mem, false);
+	s_tags++;
+	if (!path.SameTagAs(fresh))
+	{
+		if (s_wrong++ < 32)
+		{
+			Console.Error("KICKCHECK: tag %llu, %08X %08X: loops %u now %u, registers %u now %u, type %u now %u", s_tags, fresh.tag.U32[0],
+				fresh.tag.U32[1], path.nloop, fresh.nloop, path.nreg, fresh.nreg, path.type, fresh.type);
+		}
+		path = fresh;
+	}
+	if (s_tags % 1048576 == 0)
+		Console.WriteLn("KICKCHECK: tags %llu wrong %llu", s_tags, s_wrong);
+}
+
+// One test a tag for both of the switches that look at tags.
+#ifdef ARCH_ARM64
+static const bool s_watch_tags = s_kick_check || s_kick_stat;
+#else
+static const bool s_watch_tags = s_kick_check;
+#endif
+
+__noinline void GSState::CheckKickInvariants(bool sprite)
+{
+#ifdef ARCH_ARM64
+	static u64 s_chunks = 0, s_stale = 0;
+	GSVertexKickKernel::Invariants& kept = m_kick_inv[sprite ? 1 : 0];
+	GSVertexKickKernel::Invariants fresh = kept;
+	MakeKickInvariants(fresh, sprite);
+	s_chunks++;
+	// The members themselves are held to the context they were taken from: the kernel and the per-vertex kick would go
+	// wrong together there, so nothing else would tell.
+	const bool behind = m_context != &m_draw_env->CTXT[PRIM->CTXT] || !m_xyof.eq(m_context->scissor.xyof) || !m_cull_bounds_src.eq(m_context->scissor.cull) ||
+		m_scissor_invalid != m_context->scissor.in.rempty();
+	if (behind || !KickScissorUsable() || !GSVertexKickKernel::SameReadyInvariants(kept, fresh))
+	{
+		if (s_stale++ < 32)
+		{
+			Console.Error("KICKCHECK: chunk %llu, stale %s: offset %d,%d now %d,%d, scissor usable %d, context ahead %d", s_chunks,
+				sprite ? "sprite" : "triangle", kept.xyof.I32[0], kept.xyof.I32[1], m_xyof.I32[0], m_xyof.I32[1],
+				KickScissorUsable() ? 1 : 0, behind ? 1 : 0);
+		}
+		kept = fresh;
+	}
+	if (s_chunks % 1048576 == 0)
+		Console.WriteLn("KICKCHECK: chunks %llu stale %llu", s_chunks, s_stale);
+#endif
 }
 
 template <u32 prim, GSVertexKernels::PackedLayout layout, bool auto_flush>
@@ -2843,9 +3104,15 @@ void GSState::KickPackedBatchKernel(const GIFPackedReg* RESTRICT r, u32 count)
 	// restoring a buffered environment, switching context, moving the scissor. A
 	// kernel holding a copy from before that seam would decide the rest of the run
 	// against an environment that no longer exists.
-	GSVertexKickKernel::Invariants inv;
+	//
+	// What follows from the offset, the bounds and the grid is kept ready in
+	// m_kick_inv; whoever moves one of those drops its ready bit, and the bit is
+	// what is read before every entry (KickInvariantsReady). kOffReady makes it
+	// all anew at every entry instead.
+	const bool keep_ready = (s_kick_off & GSVertexKickKernel::kOffReady) == 0;
+	GSVertexKickKernel::Invariants anew;
+	GSVertexKickKernel::Invariants& inv = keep_ready ? m_kick_inv[(prim == GS_SPRITE) ? 1 : 0] : anew;
 	inv.uvfog = uvfog;
-	inv.keep_gif_q = m_keep_gif_q;
 	inv.kick_off = s_kick_off;
 	// The two clamp masks are read only by the depth-clamp instantiation of pass
 	// one, so on the default path (no title in the corpus enables the hack) they
@@ -2853,13 +3120,17 @@ void GSState::KickPackedBatchKernel(const GIFPackedReg* RESTRICT r, u32 count)
 	inv.clamp_enabled = (depth_clamp != GSLimit24BitDepth::Disabled);
 	if (inv.clamp_enabled)
 		GSVertexKickKernel::MakeDepthClampMasks(depth_clamp, inv.clamp_keep, inv.clamp_shifted);
-	// m_v is written by whichever path kicks the batch's last vertex: the kernel
-	// from its own parse, the seam from KickPackedOneLegacy's.
-	inv.last_out = &m_v;
-	// Config-level and so genuinely call-invariant, unlike the cull grid and the
-	// cull bounds below: a seam kick can flush, but it cannot turn draw buffering
-	// on or off.
-	inv.track_native_rect = m_track_native_draw_rect;
+	if (!keep_ready)
+	{
+		inv.keep_gif_q = m_keep_gif_q;
+		// m_v is written by whichever path kicks the batch's last vertex: the kernel
+		// from its own parse, the seam from KickPackedOneLegacy's.
+		inv.last_out = &m_v;
+		// Config-level and so genuinely call-invariant, unlike the cull grid and the
+		// cull bounds below: a seam kick can flush, but it cannot turn draw buffering
+		// on or off.
+		inv.track_native_rect = m_track_native_draw_rect;
+	}
 	if constexpr (!GSVertexKernels::LayoutIsContiguousTriple(layout))
 		inv.off = m_packed_layout;
 
@@ -2881,8 +3152,8 @@ void GSState::KickPackedBatchKernel(const GIFPackedReg* RESTRICT r, u32 count)
 		// is only exact while the per-vertex kick would have taken it too.
 		// The kernel's four-wide decision also wants the window offset within the register's 16 bits (it is, unless
 		// a state load put something in the padding) and no more than a window's worth of vertices pending.
-		const bool cull_ok = !m_scissor_invalid && KickKernelApplies<prim>() &&
-		                     ((m_xyof.U32[0] | m_xyof.U32[1]) <= 0xFFFFu) && ((m_vertex->tail - m_vertex->head) < n);
+		const bool cull_ok = (keep_ready ? KickInvariantsReady<prim>() : KickScissorUsable()) &&
+		                     KickKernelApplies<prim>() && ((m_vertex->tail - m_vertex->head) < n);
 
 		// The autoflush arm's first escape. A run the kernel's cull does not
 		// cover -- an invalid scissor, or an environment a flush moved to one the
@@ -3012,11 +3283,18 @@ void GSState::KickPackedBatchKernel(const GIFPackedReg* RESTRICT r, u32 count)
 			GrowVertexBuffer();
 
 		// Re-read across the seam: see the comment on inv above.
-		inv.xyof = m_xyof;
-		// The kernel only carries triangle strips/lists and sprites, so this is the
-		// same choice MakeKickMirror makes for the prim's class.
-		inv.grid = m_cull_grid;
-		inv.bounds = (inv.grid.ShiftFor<GSUtil::GetPrimClass(prim)>() == 4) ? m_cull_bounds_band : m_cull_bounds_raw;
+		if (!keep_ready)
+		{
+			inv.xyof = m_xyof;
+			// The kernel only carries triangle strips/lists and sprites, so this is the
+			// same choice MakeKickMirror makes for the prim's class.
+			inv.grid = m_cull_grid;
+			inv.bounds = (inv.grid.ShiftFor<GSUtil::GetPrimClass(prim)>() == 4) ? m_cull_bounds_band : m_cull_bounds_raw;
+		}
+		else if (s_kick_check) [[unlikely]]
+		{
+			CheckKickInvariants(prim == GS_SPRITE);
+		}
 		inv.shade = (PRIM->TME ? 1u : 0u) | (PRIM->FST ? 2u : 0u) | (PRIM->IIP ? 4u : 0u);
 		inv.sprite_q_fix = (prim == GS_SPRITE) && (m_env.PRIM.FST == 0);
 		// A carrying layout's carry is re-read here for the same reason the cull
@@ -3035,8 +3313,21 @@ void GSState::KickPackedBatchKernel(const GIFPackedReg* RESTRICT r, u32 count)
 		// VertexKickCursor::Store does it.
 		u32 acc_state = GSVertexKickKernel::kAccEmpty;
 		GSVector4i native_acc_rect = GSVector4i::zero();
+#ifdef ARCH_ARM64
+		const auto left_over = [this] { return m_vertex->tail - std::min(m_vertex->tail, m_vertex->next + 2); };
+		const u32 left_before = s_kick_stat ? left_over() : 0;
+#endif
 		const GSVector4i acc_rect = GSVertexKickKernel::RunChunk<prim, layout>(r + k * stride, chunk,
 			m_vertex, m_index, inv, &acc_state, &native_acc_rect);
+#ifdef ARCH_ARM64
+		if (s_kick_stat) [[unlikely]]
+		{
+			NoteKickChunk(reinterpret_cast<const u8*>(r + k * stride + GSVertexKernels::LayoutOffXyz<layout>(inv.off)),
+				stride * sizeof(GIFPackedReg), chunk,
+				GSVertexKickKernel::MakeDecideBounds(inv, inv.grid.ShiftFor<GSUtil::GetPrimClass(prim)>()), prim == GS_TRIANGLESTRIP,
+				acc_state != GSVertexKickKernel::kAccEmpty, acc_state == GSVertexKickKernel::kAccReplace, left_before, left_over());
+		}
+#endif
 
 		if (acc_state != GSVertexKickKernel::kAccEmpty)
 		{
@@ -3105,7 +3396,7 @@ void GSState::GIFPackedRegHandlerSTQRGBAXYZF2(const GIFPackedReg* RESTRICT r, u3
 	// the original `r` and `size` live across it.
 	if constexpr (auto_flush)
 	{
-		if (size < 3 * GSVertexKickKernel::kMinKernelVertices || !s_fused_kick_use_kernel ||
+		if (size < 3 * s_min_kernel_vertices || !s_fused_kick_use_kernel ||
 			!KickKernelApplies<prim>())
 		{
 			const GIFPackedReg* RESTRICT r_end = r + size;
@@ -3131,7 +3422,7 @@ void GSState::GIFPackedRegHandlerSTQRGBAXYZF2(const GIFPackedReg* RESTRICT r, u3
 
 	if constexpr (KickKernelCarriesPrim<prim>())
 	{
-		if (s_fused_kick_use_kernel && count >= GSVertexKickKernel::kMinKernelVertices &&
+		if (s_fused_kick_use_kernel && count >= s_min_kernel_vertices &&
 			KickKernelApplies<prim>())
 			KickPackedBatchKernel<prim, GSVertexKernels::PackedLayout::TripleXYZF2, auto_flush>(r, count);
 		else if constexpr (auto_flush)
@@ -3199,7 +3490,7 @@ void GSState::GIFPackedRegHandlerSTQRGBAXYZ2(const GIFPackedReg* RESTRICT r, u32
 	// the original `r` and `size` live across it.
 	if constexpr (auto_flush)
 	{
-		if (size < 3 * GSVertexKickKernel::kMinKernelVertices || !s_fused_kick_use_kernel ||
+		if (size < 3 * s_min_kernel_vertices || !s_fused_kick_use_kernel ||
 			!KickKernelApplies<prim>())
 		{
 			const GIFPackedReg* RESTRICT r_end = r + size;
@@ -3228,7 +3519,7 @@ void GSState::GIFPackedRegHandlerSTQRGBAXYZ2(const GIFPackedReg* RESTRICT r, u32
 
 	if constexpr (KickKernelCarriesPrim<prim>())
 	{
-		if (s_fused_kick_use_kernel && count >= GSVertexKickKernel::kMinKernelVertices &&
+		if (s_fused_kick_use_kernel && count >= s_min_kernel_vertices &&
 			KickKernelApplies<prim>())
 			KickPackedBatchKernel<prim, GSVertexKernels::PackedLayout::TripleXYZ2, auto_flush>(r, count);
 		else if constexpr (auto_flush)
@@ -3405,7 +3696,7 @@ void GSState::GIFPackedRegHandlerLayout(const GIFPackedReg* RESTRICT r, u32 size
 			bool kicked = false;
 			if constexpr (LayoutUsesKernel<prim, layout>())
 			{
-				if (s_fused_kick_use_kernel && n >= GSVertexKickKernel::kMinKernelVertices &&
+				if (s_fused_kick_use_kernel && n >= s_min_kernel_vertices &&
 					KickKernelApplies<prim>())
 				{
 					KickPackedBatchKernel<prim, layout, auto_flush>(rest, n);
@@ -3433,6 +3724,7 @@ void GSState::GIFRegHandlerNull(const GIFReg* RESTRICT r)
 
 __forceinline void GSState::ApplyPRIM(u32 prim)
 {
+	m_env_marks.Env(GS_ENV_BLOCK(PRIM));
 	if (m_env.PRMODECONT.AC == 1)
 	{
 		m_env.PRIM.U32[0] = prim;
@@ -3590,6 +3882,7 @@ void GSState::ApplyTEX0(GIFRegTEX0& TEX0)
 	TEX0.CPSM &= 0xa; // 1010b
 
 	m_env.CTXT[i].TEX0 = TEX0;
+	m_env_marks.Env(GS_CTX_BLOCK(i, TEX0));
 
 	if (wt)
 		SubmitClutLoad(m_env.CTXT[i].TEX0, m_env.TEXCLUT);
@@ -3691,6 +3984,7 @@ void GSState::GIFRegHandlerCLAMP(const GIFReg* RESTRICT r)
 	GL_REG("CLAMP_%d = 0x%x_%x", i, r->U32[1], r->U32[0]);
 
 	m_env.CTXT[i].CLAMP = r->CLAMP;
+	m_env_marks.Env(GS_CTX_BLOCK(i, CLAMP));
 
 	if (i == m_prev_env.PRIM.CTXT)
 	{
@@ -3716,6 +4010,7 @@ void GSState::GIFRegHandlerTEX1(const GIFReg* RESTRICT r)
 	GL_REG("TEX1_%d = 0x%x_%x", i, r->U32[1], r->U32[0]);
 
 	m_env.CTXT[i].TEX1 = r->TEX1;
+	m_env_marks.Env(GS_CTX_BLOCK(i, TEX1));
 
 	if (i == m_prev_env.PRIM.CTXT)
 	{
@@ -3765,6 +4060,7 @@ void GSState::GIFRegHandlerXYOFFSET(const GIFReg* RESTRICT r)
 		return;
 
 	m_env.CTXT[i].XYOFFSET.U64 = r_masked;
+	m_env_marks.Env(GSEnvironmentMarks::WholeContext(i));
 
 	m_env.CTXT[i].UpdateScissor();
 
@@ -3776,6 +4072,7 @@ void GSState::GIFRegHandlerPRMODECONT(const GIFReg* RESTRICT r)
 	GL_REG("PRMODECONT = 0x%x_%x", r->U32[1], r->U32[0]);
 
 	m_env.PRMODECONT.AC = r->PRMODECONT.AC;
+	m_env_marks.Env(GS_ENV_BLOCK(PRMODECONT));
 }
 
 void GSState::GIFRegHandlerPRMODE(const GIFReg* RESTRICT r)
@@ -3789,6 +4086,7 @@ void GSState::GIFRegHandlerPRMODE(const GIFReg* RESTRICT r)
 	const u32 _PRIM = m_env.PRIM.PRIM;
 	m_env.PRIM = r->PRMODE;
 	m_env.PRIM.PRIM = _PRIM;
+	m_env_marks.Env(GS_ENV_BLOCK(PRIM));
 
 	if ((m_prev_env.PRIM.U32[0] ^ m_env.PRIM.U32[0]) & PRIM_REG_MASK)
 		m_dirty_gs_regs |= (1 << DIRTY_REG_PRIM);
@@ -3803,11 +4101,13 @@ void GSState::GIFRegHandlerTEXCLUT(const GIFReg* RESTRICT r)
 	GL_REG("TEXCLUT = 0x%x_%x", r->U32[1], r->U32[0]);
 
 	m_env.TEXCLUT = r->TEXCLUT;
+	m_env_marks.Env(GS_ENV_BLOCK(TEXCLUT));
 }
 
 void GSState::GIFRegHandlerSCANMSK(const GIFReg* RESTRICT r)
 {
 	m_env.SCANMSK = r->SCANMSK;
+	m_env_marks.Env(GS_ENV_BLOCK(SCANMSK));
 
 	if (m_env.SCANMSK.MSK & 2)
 		m_scanmask_used = 2;
@@ -3824,6 +4124,7 @@ void GSState::GIFRegHandlerMIPTBP1(const GIFReg* RESTRICT r)
 	GL_REG("MIPTBP1_%d = 0x%x_%x", i, r->U32[1], r->U32[0]);
 
 	m_env.CTXT[i].MIPTBP1 = r->MIPTBP1;
+	m_env_marks.Env(GS_CTX_BLOCK(i, MIPTBP1));
 
 	if (i == m_prev_env.PRIM.CTXT)
 	{
@@ -3840,6 +4141,7 @@ void GSState::GIFRegHandlerMIPTBP2(const GIFReg* RESTRICT r)
 	GL_REG("MIPTBP2_%d = 0x%x_%x", i, r->U32[1], r->U32[0]);
 
 	m_env.CTXT[i].MIPTBP2 = r->MIPTBP2;
+	m_env_marks.Env(GS_CTX_BLOCK(i, MIPTBP2));
 
 	if (i == m_prev_env.PRIM.CTXT)
 	{
@@ -3855,6 +4157,7 @@ void GSState::GIFRegHandlerTEXA(const GIFReg* RESTRICT r)
 	GL_REG("TEXA = 0x%x_%x", r->U32[1], r->U32[0]);
 
 	m_env.TEXA = r->TEXA;
+	m_env_marks.Env(GS_ENV_BLOCK(TEXA));
 
 	if ((m_prev_env.TEXA.U64 ^ m_env.TEXA.U64) & TEXA_REG_MASK)
 		m_dirty_gs_regs |= (1 << DIRTY_REG_TEXA);
@@ -3867,6 +4170,7 @@ void GSState::GIFRegHandlerFOGCOL(const GIFReg* RESTRICT r)
 	GL_REG("FOGCOL = 0x%x_%x", r->U32[1], r->U32[0]);
 
 	m_env.FOGCOL = r->FOGCOL;
+	m_env_marks.Env(GS_ENV_BLOCK(FOGCOL));
 
 	if ((m_prev_env.FOGCOL.U32[0] ^ m_env.FOGCOL.U32[0]) & FOGCOL_REG_MASK)
 		m_dirty_gs_regs |= (1 << DIRTY_REG_FOGCOL);
@@ -3898,6 +4202,7 @@ void GSState::GIFRegHandlerSCISSOR(const GIFReg* RESTRICT r)
 		return;
 
 	m_env.CTXT[i].SCISSOR = r->SCISSOR;
+	m_env_marks.Env(GSEnvironmentMarks::WholeContext(i));
 	m_env.CTXT[i].UpdateScissor();
 
 	UpdateScissor();
@@ -3909,6 +4214,7 @@ void GSState::GIFRegHandlerALPHA(const GIFReg* RESTRICT r)
 	GL_REG("ALPHA = 0x%x_%x", r->U32[1], r->U32[0]);
 
 	m_env.CTXT[i].ALPHA = r->ALPHA;
+	m_env_marks.Env(GS_CTX_BLOCK(i, ALPHA));
 
 	// value of 3 is not allowed by the spec
 	// acts like 2 on real hw, so just clamp it
@@ -3929,6 +4235,7 @@ void GSState::GIFRegHandlerALPHA(const GIFReg* RESTRICT r)
 void GSState::GIFRegHandlerDIMX(const GIFReg* RESTRICT r)
 {
 	m_env.DIMX = r->DIMX;
+	m_env_marks.Env(GS_ENV_BLOCK(DIMX));
 
 	if ((m_prev_env.DIMX.U64 ^ m_env.DIMX.U64) & DIMX_REG_MASK)
 		m_dirty_gs_regs |= (1 << DIRTY_REG_DIMX);
@@ -3939,6 +4246,7 @@ void GSState::GIFRegHandlerDIMX(const GIFReg* RESTRICT r)
 void GSState::GIFRegHandlerDTHE(const GIFReg* RESTRICT r)
 {
 	m_env.DTHE = r->DTHE;
+	m_env_marks.Env(GS_ENV_BLOCK(DTHE));
 
 	if (m_prev_env.DTHE.DTHE != m_env.DTHE.DTHE)
 		m_dirty_gs_regs |= (1 << DIRTY_REG_DTHE);
@@ -3949,6 +4257,7 @@ void GSState::GIFRegHandlerDTHE(const GIFReg* RESTRICT r)
 void GSState::GIFRegHandlerCOLCLAMP(const GIFReg* RESTRICT r)
 {
 	m_env.COLCLAMP = r->COLCLAMP;
+	m_env_marks.Env(GS_ENV_BLOCK(COLCLAMP));
 
 	if (m_prev_env.COLCLAMP.CLAMP != m_env.COLCLAMP.CLAMP)
 		m_dirty_gs_regs |= (1 << DIRTY_REG_COLCLAMP);
@@ -3960,6 +4269,7 @@ template <int i>
 void GSState::GIFRegHandlerTEST(const GIFReg* RESTRICT r)
 {
 	m_env.CTXT[i].TEST = r->TEST;
+	m_env_marks.Env(GS_CTX_BLOCK(i, TEST));
 
 	if (i == m_prev_env.PRIM.CTXT)
 	{
@@ -3973,6 +4283,7 @@ void GSState::GIFRegHandlerTEST(const GIFReg* RESTRICT r)
 void GSState::GIFRegHandlerPABE(const GIFReg* RESTRICT r)
 {
 	m_env.PABE = r->PABE;
+	m_env_marks.Env(GS_ENV_BLOCK(PABE));
 
 	if (m_prev_env.PABE.PABE != m_env.PABE.PABE)
 		m_dirty_gs_regs |= (1 << DIRTY_REG_PABE);
@@ -3984,6 +4295,7 @@ template <int i>
 void GSState::GIFRegHandlerFBA(const GIFReg* RESTRICT r)
 {
 	m_env.CTXT[i].FBA = r->FBA;
+	m_env_marks.Env(GS_CTX_BLOCK(i, FBA));
 
 	if (i == m_prev_env.PRIM.CTXT)
 	{
@@ -4003,6 +4315,7 @@ void GSState::GIFRegHandlerFRAME(const GIFReg* RESTRICT r)
 	// FBW is clamped to 32
 	NewFrame.FBW = std::min(NewFrame.FBW, 32U);
 
+	m_env_marks.Env(GS_CTX_BLOCK(i, FRAME) | GS_CTX_BLOCK(i, ZBUF));
 	if ((NewFrame.PSM & 0x30) == 0x30)
 		m_env.CTXT[i].ZBUF.PSM &= ~0x30;
 	else
@@ -4013,6 +4326,7 @@ void GSState::GIFRegHandlerFRAME(const GIFReg* RESTRICT r)
 		m_env.CTXT[i].offset.fb = m_mem.GetOffset(NewFrame.Block(), NewFrame.FBW, NewFrame.PSM);
 		m_env.CTXT[i].offset.zb = m_mem.GetOffset(m_env.CTXT[i].ZBUF.Block(), NewFrame.FBW, m_env.CTXT[i].ZBUF.PSM);
 		m_env.CTXT[i].offset.fzb4 = m_mem.GetPixelOffset4(NewFrame, m_env.CTXT[i].ZBUF);
+		m_env_marks.Env(GSEnvironmentMarks::WholeContext(i));
 	}
 
 	m_env.CTXT[i].FRAME = NewFrame;
@@ -4070,9 +4384,11 @@ void GSState::GIFRegHandlerZBUF(const GIFReg* RESTRICT r)
 	{
 		m_env.CTXT[i].offset.zb = m_mem.GetOffset(ZBUF.Block(), m_env.CTXT[i].FRAME.FBW, ZBUF.PSM);
 		m_env.CTXT[i].offset.fzb4 = m_mem.GetPixelOffset4(m_env.CTXT[i].FRAME, ZBUF);
+		m_env_marks.Env(GSEnvironmentMarks::WholeContext(i));
 	}
 
 	m_env.CTXT[i].ZBUF = ZBUF;
+	m_env_marks.Env(GS_CTX_BLOCK(i, ZBUF));
 
 	if (i == m_prev_env.PRIM.CTXT)
 	{
@@ -4101,6 +4417,7 @@ void GSState::GIFRegHandlerBITBLTBUF(const GIFReg* RESTRICT r)
 		FlushWrite();
 
 	m_env.BITBLTBUF = r->BITBLTBUF;
+	m_env_marks.EnvTransferRegs();
 }
 
 void GSState::GIFRegHandlerTRXPOS(const GIFReg* RESTRICT r)
@@ -4111,6 +4428,7 @@ void GSState::GIFRegHandlerTRXPOS(const GIFReg* RESTRICT r)
 		FlushWrite();
 
 	m_env.TRXPOS = r->TRXPOS;
+	m_env_marks.EnvTransferRegs();
 }
 
 void GSState::GIFRegHandlerTRXREG(const GIFReg* RESTRICT r)
@@ -4120,6 +4438,7 @@ void GSState::GIFRegHandlerTRXREG(const GIFReg* RESTRICT r)
 		FlushWrite();
 
 	m_env.TRXREG = r->TRXREG;
+	m_env_marks.EnvTransferRegs();
 }
 
 void GSState::GIFRegHandlerTRXDIR(const GIFReg* RESTRICT r)
@@ -4129,6 +4448,7 @@ void GSState::GIFRegHandlerTRXDIR(const GIFReg* RESTRICT r)
 	FlushWrite();
 
 	m_env.TRXDIR = r->TRXDIR;
+	m_env_marks.EnvTransferRegs();
 
 	switch (m_env.TRXDIR.XDIR)
 	{
@@ -4289,7 +4609,10 @@ void GSState::FlushWriteSlow()
 	m_tr.start += len;
 
 	if (m_tr.start >= m_tr.total)
+	{
 		m_env.TRXDIR.XDIR = 3;
+		m_env_marks.EnvTransferRegs();
+	}
 }
 
 void GSState::ExecTransferRecord(const GSBackQueue::TransferRecord& rec)
@@ -4463,6 +4786,42 @@ u32 GSState::CalcMask(int exp, int max_exp)
 	return (1 << std::min(amount, 23)) - 1;
 }
 
+// debug.armsx2.gsenvcheck=1 (read once, at the start): every draw record also compares the blocks that were not marked, and
+// a line in the log says how many records were looked at and how many had such a block changed. Those are sent as well.
+static const bool s_env_check = [] {
+	const char* e = std::getenv("DEBUG_ARMSX2_GSENVCHECK");
+	bool on = e && *e == '1';
+#if defined(__ANDROID__)
+	char v[PROP_VALUE_MAX] = {};
+	if (__system_property_get("debug.armsx2.gsenvcheck", v) > 0)
+		on = v[0] == '1';
+#endif
+	return on;
+}();
+
+__noinline void GSState::CheckEnvironmentMarks(GSBackQueue::DrawRecord& rec, u32 look_prev, u32 look_env)
+{
+	static u64 s_records = 0, s_compared = 0, s_changed = 0, s_missed = 0;
+	const u32 prev = DeltaDrawingEnvironment(rec.draw_env, m_prev_env, m_rec_env[0]);
+	const u32 env = DeltaDrawingEnvironment(rec.next_env, m_env, m_rec_env[1]);
+	s_records++;
+	s_compared += std::popcount(look_prev) + std::popcount(look_env);
+	s_changed += std::popcount<u32>(rec.env_blocks[0]) + std::popcount<u32>(rec.env_blocks[1]);
+	if ((prev | env) != 0)
+	{
+		if (s_missed++ < 32)
+			Console.Error("ENVCHECK: record %llu, unmarked blocks changed: draw %03x next %03x", s_records, prev, env);
+		rec.env_blocks[0] |= static_cast<u16>(prev);
+		rec.env_blocks[1] |= static_cast<u16>(env);
+	}
+	if (s_records % 65536 == 0)
+	{
+		Console.WriteLn("ENVCHECK: records %llu missed %llu, of 24 blocks compared %.2f changed %.2f", s_records, s_missed,
+			static_cast<double>(s_compared) / static_cast<double>(s_records),
+			static_cast<double>(s_changed) / static_cast<double>(s_records));
+	}
+}
+
 void GSState::FlushPrim()
 {
 	if (m_index->tail == 0)
@@ -4558,8 +4917,15 @@ void GSState::FlushPrim()
 			// thread reads from a draw record" in ExecDrawRecord).
 			if (m_rec_env_valid) [[likely]]
 			{
-				rec.env_blocks[0] = static_cast<u16>(DeltaDrawingEnvironment(rec.draw_env, m_prev_env, m_rec_env[0]));
-				rec.env_blocks[1] = static_cast<u16>(DeltaDrawingEnvironment(rec.next_env, m_env, m_rec_env[1]));
+				// On the split only this object's register handlers and flushes write its two environments, and they
+				// mark what they write. A single object's draws write them too, unmarked: compare everything there.
+				const bool marked = m_mem_target != this && (s_kick_off & kKickOffEnvMarks) == 0;
+				const u32 look_prev = marked ? m_env_marks.PrevUnsent() : GSEnvironmentMarks::AllBlocks;
+				const u32 look_env = marked ? m_env_marks.EnvUnsent() : GSEnvironmentMarks::AllBlocks;
+				rec.env_blocks[0] = static_cast<u16>(DeltaDrawingEnvironment(rec.draw_env, m_prev_env, m_rec_env[0], look_prev));
+				rec.env_blocks[1] = static_cast<u16>(DeltaDrawingEnvironment(rec.next_env, m_env, m_rec_env[1], look_env));
+				if (s_env_check) [[unlikely]]
+					CheckEnvironmentMarks(rec, look_prev, look_env);
 				rec.env_full = false;
 			}
 			else
@@ -4572,6 +4938,7 @@ void GSState::FlushPrim()
 				rec.env_full = true;
 				m_rec_env_valid = true;
 			}
+			m_env_marks.Sent();
 			rec.next_v = m_v;
 			rec.draw_rect = temp_draw_rect;
 			rec.native_draw_rect = temp_native_draw_rect;
@@ -4607,6 +4974,8 @@ void GSState::FlushPrim()
 		{
 			m_env.SCANMSK.MSK = 0;
 			m_prev_env.SCANMSK.MSK = 0;
+			m_env_marks.Env(GS_ENV_BLOCK(SCANMSK));
+			m_env_marks.Prev(GS_ENV_BLOCK(SCANMSK));
 		}
 	}
 	else
@@ -5085,6 +5454,7 @@ void GSState::Write(const u8* mem, int len)
 	if (!m_tr.Update(m_tr.w, m_tr.h, GSLocalMemory::m_psm[m_tr.m_blit.DPSM].trbpp, len))
 	{
 		m_env.TRXDIR.XDIR = 3;
+		m_env_marks.EnvTransferRegs();
 		return;
 	}
 
@@ -5156,6 +5526,7 @@ void GSState::Write(const u8* mem, int len)
 			m_tr.start = m_tr.end = m_tr.total;
 
 			m_env.TRXDIR.XDIR = 3;
+			m_env_marks.EnvTransferRegs();
 			return;
 		}
 	}
@@ -5255,8 +5626,11 @@ void GSState::Read(u8* mem, int len)
 		m_tr.end += len;
 	}
 
-	if(m_tr.end >= m_tr.total)
+	if (m_tr.end >= m_tr.total)
+	{
 		m_env.TRXDIR.XDIR = 3;
+		m_env_marks.EnvTransferRegs();
+	}
 }
 
 void GSState::SubmitMove()
@@ -5283,10 +5657,12 @@ void GSState::SubmitMove()
 		{
 			DrainBackQueue();
 			m_env.TRXDIR.XDIR = m_mem_target->m_env.TRXDIR.XDIR;
+			m_env_marks.EnvTransferRegs();
 		}
 		else
 		{
 			m_env.TRXDIR.XDIR = 3;
+			m_env_marks.EnvTransferRegs();
 		}
 	}
 }
@@ -5457,6 +5833,7 @@ void GSState::Move()
 	}
 
 	m_env.TRXDIR.XDIR = 3;
+	m_env_marks.EnvTransferRegs();
 }
 
 void GSState::SoftReset(u32 mask)
@@ -5476,6 +5853,7 @@ void GSState::SoftReset(u32 mask)
 		memset(&m_path[2], 0, sizeof(GIFPath));
 
 	m_env.TRXDIR.XDIR = 3; //-1 ; set it to invalid value
+	m_env_marks.EnvTransferRegs();
 
 	m_q = 1.0f;
 }
@@ -5653,7 +6031,7 @@ void GSState::Transfer(const u8* mem, u32 size)
 	{
 		if (path.nloop == 0)
 		{
-			path.SetTag(mem);
+			path.SetTag(mem, (s_kick_off & GSVertexKickKernel::kOffTagRepeat) == 0);
 
 			mem += sizeof(GIFTag);
 			size--;
@@ -5668,6 +6046,16 @@ void GSState::Transfer(const u8* mem, u32 size)
 
 				if (path.tag.PRE && path.tag.FLG == GIF_FLG_PACKED)
 					ApplyPRIM(path.tag.PRIM);
+
+				if (s_watch_tags) [[unlikely]]
+				{
+					if (s_kick_check)
+						CheckTagRepeat(path, mem - sizeof(GIFTag));
+#ifdef ARCH_ARM64
+					if (s_kick_stat)
+						NoteTag(index, mem - sizeof(GIFTag), path, PRIM->PRIM);
+#endif
+				}
 			}
 		}
 		else
@@ -6170,6 +6558,7 @@ int GSState::Defrost(const freezeData* fd)
 	}
 
 	UpdateScissor();
+	m_env_marks.All();
 
 	// Force CLUT to be reloaded.
 	m_mem.m_clut.Reset();
@@ -6205,16 +6594,27 @@ void GSState::UpdateContext()
 
 void GSState::UpdateScissor()
 {
-	m_xyof = m_context->scissor.xyof;
-	m_scissor_invalid = m_context->scissor.in.rempty();
+	// This runs at every PRIM write and context switch, and seldom does anything move: one test for all of it.
+	const GSVector4i xyof = m_context->scissor.xyof;
+	const GSVector4i cull = m_context->scissor.cull;
+	if (((xyof ^ m_xyof) | (cull ^ m_cull_bounds_src)).eq(GSVector4i::zero())) [[likely]]
+		return;
 
-	// UpdateScissor runs on every context switch, which is far more frequent than
-	// actual cull-rect changes — only re-derive the bounds and mirror outcodes
-	// when the cull rect really moved (RefreshKickMirror showed up at ~2% of the
-	// GS thread unconditionally).
-	if (!m_context->scissor.cull.eq(m_cull_bounds_src))
+	m_xyof = xyof;
+	m_kick_ready = 0;
+
+	// Only re-derive the bounds and mirror outcodes when the cull rect really
+	// moved (RefreshKickMirror showed up at ~2% of the GS thread unconditionally).
+	if (!cull.eq(m_cull_bounds_src))
 	{
-		m_cull_bounds_src = m_context->scissor.cull;
+		// Empty or not is asked of the cull rect, which is the scissor times sixteen
+		// with half a pixel added all round: the two are empty together. Not of
+		// scissor.in, which a draw may write over (GSRendererHW, GSHwHack) with the
+		// cull rect, and so the test above, none the wiser. The all-ones rect that
+		// Reset puts in place of a context's own is no register's, and stands for a
+		// scissor that is there and lets nothing through.
+		m_scissor_invalid = cull.rempty() && !cull.eq(GSVector4i::xffffffff());
+		m_cull_bounds_src = cull;
 		m_cull_bounds_band = GSVertexKernels::MakeBandedCullBounds(m_context->scissor.cull);
 		m_cull_bounds_raw = GSVertexKernels::MakeRawCullBounds(m_context->scissor.cull);
 		RefreshKickMirror();
@@ -8493,18 +8893,15 @@ __forceinline void GSState::ApplyDepthClamp(u32& z)
 // kernel's driver takes it itself, once, for a chunk that holds such a vertex.
 __forceinline void GSState::SnapshotDrawEnvironment()
 {
-	const int ctx = m_env.PRIM.CTXT;
-	std::memcpy(&m_prev_env, &m_env, 88);
-	std::memcpy(&m_prev_env.CTXT[ctx], &m_env.CTXT[ctx], 96);
 	// With draw buffering off this snapshot is the draw's only copy of its
 	// environment (see SetDrawBufferEnv), so it also takes the other context's
 	// register block, which FlushBuffers used to install from buffer 0 at flush
 	// time. Same value, captured at the same moment; nothing reads the inactive
 	// context of m_prev_env in between.
-	if (!GSConfig.UserHacks_DrawBuffering)
-		std::memcpy(&m_prev_env.CTXT[ctx ^ 1], &m_env.CTXT[ctx ^ 1], 96);
-	std::memcpy(&m_prev_env.CTXT[ctx].offset, &m_env.CTXT[ctx].offset, sizeof(m_env.CTXT[ctx].offset));
-	std::memcpy(&m_prev_env.CTXT[ctx].scissor, &m_env.CTXT[ctx].scissor, sizeof(m_env.CTXT[ctx].scissor));
+	const u32 ctx = m_env.PRIM.CTXT;
+	const bool both = !GSConfig.UserHacks_DrawBuffering;
+	SnapshotDrawingEnvironment(m_prev_env, m_env, ctx, both);
+	m_env_marks.Snapshot(ctx, both);
 	m_dirty_gs_regs = 0;
 	m_backed_up_ctx = m_env.PRIM.CTXT;
 	SetDrawBufferEnv();

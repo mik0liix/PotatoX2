@@ -10,6 +10,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -482,5 +483,84 @@ TEST(GsBackQueue, EnvironmentDeltaReproducesLive)
 		ApplyDrawingEnvironmentDelta(held, rec, mask);
 		ASSERT_EQ(std::memcmp(&held, &live, sizeof(live)), 0) << "record " << r;
 		ASSERT_EQ(std::memcmp(&sent, &live, sizeof(live)), 0) << "record " << r;
+	}
+}
+
+// The marks (GSEnvironmentMarks): a record that compares only the marked blocks of the front's two environments must
+// find the same changes as one that compares them all, in any order of register writes, snapshots of either context and
+// records, with a snapshot that takes both contexts' registers and with one that takes only the draw's.
+TEST(GsBackQueue, EnvironmentMarksMissNothing)
+{
+	std::mt19937 rng(20261229);
+	for (const bool both : {true, false})
+	{
+		alignas(32) GSDrawingEnvironment env = {};
+		alignas(32) GSDrawingEnvironment prev = {};
+		alignas(32) GSDrawingEnvironment sent[2] = {};
+		alignas(32) GSDrawingEnvironment rec[2];
+		GSEnvironmentMarks marks;
+		u8* const e = reinterpret_cast<u8*>(&env);
+		u8* const p = reinterpret_cast<u8*>(&prev);
+		u64 compared = 0, records = 0;
+
+		for (int step = 0; step < 400000; step++)
+		{
+			const u32 what = rng() % 16;
+			const u32 ctx = rng() % 2;
+			const size_t base = 128 + ctx * sizeof(GSDrawingContext);
+			const u8 bit = static_cast<u8>(1u << (rng() % 8));
+			if (what < 3) // a register of the environment itself, up to the transfer registers
+			{
+				const size_t at = rng() % 88;
+				e[at] ^= bit;
+				marks.Env(GSEnvironmentMarks::Block(at));
+			}
+			else if (what < 5) // a transfer register
+			{
+				e[88 + rng() % 32] ^= bit;
+				marks.EnvTransferRegs();
+			}
+			else if (what < 9) // a register of a context
+			{
+				const size_t at = rng() % 96;
+				e[base + at] ^= bit;
+				marks.Env(GSEnvironmentMarks::ContextBlock(ctx, at));
+			}
+			else if (what == 9) // a register that moves the scissor or the offsets
+			{
+				e[base + rng() % 96] ^= bit;
+				e[base + 96 + rng() % (sizeof(env.CTXT[0].scissor) + sizeof(env.CTXT[0].offset))] ^= bit;
+				marks.Env(GSEnvironmentMarks::WholeContext(ctx));
+			}
+			else if (what < 13)
+			{
+				SnapshotDrawingEnvironment(prev, env, ctx, both);
+				marks.Snapshot(ctx, both);
+			}
+			else if (what == 13) // the scan mask cleared in both
+			{
+				const size_t at = static_cast<size_t>(reinterpret_cast<u8*>(&env.SCANMSK) - e);
+				e[at] = p[at] = 0;
+				marks.Env(GSEnvironmentMarks::Block(at));
+				marks.Prev(GSEnvironmentMarks::Block(at));
+			}
+			else if (what == 14 && rng() % 64 == 0) // a reset
+			{
+				std::memcpy(&prev, &env, sizeof(env));
+				marks.All();
+			}
+			else
+			{
+				compared += std::popcount(marks.PrevUnsent()) + std::popcount(marks.EnvUnsent());
+				records++;
+				DeltaDrawingEnvironment(rec[0], prev, sent[0], marks.PrevUnsent());
+				DeltaDrawingEnvironment(rec[1], env, sent[1], marks.EnvUnsent());
+				marks.Sent();
+				ASSERT_EQ(std::memcmp(&sent[0], &prev, sizeof(prev)), 0) << "draw environment, step " << step;
+				ASSERT_EQ(std::memcmp(&sent[1], &env, sizeof(env)), 0) << "next environment, step " << step;
+			}
+		}
+		// Marking everything would pass the above and save nothing.
+		EXPECT_LT(compared, records * 18);
 	}
 }

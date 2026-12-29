@@ -1155,6 +1155,14 @@ struct alignas(32) GIFPath
 	GSVector4i regs;
 	GIFPackedLayout layout;
 
+	// The last tag taken apart: its second word and its registers, which are all
+	// that nreg, type, regs and layout above follow from. `last_times` is what a tag
+	// of the kind has its loop count multiplied by, 0 while there is none: a path
+	// that was cleared matches nothing.
+	u64 last_regs;
+	u32 last_word1;
+	u32 last_times;
+
 	enum
 	{
 		TYPE_UNKNOWN,
@@ -1196,7 +1204,10 @@ struct alignas(32) GIFPath
 	static_assert(TYPE_RGBAQXYZF2 - TYPE_STQRGBAXYZF2 == GIF_REG_RGBAQXYZF2);
 	static_assert(TYPE_XYZ2ONLY - TYPE_STQRGBAXYZF2 == GIF_REG_XYZ2ONLY);
 
-	__forceinline void SetTag(const void* mem)
+	// Two games of three send every other vertex tag the same as the one before it,
+	// loop count and EOP apart: then what was made of that one stands, and
+	// `may_repeat` lets it. A tag without loops in between does not count.
+	__forceinline void SetTag(const void* mem, bool may_repeat = true)
 	{
 		const GIFTag* RESTRICT src = (const GIFTag*)mem;
 
@@ -1213,6 +1224,18 @@ struct alignas(32) GIFPath
 		if (nloop == 0)
 			return;
 
+		u64 packed_regs;
+		std::memcpy(&packed_regs, &src->REGS, sizeof(packed_regs));
+		if (packed_regs == last_regs && b == last_word1 && last_times != 0 && may_repeat)
+		{
+			nloop *= last_times;
+			reg = 0; // PATH1 may have dropped the last tag in the middle of a record
+			return;
+		}
+		last_regs = packed_regs;
+		last_word1 = b;
+		last_times = 1;
+
 		GSVector4i v = GSVector4i::loadl(&src->REGS); // REGS not stored to tag.REGS, only into this->regs, restored before saving the state though
 
 		nreg = (b & 0xf0000000) ? (b >> 28) : 16; // src->NREG
@@ -1225,10 +1248,8 @@ struct alignas(32) GIFPath
 		{
 #if defined(ARCH_ARM64)
 			// Every register nibble is A+D, checked on the packed word to avoid a movemask on NEON.
-			u64 regs64;
-			std::memcpy(&regs64, &src->REGS, sizeof(regs64));
 			const u64 used = (nreg == 16) ? ~0ULL : ((1ULL << (nreg * 4)) - 1);
-			const bool ad_only = ((regs64 ^ 0xEEEEEEEEEEEEEEEEULL) & used) == 0;
+			const bool ad_only = ((packed_regs ^ 0xEEEEEEEEEEEEEEEEULL) & used) == 0;
 #else
 			const bool ad_only = regs.eq8(GSVector4i(0x0e0e0e0e)).mask() == (1 << nreg) - 1;
 #endif
@@ -1304,6 +1325,7 @@ struct alignas(32) GIFPath
 						{
 							nreg = 2;
 							nloop *= 2;
+							last_times = 2;
 							layout = {2, 0, 0, 1};
 						}
 						break;
@@ -1322,6 +1344,7 @@ struct alignas(32) GIFPath
 							type = TYPE_STQRGBAXYZF2;
 							nreg = 3;
 							nloop *= 3;
+							last_times = 3;
 						}
 						break;
 					case 10:
@@ -1335,6 +1358,7 @@ struct alignas(32) GIFPath
 							type = TYPE_STQRGBAXYZF2;
 							nreg = 3;
 							nloop *= 4;
+							last_times = 4;
 						}
 						break;
 					case 13:
@@ -1361,6 +1385,15 @@ struct alignas(32) GIFPath
 				}
 			}
 		}
+	}
+
+	// For the checks: what the next tag's qwords will be taken by is the same. The layout is only read for the types past
+	// the two contiguous ones; for those, and for a tag nothing fuses, it holds whatever the last one left.
+	bool SameTagAs(const GIFPath& o) const
+	{
+		return tag.U32[0] == o.tag.U32[0] && tag.U32[1] == o.tag.U32[1] && nloop == o.nloop && nreg == o.nreg && reg == o.reg &&
+			   type == o.type && regs.eq(o.regs) &&
+			   (type <= TYPE_STQRGBAXYZ2 || std::memcmp(&layout, &o.layout, sizeof(layout)) == 0);
 	}
 
 	__forceinline u8 GetReg() const

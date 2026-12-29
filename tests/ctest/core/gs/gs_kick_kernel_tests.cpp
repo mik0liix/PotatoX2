@@ -37,12 +37,21 @@
 
 #include <algorithm>
 #include <cstring>
+#include <chrono>
+#include <cstdio>
 #include <memory>
 #include <random>
+#include <string>
 #include <vector>
 
 #include "GS/GS.h"
+#include "GS/GSLzma.h"
 #include "GS/GSState.h"
+#include "SaveState.h"
+#include "common/Error.h"
+#ifdef ARCH_ARM64
+#include "gs_kick_bench.h"
+#endif
 
 namespace
 {
@@ -225,6 +234,7 @@ namespace
 		using GSState::m_v;
 		using GSState::m_vertex;
 		using GSState::s_fused_kick_use_kernel;
+		using GSState::s_min_kernel_vertices;
 
 		void Configure(const KickSetup& s)
 		{
@@ -301,6 +311,70 @@ namespace
 			m_env.PRIM.PRIM = prim;
 			UpdateVertexKick();
 		}
+
+#ifdef ARCH_ARM64
+		// What GSState keeps ready for the kernel (m_kick_inv).
+		u32 ReadyBits() const { return m_kick_ready; }
+		void DropReady() { m_kick_ready = 0; }
+
+		// Whatever is marked ready is what would be made now, and the members it is made from are the current context's.
+		bool ReadyIsFresh()
+		{
+			for (u32 which = 0; which < 2; which++)
+			{
+				if (!(m_kick_ready & (1u << which)))
+					continue;
+				GSVertexKickKernel::Invariants fresh = m_kick_inv[which];
+				MakeKickInvariants(fresh, which == 1);
+				if (!KickScissorUsable() || !GSVertexKickKernel::SameReadyInvariants(m_kick_inv[which], fresh))
+					return false;
+			}
+			return m_xyof.eq(m_context->scissor.xyof) && m_cull_bounds_src.eq(m_context->scissor.cull) &&
+				m_scissor_invalid == m_context->scissor.in.rempty();
+		}
+
+		// A way round the two functions that drop the bits, which must not exist in GSState: is it seen?
+		bool SeesOffsetMovedBehindItsBack()
+		{
+			const GSVector4i was = m_xyof;
+			m_xyof = was + GSVector4i(16);
+			const bool seen = !ReadyIsFresh();
+			m_xyof = was;
+			return seen;
+		}
+
+		void MoveScissor(u32 ctxt, u32 x0, u32 y0, u32 x1, u32 y1)
+		{
+			GSDrawingContext& ctx = m_env.CTXT[ctxt];
+			ctx.SCISSOR.SCAX0 = x0;
+			ctx.SCISSOR.SCAY0 = y0;
+			ctx.SCISSOR.SCAX1 = x1;
+			ctx.SCISSOR.SCAY1 = y1;
+			ctx.UpdateScissor();
+			UpdateScissor();
+		}
+
+		void MoveOffset(u32 ctxt, u32 ofx, u32 ofy)
+		{
+			GSDrawingContext& ctx = m_env.CTXT[ctxt];
+			ctx.XYOFFSET.OFX = ofx;
+			ctx.XYOFFSET.OFY = ofy;
+			ctx.UpdateScissor();
+			UpdateScissor();
+		}
+
+		void WritePrimBits(u32 ctxt, u32 iip, u32 tme, u32 fst)
+		{
+			m_env.PRIM.CTXT = ctxt;
+			m_env.PRIM.IIP = iip;
+			m_env.PRIM.TME = tme;
+			m_env.PRIM.FST = fst;
+			UpdateContext();
+		}
+
+		void SetGrid(int shift) { SetCullGrid(GSVertexKernels::MakeCullGrid(shift, (shift == 4) ? 4 : 0)); }
+		void EndDraw() { Flush(GSFlushReason::CONTEXTCHANGE); }
+#endif
 
 		// Kick one handler call's worth of the stream. `size` is in registers, i.e.
 		// three per vertex, exactly as Transfer hands it to the fused handler.
@@ -442,6 +516,80 @@ namespace
 			}
 		}
 
+		// A dump's draws: counted, and hashed where two runs are to be compared, and nothing of the draw executor run.
+		bool m_count_draws = false;
+		bool m_hash_draws = false;
+		u64 m_draw_vertices = 0, m_draw_indices = 0, m_draw_hash = 0;
+
+		void HashDraw(const void* data, size_t bytes)
+		{
+			const u32* w = static_cast<const u32*>(data);
+			for (size_t i = 0; i < bytes / sizeof(u32); i++)
+				m_draw_hash = (m_draw_hash ^ w[i]) * 0x100000001B3ull;
+		}
+
+		bool SkipDecidedDraw() override
+		{
+			if (!m_count_draws)
+				return false;
+			m_draws++;
+			m_draw_vertices += m_vertex->tail;
+			m_draw_indices += m_index->tail;
+			if (m_hash_draws)
+			{
+				const u32 head[2] = {PRIM->U32[0], m_index->tail};
+				HashDraw(head, sizeof(head));
+				for (u32 i = 0; i < m_index->tail; i++)
+				{
+					const u32 at = m_index->buff[i];
+					HashDraw(&at, sizeof(at));
+					HashDraw(&m_vertex->buff[at], sizeof(GSVertex));
+				}
+				HashDraw(&temp_draw_rect, sizeof(temp_draw_rect));
+#ifdef ARCH_ARM64
+				if (m_vertex->fmm_valid)
+				{
+					// As in ExpectSameKickResult: the two lower lanes of the colour bounds are not kept by everyone.
+					GSVertexKernels::FmmAcc a = m_vertex->fmm_acc;
+					a.cmin.U64[0] = a.cmax.U64[0] = 0;
+					HashDraw(&a, sizeof(a));
+				}
+#endif
+			}
+			return true;
+		}
+
+		// A dump's state, at native resolution.
+		bool LoadState(const std::vector<u8>& state)
+		{
+			const freezeData fd = {static_cast<int>(state.size()), const_cast<u8*>(state.data())};
+			m_nativeres = true;
+			if (Defrost(&fd) != 0)
+				return false;
+			SetCullGrid(GSVertexKernels::MakeCullGrid(4, 4));
+			UpdateContext();
+			UpdateVertexKick();
+			// Nothing of the run before is left: no window and no register that waits for a draw.
+			m_vertex->head = m_vertex->tail = m_vertex->next = 0;
+			m_index->tail = 0;
+			m_dirty_gs_regs = 0;
+			return true;
+		}
+
+		void EndFrame() { Flush(GSFlushReason::VSYNC); }
+
+		void FeedPacketOn(int path, const void* mem, u32 qwords)
+		{
+			const u8* const m = static_cast<const u8*>(mem);
+			switch (path)
+			{
+				case 0: Transfer<0>(m, qwords); break;
+				case 1: Transfer<1>(m, qwords); break;
+				case 2: Transfer<2>(m, qwords); break;
+				default: Transfer<3>(m, qwords); break;
+			}
+		}
+
 		// One GIF packet through Transfer, tag and all. This is the only shape
 		// that drives SetTag, the type dispatch and the fused handler as one
 		// thing, which is what the base binary and the lane actually differ by.
@@ -459,6 +607,12 @@ namespace
 			Transfer<2>(static_cast<const u8*>(mem), qwords);
 		}
 
+		// The same on the path a VU1 thread's packets take.
+		void FeedPacketVu1(const void* mem, u32 qwords)
+		{
+			Transfer<3>(static_cast<const u8*>(mem), qwords);
+		}
+
 		using GSState::UnpublishLayoutHandlers;
 
 		// The routing predicate itself, so a test can assert which case it is
@@ -468,6 +622,27 @@ namespace
 			int tex_layer = 0;
 			return IsAutoFlushDraw(prim, tex_layer);
 		}
+	};
+
+	// What the kernel is given and which of its parts are off; every test that moves them restores them.
+	class KickSwitchGuard
+	{
+	public:
+		KickSwitchGuard()
+			: m_min(KickProbe::s_min_kernel_vertices)
+			, m_off(GSState::KickOffBits())
+		{
+		}
+		~KickSwitchGuard() { Set(m_off, m_min); }
+
+		static void Set(u32 off, u32 min)
+		{
+			GSState::SetKickOffBits(off);
+			KickProbe::s_min_kernel_vertices = min;
+		}
+
+	private:
+		u32 m_min, m_off;
 	};
 
 	std::unique_ptr<KickProbe> MakeProbe(const KickSetup& s, u32 prim, bool use_kernel)
@@ -597,8 +772,13 @@ namespace
 		EXPECT_EQ(a.m_vertex->fmm_watermark, b.m_vertex->fmm_watermark) << "fmm_watermark";
 		if (a.m_vertex->fmm_valid && b.m_vertex->fmm_valid)
 		{
-			EXPECT_TRUE(SameBytes("fmm_acc", &a.m_vertex->fmm_acc, &b.m_vertex->fmm_acc,
-				sizeof(GSVertexKernels::FmmAcc)));
+			// Of the colour bounds only lane 2 is a colour, and it is all FmmFinish
+			// reads. The kernel's paired fold does not keep the bounds of the bytes of
+			// S and T, lanes 0 and 1; lane 3, the bytes of Q, it does.
+			GSVertexKernels::FmmAcc fa = a.m_vertex->fmm_acc, fb = b.m_vertex->fmm_acc;
+			fa.cmin.U64[0] = fa.cmax.U64[0] = 0;
+			fb.cmin.U64[0] = fb.cmax.U64[0] = 0;
+			EXPECT_TRUE(SameBytes("fmm_acc", &fa, &fb, sizeof(GSVertexKernels::FmmAcc)));
 		}
 
 		EXPECT_TRUE(SameBytes("temp_draw_rect", &a.temp_draw_rect, &b.temp_draw_rect, sizeof(GSVector4i)));
@@ -1912,6 +2092,86 @@ TEST(GifSetTag, ContiguousTriplesAreUnchanged)
 	EXPECT_EQ(ClassifyTag({0xE, 0xE, 0xE, 0xE}).type, static_cast<u32>(GIFPath::TYPE_ADONLY));
 }
 
+// A tag that repeats the last keeps what was made of it. One path takes a long
+// random run of tags and is held, after each, to a clean one that takes that tag
+// alone. In between comes whatever else touches a path: a tag without loops, a
+// record PATH1 dropped half way, a reset, and a saved state's stamp on the tag.
+TEST(GifSetTag, RepeatedTagStandsForItself)
+{
+	const std::vector<std::vector<u8>> descs = {{2, 1, 4}, {2, 1, 5}, {3, 1, 4}, {0xE}, {0xE, 0xE, 0xE}, {5}, {2, 5}, {1, 4}, {2, 5, 2, 5},
+		{3, 4, 3, 4}, {2, 1, 4, 2, 1, 4, 2, 1, 4}, {2, 1, 4, 2, 1, 4, 2, 1, 4, 2, 1, 4}, {2, 0xF, 1, 0xF, 4}, {0xF, 1, 5}, {2, 1, 5, 2, 1},
+		std::vector<u8>(16, 0), std::vector<u8>(16, 0xE)};
+	std::mt19937 rng(20261231);
+	GIFPath kept = {};
+	std::vector<u8> d = descs[0];
+	GIFTag t = MakePackedTag(d, 1);
+	u32 stood = 0, multiplied = 0;
+	for (u32 step = 0; step < 40000; step++)
+	{
+		if (rng() % 2)
+		{
+			t = MakePackedTag(descs[rng() % descs.size()], 1);
+			if (rng() % 8 == 0) // the same registers another way
+				t.FLG = GIF_FLG_REGLIST + rng() % 2;
+			t.PRE = rng() & 1;
+			t.PRIM = (rng() % 4 == 0) ? rng() : 0x1C;
+			if (rng() % 16 == 0) // nothing but its registers tells it from the one before
+				t.REGS ^= 1ull << (rng() % 64);
+		}
+		t.NLOOP = (rng() % 10 == 0) ? 0 : (1 + rng() % 0x1FFF);
+		t.EOP = rng() & 1;
+
+		GIFPath marked = kept;
+		marked.type = 0x777;
+		marked.SetTag(&t);
+		if (t.NLOOP != 0 && marked.type == 0x777)
+		{
+			stood++;
+			multiplied += marked.last_times > 1;
+		}
+
+		kept.SetTag(&t);
+		if (t.NLOOP != 0)
+		{
+			GIFPath fresh = {};
+			fresh.SetTag(&t, false);
+			ASSERT_TRUE(kept.SameTagAs(fresh)) << "step " << step << ", word " << t.U32[1];
+		}
+		else
+		{
+			ASSERT_EQ(kept.nloop, 0u);
+			ASSERT_EQ(kept.tag.EOP, t.EOP);
+		}
+
+		const u32 what = rng() % 64;
+		if (what < 4 && kept.nreg > 1)
+			kept.reg = 1;
+		else if (what == 4)
+			std::memset(static_cast<void*>(&kept), 0, sizeof(kept));
+		else if (what < 8)
+		{
+			kept.tag.NREG = kept.nreg;
+			kept.tag.REGS = 0;
+		}
+		kept.nloop = 0;
+	}
+	EXPECT_GT(stood, 10000u);
+	EXPECT_GT(multiplied, 1000u);
+
+	// Off means off, and a cleared path takes nothing for a repeat, a tag of zeroes and a loop count included.
+	kept.SetTag(&t);
+	kept.type = 0x777;
+	t.NLOOP = 5;
+	kept.SetTag(&t, false);
+	EXPECT_NE(kept.type, 0x777u);
+	GIFPath clear = {};
+	GIFTag zero = {};
+	zero.NLOOP = 5;
+	clear.SetTag(&zero);
+	EXPECT_EQ(clear.nloop, 5u);
+	EXPECT_EQ(clear.nreg, 16u);
+}
+
 TEST(GifSetTag, SinglePositionLayout)
 {
 	const GIFPath p = ClassifyTag({5});
@@ -2763,6 +3023,50 @@ TEST(GsKickKernel, LayoutsMatchThroughTransfer)
 	}
 }
 
+// Repeated tags through Transfer, with and without register writes between them
+// and with the packet cut anywhere, against the same with every tag taken apart.
+TEST(GsKickKernel, RepeatedTagsMatchThroughTransfer)
+{
+	const KickSwitchGuard restore;
+	const u32 off = GSState::KickOffBits() & ~static_cast<u32>(GSVertexKickKernel::kOffTagRepeat);
+	const DrawBufferingGuard guard(false);
+	const AutoFlushGuard af_guard(GSHWAutoFlushLevel::Disabled);
+	const LayoutCase repeated_stq = {"4:2,5,2,5", {2, 5, 2, 5}, {2, 0, 0, 1}, GSVertexKernels::PackedLayout::PairSTQXYZ2};
+	std::mt19937 rng(9850);
+	for (const LayoutCase* lc : {&kNopTriple40, &kPairSTQ, &kPairUV, &kPairRGBAQ, &kUvTriple, &repeated_stq})
+	{
+		for (u32 prim : {GS_TRIANGLESTRIP, GS_SPRITE})
+		{
+			for (const bool regs : {false, true})
+			{
+				SCOPED_TRACE(::testing::Message() << lc->name << " prim=" << prim << " regs=" << regs);
+				const std::vector<GIFPackedReg> packet = BuildPacket(*lc, MakeStream(240, AdcPattern::Stuntman, rng()), 8, regs);
+				std::vector<u32> cuts;
+				for (u32 at = 0; at < packet.size();)
+				{
+					cuts.push_back(std::min<u32>(static_cast<u32>(packet.size()) - at, 1 + rng() % 60));
+					at += cuts.back();
+				}
+				auto run = [&](u32 bits) {
+					GSState::SetKickOffBits(bits);
+					auto p = MakeProbe(KickSetup{}, prim, true);
+					SeedLatchedState(*p);
+					u32 at = 0;
+					for (const u32 n : cuts)
+					{
+						p->FeedPacketPath3(&packet[at], n);
+						at += n;
+					}
+					return p;
+				};
+				auto apart = run(off | GSVertexKickKernel::kOffTagRepeat);
+				auto kept = run(off);
+				ExpectSameKickResult(*apart, *kept);
+			}
+		}
+	}
+}
+
 // The repeated pair, which only SetTag can produce: a four-register tag holding
 // {a, XYZ2} twice, reinterpreted to nreg 2 with nloop doubled.
 TEST(GsKickKernel, RepeatedPairThroughTransferMatchesTheReplay)
@@ -3155,6 +3459,103 @@ TEST(GsKickKernel, LayoutDrawStartFlushesAtTheSameVertex)
 }
 
 #ifdef ARCH_ARM64
+// What GSState keeps ready from chunk to chunk must never be stale, whichever way the scissor, the offset, the grid or
+// the context move: a register write to either context, a PRIM write that changes the context, a draw that moves the
+// environment in the middle of a call, a reset of either kind, a loaded state. Two parsers walk the same way; one keeps
+// its bits, the other has them dropped before every call. After every step the kept values are held to fresh ones, and
+// after every call the two parsers to each other.
+TEST(GsKickKernel, ReadyInvariantsAreNeverStale)
+{
+	if (GSState::KickOffBits() & GSVertexKickKernel::kOffReady)
+		GTEST_SKIP() << "gskickoff has them made anew: nothing is kept";
+
+	std::mt19937 rng(20261230);
+	KickSetup s;
+	s.tme = 1;
+	const DrawBufferingGuard guard(false);
+	const AutoFlushGuard af_guard(s.autoflush);
+	auto kept = MakeProbe(s, GS_TRIANGLESTRIP, true);
+	auto anew = MakeProbe(s, GS_TRIANGLESTRIP, true);
+	KickProbe* const both[2] = {kept.get(), anew.get()};
+
+	std::vector<u8> state[2];
+	freezeData fd[2] = {};
+	for (int i = 0; i < 2; i++)
+	{
+		ASSERT_EQ(both[i]->Freeze(&fd[i], true), 0);
+		state[i].resize(static_cast<size_t>(fd[i].size));
+		fd[i].data = state[i].data();
+		ASSERT_EQ(both[i]->Freeze(&fd[i], false), 0);
+	}
+
+	u32 calls = 0, calls_ready = 0, dropped = 0;
+	for (int step = 0; step < 6000; step++)
+	{
+		const u32 what = rng() % 256;
+		const u32 a = rng(), b = rng(), c = rng();
+		const u32 before = kept->ReadyBits();
+		if (what < 128)
+		{
+			const u32 prim = (a % 3 == 0) ? GS_SPRITE : (a % 3 == 1) ? GS_TRIANGLELIST : GS_TRIANGLESTRIP;
+			const u32 length = 6 + b % 150;
+			const std::vector<GIFPackedReg> stream = EncodeStream(MakeStream(length, AdcPattern::Stuntman, 50000 + step), false);
+			calls++;
+			calls_ready += (before & ((prim == GS_SPRITE) ? 2u : 1u)) != 0;
+			anew->DropReady();
+			for (KickProbe* p : both)
+			{
+				p->m_draw_moves_environment = (c % 4) == 0;
+				p->SetPrim(prim);
+				p->KickCallDyn(prim, stream.data(), length * 3, false);
+			}
+			ASSERT_TRUE(kept->ReadyIsFresh()) << "after the call of step " << step;
+			ExpectSameKickResult(*kept, *anew);
+			ASSERT_FALSE(::testing::Test::HasFailure()) << "step " << step;
+			for (KickProbe* p : both)
+				p->EndDraw();
+		}
+		else
+		{
+			for (int i = 0; i < 2; i++)
+			{
+				KickProbe& p = *both[i];
+				if (what < 160)
+					p.MoveScissor(a % 2, b % 64, (b >> 8) % 64, (b & 0x10000) ? 639 : 400 + (b >> 20) % 200, 447);
+				else if (what < 164) // an empty scissor
+					p.MoveScissor(a % 2, 200, 200, 100, 100);
+				else if (what < 192)
+					p.MoveOffset(a % 2, b % 512, (b >> 16) % 512);
+				else if (what < 232)
+					p.WritePrimBits(a % 2, b & 1, (b >> 1) & 1, (b >> 2) & 1);
+				else if (what < 252)
+					p.SetGrid((c % 3 == 0) ? 0 : (c % 3 == 1) ? 2 : 4);
+				else if (what < 254)
+				{
+					p.Reset((c & 1) != 0);
+					ASSERT_TRUE(p.ReadyIsFresh()) << "reset, step " << step;
+					p.Configure(s);
+				}
+				else
+				{
+					ASSERT_EQ(p.Defrost(&fd[i]), 0);
+				}
+			}
+			dropped += before != 0 && kept->ReadyBits() == 0;
+		}
+		ASSERT_TRUE(kept->ReadyIsFresh()) << "step " << step << " of kind " << what;
+	}
+
+	// The bits do live on between calls, and do get dropped; and a move behind GSState's back would have been seen.
+	EXPECT_GT(calls_ready, calls / 16);
+	EXPECT_GT(dropped, 100u);
+	kept->Configure(s);
+	const std::vector<GIFPackedReg> stream = EncodeStream(MakeStream(30, AdcPattern::None, 1), false);
+	kept->SetPrim(GS_TRIANGLESTRIP);
+	kept->KickCallDyn(GS_TRIANGLESTRIP, stream.data(), 90, false);
+	ASSERT_NE(kept->ReadyBits(), 0u);
+	EXPECT_TRUE(kept->SeesOffsetMovedBehindItsBack());
+}
+
 // One class of the four-wide decision worked by hand: a strip on the native grid,
 // scissor (0,0)-(639,447), no offset. It pins the pass's interface, so a second
 // implementation of the pass has a first case to be held to.
@@ -3207,5 +3608,538 @@ TEST(GsKickKernel, DecideVectorWorkedExample)
 	EXPECT_EQ(out.miny, 100 * 16);
 	EXPECT_EQ(out.maxx, 4000 * 16);
 	EXPECT_EQ(out.maxy, 300 * 16);
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Short tags: the kernel wherever it begins, kMinKernelVertices or not.
+// ---------------------------------------------------------------------------
+
+// Calls of one to eight vertices, windows carried on from one to the next, with
+// the kernel let in from one, three, four and five.
+TEST(GsKickKernel, ShortCallsMatchWhereverTheKernelBegins)
+{
+	const KickSwitchGuard restore;
+	const std::vector<u32> sizes = {3, 4, 5, 1, 3, 3, 2, 6, 4, 4, 5, 5, 7, 1, 1, 8, 3, 4, 2, 5};
+	u32 seed = 21000;
+	for (const u32 least : {1u, 3u, 4u, 5u})
+	{
+		for (const u32 off : {0u, static_cast<u32>(GSVertexKickKernel::kOffReady)})
+		{
+			KickSwitchGuard::Set(off, least);
+			for (const u32 prim : {GS_TRIANGLESTRIP, GS_TRIANGLELIST, GS_SPRITE})
+			{
+				for (const bool xyzf2 : {false, true})
+				{
+					for (const AdcPattern adc : {AdcPattern::None, AdcPattern::Stuntman, AdcPattern::Katamari})
+					{
+						for (const u32 variant : {0u, 1u, 2u, 3u})
+						{
+							KickSetup s;
+							s.tme = variant != 0;
+							s.fst = variant == 2;
+							s.cull_shift = (variant == 3) ? 2 : 4;
+							SCOPED_TRACE(::testing::Message() << "from " << least << ", gskickoff " << off << ", prim=" << prim << " xyzf2="
+								<< xyzf2 << " adc=" << static_cast<int>(adc) << " variant=" << variant);
+							const std::vector<VertexSpec> verts = MakeStream(76, adc, seed++);
+							RunAndCompare(s, prim, xyzf2, verts, sizes);
+							KickSetup af = AutoFlushInertSetup();
+							RunAndCompare(af, prim, xyzf2, verts, sizes, true, false, true);
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+#ifdef ARCH_ARM64
+namespace
+{
+	// The tags of a scene: textured Gouraud strips, {STQ, RGBAQ, XYZF2}, each with
+	// a PRIM of its own and two vertices that draw nothing. The shares are what
+	// KICKSTAT gave for three games. A tag that does not repeat the last has an
+	// A+D tag before it, writing no register; that is as near as this comes to
+	// what stands between them in a game.
+	struct TagScene
+	{
+		const char* name;
+		u32 share[8];     // of the vertex tags, in thousandths, by the ranges below
+		u32 range[8][2];
+		u32 draw_vertices;
+		u32 rejected;     // tags wholly off the screen, thousandths
+		u32 crossing;     // tags across its edge, thousandths
+		u32 repeated;     // tags that repeat the one before, thousandths
+	};
+	constexpr TagScene kTagScenes[] = {
+		{"God of War II", {15, 15, 15, 47, 31, 457, 397, 23}, {{3, 3}, {4, 4}, {5, 5}, {6, 15}, {16, 31}, {32, 63}, {64, 127}, {128, 128}},
+			944, 110, 270, 477},
+		{"SpongeBob", {7, 7, 6, 62, 107, 454, 357, 0}, {{3, 3}, {4, 4}, {5, 5}, {6, 15}, {16, 31}, {32, 55}, {64, 76}, {128, 128}},
+			160, 90, 110, 655},
+		{"Dragon Ball", {107, 188, 153, 337, 184, 31, 0, 0}, {{3, 3}, {4, 4}, {5, 5}, {6, 13}, {16, 31}, {32, 63}, {64, 127}, {128, 128}},
+			35, 160, 60, 25},
+	};
+
+	struct TagPacket
+	{
+		u32 at; // its first qword in the stream
+		u32 qwords;
+		bool ends_draw;
+	};
+
+	struct TagStream
+	{
+		std::vector<GIFPackedReg> qwords;
+		std::vector<TagPacket> packets; // a Transfer call each
+		u64 tags = 0, vertices = 0;
+	};
+
+	constexpr u32 kTagOffsetX = 1728 * 16, kTagOffsetY = 1824 * 16;
+
+	KickSetup TagSceneSetup()
+	{
+		KickSetup s;
+		s.ofx = kTagOffsetX;
+		s.ofy = kTagOffsetY;
+		s.tme = 1;
+		return s;
+	}
+
+	TagStream MakeTagStream(const TagScene& scene, size_t bytes, u32 tags_a_packet, u32 seed)
+	{
+		std::mt19937 rng(seed);
+		TagStream s;
+		s.qwords.reserve(bytes / sizeof(GIFPackedReg) + 512);
+		u32 in_draw = 0, in_packet = 0, packet_at = 0;
+		const auto end_packet = [&](bool ends_draw) {
+			s.packets.push_back({packet_at, static_cast<u32>(s.qwords.size()) - packet_at, ends_draw});
+			packet_at = static_cast<u32>(s.qwords.size());
+			in_packet = 0;
+		};
+		while (s.qwords.size() * sizeof(GIFPackedReg) < bytes)
+		{
+			u32 pick = rng() % 1000, size = 0;
+			while (size < 7 && pick >= scene.share[size])
+				pick -= scene.share[size++];
+			const u32 lo = scene.range[size][0], hi = scene.range[size][1];
+			const u32 count = lo + rng() % (hi - lo + 1);
+
+			if (rng() % 1000 >= scene.repeated)
+				AppendRegWrite(s.qwords, 0x0F, 0);
+
+			GIFTag tag = MakePackedTag({GIF_REG_STQ, GIF_REG_RGBA, GIF_REG_XYZF2}, count);
+			tag.PRE = 1;
+			tag.PRIM = GS_TRIANGLESTRIP | 8 /* IIP */ | 16 /* TME */;
+			GIFPackedReg t = {};
+			std::memcpy(&t, &tag, sizeof(tag));
+			s.qwords.push_back(t);
+
+			// A strip that wanders right in a zigzag: inside the screen, over its left edge, or off it.
+			const u32 where = rng() % 1000;
+			int x = (100 + static_cast<int>(rng() % 200)) * 16;
+			if (where < scene.rejected)
+				x = -1200 * 16;
+			else if (where < scene.rejected + scene.crossing)
+				x = -static_cast<int>(count) * 16;
+			int y = (60 + static_cast<int>(rng() % 300)) * 16;
+			for (u32 i = 0; i < count; i++)
+			{
+				x += 16 + static_cast<int>(rng() % 32);
+				y += ((i & 1) ? -1 : 1) * (120 + static_cast<int>(rng() % 48));
+				VertexSpec v = {};
+				v.x = static_cast<u16>(x + static_cast<int>(kTagOffsetX));
+				v.y = static_cast<u16>(y + static_cast<int>(kTagOffsetY));
+				v.z = rng();
+				v.rgba = rng();
+				v.fog = rng() & 0xFF;
+				v.s = static_cast<float>(static_cast<int>(rng() % 2000) - 1000) / 64.0f;
+				v.t = static_cast<float>(static_cast<int>(rng() % 2000) - 1000) / 64.0f;
+				v.q = 1.0f + static_cast<float>(rng() % 100) / 32.0f;
+				v.adc = i < 2;
+				GIFPackedReg r[3];
+				EncodeVertex(r, v, true);
+				s.qwords.insert(s.qwords.end(), r, r + 3);
+			}
+
+			s.tags++;
+			s.vertices += count;
+			in_draw += count;
+			const bool ends_draw = in_draw >= scene.draw_vertices;
+			if (ends_draw)
+				in_draw = 0;
+			if (ends_draw || ++in_packet == tags_a_packet)
+				end_packet(ends_draw);
+		}
+		if (packet_at != s.qwords.size())
+			end_packet(true);
+		s.packets.back().ends_draw = true;
+		return s;
+	}
+
+	// The draw is dropped rather than drawn: this is about what comes before.
+	void DropDraw(KickProbe& p)
+	{
+		p.m_vertex->head = p.m_vertex->tail = p.m_vertex->next = 0;
+		p.m_index->tail = 0;
+	}
+
+	// The stream once through. Returns the indices written, so that both sides can be seen to do the same.
+	__noinline u64 RunTagStream(const TagStream& s, KickProbe& p)
+	{
+		u64 indices = 0;
+		for (const TagPacket& k : s.packets)
+		{
+			p.FeedPacketVu1(&s.qwords[k.at], k.qwords);
+			if (k.ends_draw)
+			{
+				indices += p.m_index->tail;
+				DropDraw(p);
+			}
+		}
+		return indices;
+	}
+
+	// The registers settled: after a real draw nothing is dirty, so no tag of the stream ends one.
+	std::unique_ptr<KickProbe> MakeTagProbe(const TagStream& s)
+	{
+		auto p = MakeProbe(TagSceneSetup(), GS_TRIANGLESTRIP, true);
+		for (size_t i = 0; i < s.packets.size() && p->m_index->tail == 0; i++)
+			p->FeedPacketVu1(&s.qwords[s.packets[i].at], s.packets[i].qwords);
+		p->EndDraw();
+		DropDraw(*p);
+		p->m_draws = 0;
+		return p;
+	}
+} // namespace
+
+// Whole packets of a scene through Transfer: a vertex at a time, and the kernel
+// from three vertices, held to each other at every packet's end.
+TEST(GsKickKernel, ShortTagsMatchThroughTransfer)
+{
+	const KickSwitchGuard restore;
+	const DrawBufferingGuard guard(false);
+	const AutoFlushGuard af_guard(GSHWAutoFlushLevel::Disabled);
+	for (const TagScene& scene : kTagScenes)
+	{
+		const TagStream s = MakeTagStream(scene, 128u << 10, 8, 22000);
+		KickSwitchGuard::Set(0, 3);
+		auto one_by_one = MakeTagProbe(s);
+		auto kernel = MakeTagProbe(s);
+		u64 indices = 0;
+		for (size_t i = 0; i < s.packets.size(); i++)
+		{
+			const TagPacket& k = s.packets[i];
+			KickProbe::s_fused_kick_use_kernel = false;
+			one_by_one->FeedPacketVu1(&s.qwords[k.at], k.qwords);
+			KickProbe::s_fused_kick_use_kernel = true;
+			kernel->FeedPacketVu1(&s.qwords[k.at], k.qwords);
+			SCOPED_TRACE(::testing::Message() << scene.name << ", packet " << i);
+			ExpectSameKickResult(*one_by_one, *kernel);
+			ASSERT_FALSE(::testing::Test::HasFailure());
+			indices += kernel->m_index->tail;
+			if (k.ends_draw)
+			{
+				DropDraw(*one_by_one);
+				DropDraw(*kernel);
+			}
+		}
+		EXPECT_GT(indices, 0u);
+		EXPECT_EQ(kernel->m_draws, 0u) << "the stopwatches below take it that nothing in the stream ends a draw";
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Not tests: stopwatches for whole packets, tag, PRIM write and all, where
+// GsKickBench.SwitchablePartsOldAgainstNew has the kernel's chunks alone.
+// Skipped unless KICK_BENCH=1; KICK_BENCH_CPU and KICK_BENCH_QUADS as there.
+//
+// The invented scenes are nothing like the games in one respect: there every strip
+// is drawn whole or not at all, and in the games' dumps four chunks of five (Dragon
+// Ball: one of two) are drawn in part, by ADC and repeated positions inside them.
+// What a change gives a game, DumpOldAgainstNew says.
+//
+// KICK_BENCH_MIN, KICK_BENCH_MIN_OLD: the fewest vertices the kernel is given on
+// the new side and on the old one (6). KICK_BENCH_NEW, KICK_BENCH_OFF:
+// the KickOff bits set on either (none). KICK_BENCH_TAGS: vertex tags a Transfer
+// call (8).
+// ---------------------------------------------------------------------------
+namespace
+{
+	struct TagSide
+	{
+		u32 off, least;
+	};
+
+	// One line: the scene with the new side's settings against the old one's.
+	void TimeTagScene(const TagScene& scene, const char* what, size_t bytes, u32 tags_a_packet, const TagSide (&side)[2], int quads, int cpu)
+	{
+		const TagStream s = MakeTagStream(scene, bytes, tags_a_packet, 23000);
+		KickSwitchGuard::Set(side[0].off, side[0].least);
+		auto p = MakeTagProbe(s);
+		const u64 indices = RunTagStream(s, *p);
+		KickSwitchGuard::Set(side[1].off, side[1].least);
+		if (indices == 0 || RunTagStream(s, *p) != indices)
+		{
+			std::printf("KICKBENCH %s: the sides differ\n", scene.name);
+			return;
+		}
+
+		using Clock = std::chrono::steady_clock;
+		int turns = 1;
+		const auto slice = [&](int which) {
+			KickSwitchGuard::Set(side[which].off, side[which].least);
+			const Clock::time_point t0 = Clock::now();
+			u64 seen = 0;
+			for (int i = 0; i < turns; i++)
+				seen += RunTagStream(s, *p);
+			const double ns = std::chrono::duration<double, std::nano>(Clock::now() - t0).count();
+			if (seen != indices * static_cast<u64>(turns))
+				std::printf("KICKBENCH %s: a pass wrote other indices\n", scene.name);
+			return ns / static_cast<double>(s.tags * turns);
+		};
+		// About ten milliseconds a slice.
+		while (slice(0) * static_cast<double>(s.tags * turns) < 1e7 && turns < (1 << 20))
+			turns *= 2;
+
+		const double clock0 = BenchClock(cpu);
+		const BenchNumbers n = BenchQuads(slice, quads);
+		const double each = static_cast<double>(s.vertices) / static_cast<double>(s.tags);
+		std::printf("KICKBENCH tags %-14s %-6s new %8.1f old %8.1f, new - old %+.1f +- %.1f (%+.2f%% +- %.2f%%) | ns a vertex tag of %.1f vertices, "
+					"%llu draws ended, clock %.3f-%.3f GHz\n",
+			scene.name, what, n.fresh, n.old, n.diff, n.error, 100 * n.diff / n.old, 100 * n.error / n.old, each,
+			static_cast<unsigned long long>(p->m_draws), clock0, BenchClock(cpu));
+		std::fflush(stdout);
+	}
+} // namespace
+
+namespace
+{
+	// A GS dump's packets, ready to be parsed again and again from memory such as
+	// the packet ring is. Every TRXDIR write is made "no transfer", so that image
+	// data is stepped over: writing it to local memory is the back thread's work.
+	struct DumpStream
+	{
+		struct Packet
+		{
+			u32 at; // its first qword
+			u32 qwords;
+			int path; // Transfer's index; -1 for a vsync
+		};
+		std::vector<u8> state;
+		std::vector<GIFPackedReg> qwords;
+		std::vector<Packet> packets;
+		u32 frames = 0;
+	};
+
+	// Walks one Transfer call's qwords as Transfer does.
+	void SilenceTransfers(GIFPath& path, bool path1_old, GIFPackedReg* q, u32 size)
+	{
+		while (size > 0)
+		{
+			if (path.nloop == 0)
+			{
+				path.SetTag(q, false);
+				q++;
+				size--;
+			}
+			else if (path.tag.FLG == GIF_FLG_PACKED)
+			{
+				bool more = true;
+				while (more && size > 0)
+				{
+					if (path.GetReg() == GIF_REG_A_D && (q->U32[2] & 0x7F) == GIF_A_D_REG_TRXDIR)
+						q->U64[0] = 3;
+					q++;
+					size--;
+					more = path.StepReg();
+				}
+			}
+			else if (path.tag.FLG == GIF_FLG_REGLIST)
+			{
+				u32 left = size * 2;
+				bool more = true;
+				while (more && left > 0)
+				{
+					left--;
+					more = path.StepReg();
+				}
+				q += size - left / 2;
+				size = left / 2;
+			}
+			else
+			{
+				const u32 n = std::min(size, path.nloop);
+				path.nloop -= n;
+				q += n;
+				size -= n;
+			}
+			if (path1_old && path.tag.EOP && path.nloop == 0)
+				break;
+		}
+		if (path1_old)
+			path.nloop = 0;
+	}
+
+	bool LoadDumpStream(const std::string& file, u32 frames, KickProbe& p, DumpStream& s)
+	{
+		Error error;
+		const std::unique_ptr<GSDumpFile> dump = GSDumpFile::OpenGSDump(file.c_str(), &error);
+		if (!dump || !dump->ReadFile(&error))
+		{
+			std::printf("KICKBENCH %s: %s\n", file.c_str(), error.GetDescription().c_str());
+			return false;
+		}
+		s.state = dump->GetStateData();
+		size_t most = 0;
+		for (const GSDumpFile::GSData& d : dump->GetPackets())
+			most += (d.id == GSDumpTypes::GSType::Transfer) ? (d.length / sizeof(GIFPackedReg)) : 0;
+		s.qwords.reserve(most);
+		if (!p.LoadState(s.state))
+		{
+			std::printf("KICKBENCH %s: its state does not load\n", file.c_str());
+			return false;
+		}
+		GIFPath paths[4] = {p.m_path[0], p.m_path[1], p.m_path[2], p.m_path[3]};
+		for (const GSDumpFile::GSData& d : dump->GetPackets())
+		{
+			if (d.id == GSDumpTypes::GSType::VSync)
+			{
+				s.packets.push_back({0, 0, -1});
+				if (++s.frames == frames)
+					break;
+				continue;
+			}
+			const int path = static_cast<int>(d.path);
+			const u32 n = static_cast<u32>(d.length / sizeof(GIFPackedReg));
+			if (d.id != GSDumpTypes::GSType::Transfer || path < 0 || path > 3 || n == 0)
+				continue;
+			const u32 at = static_cast<u32>(s.qwords.size());
+			s.qwords.resize(at + n);
+			std::memcpy(static_cast<void*>(&s.qwords[at]), d.data, n * sizeof(GIFPackedReg));
+			SilenceTransfers(paths[path], path == 0, &s.qwords[at], n);
+			s.packets.push_back({at, n, path});
+		}
+		return s.frames != 0;
+	}
+
+	// The dump's frames once through, from its first state. Returns nanoseconds, the loading of the state left out.
+	double RunDumpStream(const DumpStream& s, KickProbe& p, const TagSide& side, bool kernel, bool hash)
+	{
+		KickSwitchGuard::Set(side.off, side.least);
+		KickProbe::s_fused_kick_use_kernel = kernel;
+		p.m_count_draws = true;
+		p.m_hash_draws = hash;
+		p.LoadState(s.state);
+		p.m_draws = 0;
+		p.m_draw_vertices = p.m_draw_indices = 0;
+		p.m_draw_hash = 0xCBF29CE484222325ull;
+		using Clock = std::chrono::steady_clock;
+		const Clock::time_point t0 = Clock::now();
+		for (const DumpStream::Packet& k : s.packets)
+		{
+			if (k.path < 0)
+				p.EndFrame();
+			else
+				p.FeedPacketOn(k.path, &s.qwords[k.at], k.qwords);
+		}
+		const double ns = std::chrono::duration<double, std::nano>(Clock::now() - t0).count();
+		KickProbe::s_fused_kick_use_kernel = true;
+		return ns;
+	}
+
+	void TimeDump(const std::string& file, u32 frames, const TagSide (&side)[2], int quads, int cpu)
+	{
+		const size_t slash = file.find_last_of('/');
+		const std::string name = (slash == std::string::npos) ? file : file.substr(slash + 1);
+		auto p = MakeProbe(KickSetup{}, GS_TRIANGLESTRIP, true);
+		DumpStream s;
+		if (!LoadDumpStream(file, frames, *p, s))
+			return;
+
+		// The vertices, the indices, the bounds and the rect of every draw, whichever way they came about.
+		RunDumpStream(s, *p, {0, 0x8000}, false, true);
+		const u64 hash = p->m_draw_hash, vertices = p->m_draw_vertices, indices = p->m_draw_indices;
+		const u32 draws = p->m_draws;
+		bool same = true;
+		for (const TagSide& a : side)
+		{
+			RunDumpStream(s, *p, a, true, true);
+			same &= p->m_draw_hash == hash && p->m_draws == draws;
+		}
+		std::printf("KICKBENCH dump %s: %u frames, %.0f draws, %.0f vertices, %.0f indices a frame; both sides against a vertex at a time: %s\n",
+			name.c_str(), s.frames, static_cast<double>(draws) / s.frames, static_cast<double>(vertices) / s.frames,
+			static_cast<double>(indices) / s.frames, same ? "the same" : "THEY DIFFER");
+		if (!same || draws == 0)
+			return;
+
+		const double clock0 = BenchClock(cpu);
+		const BenchNumbers n = BenchQuads([&](int which) { return RunDumpStream(s, *p, side[which], true, false) / (1000.0 * s.frames); }, quads);
+		std::printf("KICKBENCH dump %s: new %.1f old %.1f, new - old %+.1f +- %.1f us a frame (%+.2f%% +- %.2f%%), clock %.3f-%.3f GHz\n", name.c_str(),
+			n.fresh, n.old, n.diff, n.error, 100 * n.diff / n.old, 100 * n.error / n.old, clock0, BenchClock(cpu));
+		std::fflush(stdout);
+	}
+} // namespace
+
+// Real frames: the packets of GS dumps through Transfer, tags, registers, flushes
+// and all. The draws are not executed and image data is stepped over, which leaves
+// the front thread's work without the handing of its records to the back thread.
+//
+//   KICK_BENCH_FILE: the dumps, .gs, .gs.zst or .gs.xz, with commas between
+//   KICK_BENCH_FRAMES: how many frames of each (2)
+TEST(GsKickBench, DumpOldAgainstNew)
+{
+	const char* const files = std::getenv("KICK_BENCH_FILE");
+	if (BenchEnv("KICK_BENCH", 0) == 0 || !files || !*files)
+		GTEST_SKIP() << "KICK_BENCH=1 and KICK_BENCH_FILE run it";
+	std::setvbuf(stdout, nullptr, _IOLBF, 1024);
+	const KickSwitchGuard restore;
+	const DrawBufferingGuard guard(false);
+	const AutoFlushGuard af_guard(GSHWAutoFlushLevel::Disabled);
+
+	const TagSide side[2] = {
+		{static_cast<u32>(BenchEnv("KICK_BENCH_NEW", 0)), static_cast<u32>(std::max(1, BenchEnv("KICK_BENCH_MIN", GSVertexKickKernel::kMinKernelVertices)))},
+		{static_cast<u32>(BenchEnv("KICK_BENCH_OFF", 0)), static_cast<u32>(std::max(1, BenchEnv("KICK_BENCH_MIN_OLD", GSVertexKickKernel::kMinKernelVertices)))}};
+	const int quads = std::max(2, BenchEnv("KICK_BENCH_QUADS", 20));
+	const u32 frames = static_cast<u32>(std::max(1, BenchEnv("KICK_BENCH_FRAMES", 2)));
+	const int cpu = BenchStayOnCore();
+	std::printf("KICKBENCH dump core %d, new side from %u vertices, gskickoff %u; old side from %u, gskickoff %u\n", cpu,
+		side[0].least, side[0].off, side[1].least, side[1].off);
+	const std::string all = files;
+	for (size_t at = 0; at <= all.size();)
+	{
+		const size_t end = std::min(all.find(',', at), all.size());
+		if (end != at)
+			TimeDump(all.substr(at, end - at), frames, side, quads, cpu);
+		at = end + 1;
+	}
+}
+
+// Where the kernel begins to pay: tags all of one size, the kernel on the new
+// side and a vertex at a time on the old one, with Dragon Ball's draws.
+TEST(GsKickBench, KernelAgainstVertexByVertexBySize)
+{
+	if (BenchEnv("KICK_BENCH", 0) == 0)
+		GTEST_SKIP() << "KICK_BENCH=1 runs it";
+	std::setvbuf(stdout, nullptr, _IOLBF, 1024);
+	const KickSwitchGuard restore;
+	const DrawBufferingGuard guard(false);
+	const AutoFlushGuard af_guard(GSHWAutoFlushLevel::Disabled);
+
+	const TagSide side[2] = {{static_cast<u32>(BenchEnv("KICK_BENCH_NEW", 0)), 1}, {0, 0x8000}};
+	const int quads = std::max(2, BenchEnv("KICK_BENCH_QUADS", 20));
+	const u32 tags = static_cast<u32>(std::max(1, BenchEnv("KICK_BENCH_TAGS", 8)));
+	const int cpu = BenchStayOnCore();
+	std::printf("KICKBENCH tags core %d, new side the kernel, gskickoff %u; old side a vertex at a time\n", cpu, side[0].off);
+	for (u32 size = 3; size <= 8; size++)
+	{
+		TagScene scene = kTagScenes[2];
+		char name[32];
+		std::snprintf(name, sizeof(name), "all of %u", size);
+		scene.name = name;
+		std::fill(std::begin(scene.share), std::end(scene.share), 0u);
+		scene.share[0] = 1000;
+		scene.range[0][0] = scene.range[0][1] = size;
+		TimeTagScene(scene, "stream", 2u << 20, tags, side, quads, cpu);
+	}
 }
 #endif

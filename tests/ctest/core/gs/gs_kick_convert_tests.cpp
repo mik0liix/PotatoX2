@@ -24,10 +24,20 @@
 
 #ifdef ARCH_ARM64
 
+#include "gs_kick_bench.h"
+
+#include <algorithm>
+#include <array>
+#include <cerrno>
 #include <cfloat>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <random>
+#include <sched.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <vector>
@@ -650,6 +660,569 @@ TEST(GsKickConvert, RecordUVIsMaskedAndTheRestIsCarried)
 			{
 				EXPECT_EQ(std::memcmp(&v.m[0], &inv.carry_m0, 16), 0) << kLayoutNames[layout];
 			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The paired fold (ConvertArgs::xy_known, KickOff::kOffPairFold).
+//
+// With X and Y known to the caller, the textured Gouraud loop folds Z, the fog
+// word and the colour of two vertices at a time, leaves X and Y alone, and does
+// not keep the bounds of the bytes of S and T, which nothing reads. First the
+// loop by itself, against the same oracle as above; then the whole kernel,
+// chunk after chunk, with the part on and off and against the bounds' own
+// definition.
+// ---------------------------------------------------------------------------
+namespace
+{
+	using GSBackQueue::IndexBuff;
+	using GSBackQueue::VertexBuff;
+
+	constexpr u32 kTexturedGouraud = 5; // TME and IIP, no FST
+
+	// The bytes of S and T in the colour bounds, which nothing reads.
+	void DropUnreadLanes(FmmAcc& a)
+	{
+		a.cmin.U64[0] = 0;
+		a.cmax.U64[0] = 0;
+	}
+
+	::testing::AssertionResult SameAcc(const char* what, FmmAcc a, FmmAcc b)
+	{
+		DropUnreadLanes(a);
+		DropUnreadLanes(b);
+		Result ra, rb;
+		ra.vbuff.resize(kSlots);
+		rb.vbuff.resize(kSlots);
+		std::memset(static_cast<void*>(ra.vbuff.data()), 0, kSlots * sizeof(GSVertex));
+		std::memset(static_cast<void*>(rb.vbuff.data()), 0, kSlots * sizeof(GSVertex));
+		ra.acc = a;
+		rb.acc = b;
+		const ::testing::AssertionResult r = SameResult(ra, rb);
+		return r ? r : (::testing::AssertionFailure() << what << ": " << r.message());
+	}
+
+	u32 FloatBits(float f)
+	{
+		u32 u;
+		std::memcpy(&u, &f, sizeof(u));
+		return u;
+	}
+
+	// A small number for S and T, a positive one for Q: what lets the fold finish
+	// without its second, vertex by vertex, pass.
+	u32 CleanCoord(Rng& rng) { return FloatBits(static_cast<float>(static_cast<int>(rng() % 4001) - 2000) / 16.0f); }
+	u32 CleanQ(Rng& rng) { return FloatBits(static_cast<float>(1 + rng() % 256) / 32.0f); }
+
+	Invariants CleanInvariants(const PassSetup& su, Rng& rng)
+	{
+		Invariants inv = MakeInvariants(su, rng);
+		// Lane 2 is a colour or the latched Q, by the layout: a positive number serves as both.
+		inv.carry_m0.U32[0] = CleanCoord(rng);
+		inv.carry_m0.U32[1] = CleanCoord(rng);
+		inv.carry_m0.U32[2] = CleanQ(rng);
+		inv.carry_m0.U32[3] = CleanQ(rng);
+		return inv;
+	}
+
+	void FillCleanRecords(GIFPackedReg* r, u32 count, const Invariants& inv, Rng& rng)
+	{
+		FillRecords(r, count * inv.off.stride, rng);
+		for (u32 i = 0; i < count; i++)
+		{
+			GIFPackedReg& a = r[i * inv.off.stride + inv.off.off_a];
+			a.U32[0] = CleanCoord(rng);
+			a.U32[1] = CleanCoord(rng);
+			a.U32[2] = CleanQ(rng);
+		}
+	}
+} // namespace
+
+// Every stretch length from one to nine, clean and with every special float in S,
+// in T and in Q at every place of the stretch.
+TEST(GsKickConvert, PairedFoldMatchesAtEveryLengthAndPlace)
+{
+	RecordPages pages;
+	ASSERT_TRUE(pages.ok());
+	Rng rng(0x5EED0006u);
+	u32 clean_engaged = 0, clean_cases = 0;
+
+	for (u32 layout = 0; layout < kLayouts; layout++)
+	{
+		const PackedLayout l = static_cast<PackedLayout>(layout);
+		const bool st_record = GSVertexKernels::LayoutIsTriple(l) || l == PackedLayout::PairSTQXYZ2;
+		for (const GSLimit24BitDepth clamp : kClampModes)
+		{
+			for (u32 keep = 0; keep < 2; keep++)
+			{
+				const PassSetup su = {layout, true, clamp, kTexturedGouraud, keep != 0};
+				for (u32 n = 1; n <= 9; n++)
+				{
+					// Place n * 3 is the clean one.
+					for (u32 place = 0; place <= (st_record ? n * 3 : 0); place++)
+					{
+						const bool clean = !st_record || place == n * 3;
+						for (u32 k = 0; k < (clean ? 4u : static_cast<u32>(std::size(kSpecialFloats))); k++)
+						{
+							const Invariants inv = CleanInvariants(su, rng);
+							GIFPackedReg* const rin = pages.Place(n * inv.off.stride * sizeof(GIFPackedReg), (k & 1) != 0);
+							FillCleanRecords(rin, n, inv, rng);
+							if (!clean)
+								rin[(place / 3) * inv.off.stride + inv.off.off_a].U32[place % 3] = kSpecialFloats[k];
+
+							// Two jobs, so that the second starts from the first's bounds, and a
+							// first stretch that is converted and not folded.
+							const u32 cut = rng() % n;
+							std::vector<ConvertJob> jobs;
+							if (cut != 0)
+								jobs.push_back({0, cut, 10, 10, 10});
+							jobs.push_back({cut, n, 40, 40 + rng() % 2, 41});
+
+							const FmmAcc acc0 = MakeAcc(su, rng);
+							const u32 seed = rng();
+							const Result o = RunPass(kOldPass[layout][1][inv.clamp_enabled], rin, jobs, inv, acc0, seed);
+
+							Result res;
+							res.vbuff = RunPass([](const ConvertArgs&) {}, rin, jobs, inv, acc0, seed).vbuff;
+							res.acc = acc0;
+							const ConvertArgs args = {rin, res.vbuff.data(), jobs.data(), jobs.data() + jobs.size(), &res.acc, &inv, true};
+							kNewPass[layout][1][inv.clamp_enabled](args);
+
+							if (clean)
+							{
+								clean_cases++;
+								if (std::memcmp(&res.acc.cmin, &o.acc.cmin, 8) != 0 || std::memcmp(&res.acc.cmax, &o.acc.cmax, 8) != 0)
+									clean_engaged++;
+							}
+
+							// X and Y are the caller's: left as they were, or folded all the same,
+							// and never past the vertices' own bounds.
+							for (u32 lane = 0; lane < 2; lane++)
+							{
+								EXPECT_GE(res.acc.pmin.U32[lane], o.acc.pmin.U32[lane]);
+								EXPECT_LE(res.acc.pmin.U32[lane], acc0.pmin.U32[lane]);
+								EXPECT_LE(res.acc.pmax.U32[lane], o.acc.pmax.U32[lane]);
+								EXPECT_GE(res.acc.pmax.U32[lane], acc0.pmax.U32[lane]);
+								res.acc.pmin.U32[lane] = o.acc.pmin.U32[lane];
+								res.acc.pmax.U32[lane] = o.acc.pmax.U32[lane];
+							}
+							Result want = o;
+							DropUnreadLanes(want.acc);
+							DropUnreadLanes(res.acc);
+							ASSERT_TRUE(SameResult(want, res))
+								<< Describe(su) << ", length " << n << ", place " << place << ", special " << k << ", cut " << cut;
+						}
+					}
+				}
+			}
+		}
+	}
+	// The paired loop was really the one that ran.
+	EXPECT_GT(clean_engaged, clean_cases / 4);
+}
+
+namespace
+{
+	using ChunkFn = GSVector4i (*)(const GIFPackedReg* RESTRICT, u32, VertexBuff* RESTRICT, IndexBuff* RESTRICT,
+		const Invariants&, u32* RESTRICT, GSVector4i* RESTRICT);
+
+#define CHUNK_ROW(layout) \
+	{ \
+		&GSVertexKickKernel::RunChunk<GS_TRIANGLESTRIP, layout>, &GSVertexKickKernel::RunChunk<GS_TRIANGLELIST, layout> \
+	}
+	// [layout][list]
+	constexpr ChunkFn kRunChunk[kLayouts][2] = {CHUNK_ROW(PackedLayout::TripleXYZF2), CHUNK_ROW(PackedLayout::TripleXYZ2),
+		CHUNK_ROW(PackedLayout::NopTripleXYZF2), CHUNK_ROW(PackedLayout::PairSTQXYZ2), CHUNK_ROW(PackedLayout::PairUVXYZ2),
+		CHUNK_ROW(PackedLayout::PairRGBAQXYZ2), CHUNK_ROW(PackedLayout::UvTripleXYZF2), CHUNK_ROW(PackedLayout::PairUVXYZF2),
+		CHUNK_ROW(PackedLayout::NopTripleXYZ2), CHUNK_ROW(PackedLayout::PairRGBAQXYZF2)};
+#undef CHUNK_ROW
+
+	constexpr u32 kDrawVertices = 700;
+
+	// One set of buffers and what the kernel hands back, for one setting of kick_off.
+	struct Rig
+	{
+		std::vector<GSVertex> vertices;
+		std::vector<u16> indices;
+		VertexBuff vb;
+		IndexBuff ib;
+		GSVertex last;
+		GSVector4i rect;
+		GSVector4i native_rect;
+		u32 state;
+
+		explicit Rig(u32 most = kDrawVertices)
+			: vertices(most + 8)
+			, indices((most + 8) * 6)
+		{
+			// Both rigs start from the same bytes, padding included.
+			std::memset(static_cast<void*>(vertices.data()), 0x5A, vertices.size() * sizeof(GSVertex));
+			std::memset(static_cast<void*>(&vb), 0, sizeof(vb));
+			std::memset(static_cast<void*>(&last), 0, sizeof(last));
+			vb.buff = vertices.data();
+			vb.maxcount = static_cast<u32>(vertices.size());
+			ib.buff = indices.data();
+			ib.tail = 0;
+			rect = native_rect = GSVector4i::zero();
+			state = 0;
+		}
+
+		void Run(ChunkFn fn, const GIFPackedReg* r, u32 count, Invariants inv, u32 kick_off)
+		{
+			inv.kick_off = kick_off;
+			inv.last_out = &last;
+			rect = fn(r, count, &vb, &ib, inv, &state, &native_rect);
+		}
+	};
+
+	::testing::AssertionResult SameRigs(const Rig& a, const Rig& b)
+	{
+		const auto differs = [](const char* what) { return ::testing::AssertionFailure() << what << " differs"; };
+		if (a.vb.head != b.vb.head || a.vb.tail != b.vb.tail || a.vb.next != b.vb.next || a.vb.xy_tail != b.vb.xy_tail)
+			return differs("the cursor");
+		if (a.ib.tail != b.ib.tail || std::memcmp(a.ib.buff, b.ib.buff, a.ib.tail * sizeof(u16)) != 0)
+			return differs("the index buffer");
+		if (std::memcmp(a.vb.buff, b.vb.buff, a.vb.tail * sizeof(GSVertex)) != 0)
+			return differs("the vertex buffer");
+		if (std::memcmp(a.vb.xy, b.vb.xy, sizeof(a.vb.xy)) != 0 || std::memcmp(a.vb.kick_ring, b.vb.kick_ring, sizeof(a.vb.kick_ring)) != 0)
+			return differs("a ring");
+		if (a.vb.fmm_valid != b.vb.fmm_valid || a.vb.fmm_watermark != b.vb.fmm_watermark)
+			return differs("the watermark or the valid flag");
+		if (a.state != b.state || std::memcmp(&a.rect, &b.rect, sizeof(a.rect)) != 0 ||
+			std::memcmp(&a.native_rect, &b.native_rect, sizeof(a.native_rect)) != 0)
+			return differs("a draw rect");
+		if (std::memcmp(&a.last, &b.last, sizeof(a.last)) != 0)
+			return differs("the last vertex");
+		return SameAcc("bounds, off against on", a.vb.fmm_acc, b.vb.fmm_acc);
+	}
+
+	// What the bounds are: every vertex an index names, folded once.
+	FmmAcc BoundsOfIndexed(const Rig& r)
+	{
+		FmmAcc a;
+		GSVertexKernels::FmmAccReset(a, true, false);
+		std::vector<bool> seen(r.vertices.size());
+		for (u32 i = 0; i < r.ib.tail; i++)
+		{
+			const u32 v = r.ib.buff[i];
+			if (seen[v])
+				continue;
+			seen[v] = true;
+			GSVertexKernels::FmmAccumVertex(a, GSVector4i(r.vb.buff[v].m[0]), GSVector4i(r.vb.buff[v].m[1]), true, false, true);
+		}
+		return a;
+	}
+} // namespace
+
+// A draw in chunks of every size, so that primitives begin in one and end in the
+// next. Few vertices stand out, one at a time, and drawn and rejected ones are
+// mixed: a vertex left out of the bounds, or a rejected one let in, moves them.
+TEST(GsKickConvert, PairedFoldMatchesThroughTheKernelAcrossChunks)
+{
+	Rng rng(0x5EED0007u);
+	u32 engaged = 0, chunks = 0, seams = 0, mended = 0, invalid = 0;
+
+	for (u32 layout = 0; layout < kLayouts; layout++)
+	{
+		for (u32 list = 0; list < 2; list++)
+		{
+			for (u32 round = 0; round < 200; round++)
+			{
+				const PassSetup su = {layout, true, kClampModes[(round % 8 == 0) ? (rng() % 3) : 0], kTexturedGouraud, (round % 8) == 1};
+				Invariants inv = CleanInvariants(su, rng);
+				const u32 stride = inv.off.stride;
+				const ChunkFn fn = kRunChunk[layout][list];
+
+				// Offsets from none to one that puts the scissor's far edge past sixteen
+				// bits, which is where the four-wide decision hands over to the wide one.
+				const u32 ofs[4] = {0, 1024 * 16, 1728 * 16 + (rng() & 15), 0xE800};
+				const int ofx = static_cast<int>(ofs[rng() % 4]), ofy = static_cast<int>(ofs[rng() % 4]);
+				inv.xyof = GSVector4i(ofx, ofy, ofx, ofy);
+				const int shift = std::array<int, 3>{4, 2, 0}[rng() % 3];
+				inv.grid = GSVertexKernels::MakeCullGrid(shift, (shift == 4) ? 4 : 0);
+				const GSVector4i cull(-8, -8, 640 * 16 - 8, 448 * 16 - 8);
+				inv.bounds = (shift == 4) ? GSVertexKernels::MakeBandedCullBounds(cull) : GSVertexKernels::MakeRawCullBounds(cull);
+				inv.track_native_rect = (rng() & 7) == 0;
+
+				Rig on, off;
+				// Before a draw's first primitive the bounds hold anything.
+				on.vb.fmm_valid = off.vb.fmm_valid = (rng() & 1) != 0;
+				on.vb.fmm_acc = off.vb.fmm_acc = MakeAcc(su, rng);
+
+				const u32 total = 1 + rng() % 400;
+				const u32 most = std::array<u32, 4>{7, 12, 40, kChunk}[rng() % 4];
+				const u32 adc_one_in = 2 + rng() % 12;
+				for (u32 done = 0; done < total;)
+				{
+					const u32 count = std::min(total - done, 1 + rng() % most);
+					std::vector<GIFPackedReg> rec(count * stride);
+					FillCleanRecords(rec.data(), count, inv, rng);
+					// Half the chunks have a zero, a NaN or another special in S, T or Q.
+					if ((rng() & 1) && GSVertexKernels::LayoutIsTriple(static_cast<PackedLayout>(layout)))
+					{
+						mended++;
+						rec[(rng() % count) * stride + inv.off.off_a].U32[(rng() & 1) ? 2 : (rng() % 3)] =
+							kSpecialFloats[(rng() & 1) ? (rng() % 8) : (rng() % std::size(kSpecialFloats))];
+					}
+					for (u32 i = 0; i < count; i++)
+					{
+						GIFPackedReg& p = rec[i * stride + inv.off.off_xyz];
+						int x = (300 + static_cast<int>(rng() % 40)) * 16 + static_cast<int>(rng() & 15);
+						int y = (200 + static_cast<int>(rng() % 40)) * 16 + static_cast<int>(rng() & 15);
+						if (rng() % 10 == 0)
+							x = static_cast<int>(rng() % (900 * 16)) - 100 * 16;
+						if (rng() % 10 == 0)
+							y = static_cast<int>(rng() % (700 * 16)) - 100 * 16;
+						p.U32[0] = (p.U32[0] & 0xFFFF0000u) | (static_cast<u32>(x + ofx) & 0xFFFFu);
+						p.U32[1] = (p.U32[1] & 0xFFFF0000u) | (static_cast<u32>(y + ofy) & 0xFFFFu);
+						p.U32[3] = (p.U32[3] & ~0x8000u) | ((rng() % adc_one_in == 0) ? 0x8000u : 0u);
+					}
+
+					// As a fan's primitive does: no bounds from here to the end of the draw.
+					if (on.ib.tail != 0 && rng() % 200 == 0)
+					{
+						on.vb.fmm_valid = off.vb.fmm_valid = false;
+						invalid++;
+					}
+
+					const u32 pending = on.vb.tail - on.vb.head;
+					const u32 itail = on.ib.tail;
+					on.Run(fn, rec.data(), count, inv, 0);
+					off.Run(fn, rec.data(), count, inv, GSVertexKickKernel::kOffPairFold | GSVertexKickKernel::kOffRingPair);
+
+					SCOPED_TRACE(::testing::Message() << Describe(su) << (list ? ", list" : ", strip") << ", round " << round
+						<< ", at " << done << ", count " << count << ", pending " << pending << ", shift " << shift
+						<< ", offset " << ofx << " " << ofy);
+					ASSERT_TRUE(SameRigs(off, on));
+					if (on.vb.fmm_valid && on.ib.tail != 0)
+					{
+						ASSERT_TRUE(SameAcc("bounds, indexed vertices against on", BoundsOfIndexed(on), on.vb.fmm_acc));
+						if (std::memcmp(&on.vb.fmm_acc.cmin, &off.vb.fmm_acc.cmin, 8) != 0 ||
+							std::memcmp(&on.vb.fmm_acc.cmax, &off.vb.fmm_acc.cmax, 8) != 0)
+							engaged++;
+					}
+					chunks++;
+					if (pending != 0 && count > GSVertexKickKernel::kScalarDecideVertices && on.ib.tail != itail)
+						seams++;
+					done += count;
+				}
+			}
+		}
+	}
+
+	// The paired loop ran, primitives crossed from chunk to chunk, and the
+	// second pass over a stretch and the bounds given up mid-draw were met.
+	EXPECT_GT(engaged, chunks / 50);
+	EXPECT_GT(seams, chunks / 10);
+	EXPECT_GT(mended, 100u);
+	EXPECT_GT(invalid, 10u);
+}
+
+// ---------------------------------------------------------------------------
+// Not a test: a stopwatch for the kernel's switchable parts, for where a game's
+// own noise hides them. Skipped unless KICK_BENCH=1.
+//
+//   KICK_BENCH=1 KICK_BENCH_CPU=4 KICK_BENCH_OFF=4 ./gs_kick_tests --gtest_filter=GsKickBench.*
+//
+// KICK_BENCH_OFF: the KickOff bits set on the old side (default kOffPairFold);
+// KICK_BENCH_NEW: the ones set on the new side (default none). KICK_BENCH_CPU:
+// the core to stay on. KICK_BENCH_QUADS: how many turns of new, old, old, new (default 20).
+//
+// The chunks are textured Gouraud strips, {STQ, RGBAQ, XYZF2}, each begun by a
+// PRIM write, with the sizes and the vertices a draw that KICKSTAT gave for
+// three games. "stream" reads 2 MB of records, the size of the packet ring, and
+// writes eight draws' buffers in turn; "hot" keeps to 64 KB and one.
+// ---------------------------------------------------------------------------
+namespace
+{
+	struct BenchScene
+	{
+		const char* name;
+		u32 share[5];     // of the chunks, in thousandths, by the ranges below
+		u32 range[5][2];
+		u32 draw_vertices;
+		u32 rejected;     // chunks wholly off the screen, thousandths
+		u32 crossing;     // chunks across its edge, thousandths
+	};
+	constexpr BenchScene kBenchScenes[] = {
+		{"God of War II", {49, 32, 479, 416, 24}, {{6, 15}, {16, 31}, {32, 63}, {64, 127}, {128, 128}}, 944, 110, 270},
+		{"SpongeBob", {63, 109, 463, 365, 0}, {{6, 15}, {16, 31}, {32, 55}, {64, 76}, {128, 128}}, 160, 90, 110},
+		{"Dragon Ball", {614, 331, 55, 0, 0}, {{6, 13}, {16, 31}, {32, 63}, {64, 127}, {128, 128}}, 35, 160, 60},
+	};
+
+	struct BenchChunk
+	{
+		u32 at; // its first record in the stream
+		u32 count;
+		bool ends_draw;
+	};
+
+	struct BenchStream
+	{
+		std::vector<GIFPackedReg> records;
+		std::vector<BenchChunk> chunks;
+		u64 vertices = 0;
+	};
+
+	BenchStream MakeBenchStream(const BenchScene& scene, size_t bytes, const Invariants& inv, Rng& rng)
+	{
+		BenchStream s;
+		s.records.reserve(bytes / sizeof(GIFPackedReg) + kChunk * 3 + 1);
+		u32 in_draw = 0;
+		while (s.records.size() * sizeof(GIFPackedReg) < bytes)
+		{
+			u32 pick = rng() % 1000, size = 0;
+			while (size < 4 && pick >= scene.share[size])
+				pick -= scene.share[size++];
+			const u32 lo = scene.range[size][0], hi = scene.range[size][1];
+			const u32 count = lo + rng() % (hi - lo + 1);
+
+			s.records.emplace_back(); // the tag
+			const u32 at = static_cast<u32>(s.records.size());
+			s.records.resize(at + count * 3);
+			GIFPackedReg* const r = &s.records[at];
+			FillCleanRecords(r, count, inv, rng);
+
+			// A strip that wanders right in a zigzag: inside the screen, over its left edge, or off it.
+			const u32 where = rng() % 1000;
+			int x = (100 + static_cast<int>(rng() % 200)) * 16;
+			if (where < scene.rejected)
+				x = -1200 * 16;
+			else if (where < scene.rejected + scene.crossing)
+				x = -static_cast<int>(count) * 16;
+			int y = (60 + static_cast<int>(rng() % 300)) * 16;
+			for (u32 i = 0; i < count; i++)
+			{
+				x += 16 + static_cast<int>(rng() % 32);
+				y += ((i & 1) ? -1 : 1) * (120 + static_cast<int>(rng() % 48));
+				GIFPackedReg& p = r[i * 3 + 2];
+				p.U32[0] = (p.U32[0] & 0xFFFF0000u) | (static_cast<u32>(x + inv.xyof.I32[0]) & 0xFFFFu);
+				p.U32[1] = (p.U32[1] & 0xFFFF0000u) | (static_cast<u32>(y + inv.xyof.I32[1]) & 0xFFFFu);
+				p.U32[3] = (p.U32[3] & ~0x8000u) | (i < 2 ? 0x8000u : 0u);
+			}
+
+			in_draw += count;
+			const bool ends = in_draw >= scene.draw_vertices;
+			if (ends)
+				in_draw = 0;
+			s.chunks.push_back({at, count, ends});
+			s.vertices += count;
+		}
+		s.chunks.back().ends_draw = true;
+		return s;
+	}
+
+	// The stream once through. Returns the indices written, so that both sides can be seen to do the same.
+	__noinline u64 RunBenchStream(const BenchStream& s, std::vector<std::unique_ptr<Rig>>& rigs, const Invariants& inv)
+	{
+		u64 indices = 0;
+		size_t which = 0;
+		const auto begin_draw = [&]() {
+			Rig& r = *rigs[which];
+			r.vb.head = r.vb.tail = r.vb.next = 0;
+			r.ib.tail = 0;
+		};
+		begin_draw();
+		for (const BenchChunk& c : s.chunks)
+		{
+			Rig& r = *rigs[which];
+			// GSState::ApplyPRIM.
+			if (r.ib.tail == 0)
+				r.vb.next = 0;
+			r.vb.head = r.vb.tail = r.vb.next;
+			r.vb.fmm_watermark = std::min(r.vb.fmm_watermark, r.vb.next);
+			r.rect = GSVertexKickKernel::RunChunk<GS_TRIANGLESTRIP, PackedLayout::TripleXYZF2>(
+				&s.records[c.at], c.count, &r.vb, &r.ib, inv, &r.state, &r.native_rect);
+			if (c.ends_draw)
+			{
+				indices += r.ib.tail;
+				which = (which + 1) % rigs.size();
+				begin_draw();
+			}
+		}
+		return indices;
+	}
+} // namespace
+
+TEST(GsKickBench, SwitchablePartsOldAgainstNew)
+{
+	if (BenchEnv("KICK_BENCH", 0) == 0)
+		GTEST_SKIP() << "KICK_BENCH=1 runs it";
+
+	// Every word of this one goes out by printf, and at once: on the device a failed assertion ended the program while
+	// its message was being made (std::bad_cast), and took the lines still in the buffer with it.
+	std::setvbuf(stdout, nullptr, _IOLBF, 1024);
+
+	const u32 off = static_cast<u32>(BenchEnv("KICK_BENCH_OFF", GSVertexKickKernel::kOffPairFold));
+	const u32 off_new = static_cast<u32>(BenchEnv("KICK_BENCH_NEW", 0));
+	const int quads = std::max(2, BenchEnv("KICK_BENCH_QUADS", 20));
+	const int cpu = BenchStayOnCore();
+	std::printf("KICKBENCH core %d, %.3f GHz, new side gskickoff %u, old side %u, %d quads; ns a vertex\n", cpu, BenchClock(cpu), off_new, off, quads);
+
+	for (const BenchScene& scene : kBenchScenes)
+	{
+		for (const bool hot : {false, true})
+		{
+			Rng rng(0x5EED0100u);
+			Invariants inv = CleanInvariants({0, true, kClampModes[0], kTexturedGouraud, false}, rng);
+			const int ofx = 1728 * 16, ofy = 1824 * 16;
+			inv.xyof = GSVector4i(ofx, ofy, ofx, ofy);
+			inv.grid = GSVertexKernels::MakeCullGrid(4, 4);
+			inv.bounds = GSVertexKernels::MakeBandedCullBounds(GSVector4i(-8, -8, 640 * 16 - 8, 448 * 16 - 8));
+			inv.track_native_rect = false;
+			GSVertex last;
+			inv.last_out = &last;
+			Invariants side[2] = {inv, inv}; // new, old
+			side[0].kick_off = off_new;
+			side[1].kick_off = off;
+			// kOffReady is GSState's to act on; here it is whether the constants come with the chunk.
+			for (Invariants& i : side)
+			{
+				i.decide_ready = (i.kick_off & GSVertexKickKernel::kOffReady) == 0;
+				if (i.decide_ready)
+					i.decide = GSVertexKickKernel::MakeDecideReady<false>(GSVertexKickKernel::MakeDecideBounds(i, 4));
+			}
+
+			const BenchStream stream = MakeBenchStream(scene, hot ? (64u << 10) : (2u << 20), inv, rng);
+			std::vector<std::unique_ptr<Rig>> rigs;
+			for (int i = 0; i < (hot ? 1 : 8); i++)
+				rigs.push_back(std::make_unique<Rig>(scene.draw_vertices + kChunk * 2));
+
+			const u64 indices = RunBenchStream(stream, rigs, side[0]);
+			const u64 indices_old = RunBenchStream(stream, rigs, side[1]);
+			if (indices == 0 || indices_old != indices)
+			{
+				std::printf("KICKBENCH %s: the sides differ, %llu indices and %llu\n", scene.name,
+					static_cast<unsigned long long>(indices), static_cast<unsigned long long>(indices_old));
+				return;
+			}
+
+			using Clock = std::chrono::steady_clock;
+			int turns = 1;
+			const auto slice = [&](int which) {
+				const Clock::time_point t0 = Clock::now();
+				u64 seen = 0;
+				for (int i = 0; i < turns; i++)
+					seen += RunBenchStream(stream, rigs, side[which]);
+				const double ns = std::chrono::duration<double, std::nano>(Clock::now() - t0).count();
+				if (seen != indices * static_cast<u64>(turns))
+					std::printf("KICKBENCH %s: a pass wrote other indices\n", scene.name);
+				return ns / static_cast<double>(stream.vertices * turns);
+			};
+			// About ten milliseconds a slice.
+			while (slice(0) * static_cast<double>(stream.vertices * turns) < 1e7 && turns < (1 << 20))
+				turns *= 2;
+
+			const double clock0 = BenchClock(cpu);
+			const BenchNumbers n = BenchQuads(slice, quads);
+			const double clock1 = BenchClock(cpu);
+			std::printf("KICKBENCH %-14s %-6s new %7.2f old %7.2f, new - old %+.3f +- %.3f (%+.2f%% +- %.2f%%) | %.1f vertices a chunk, "
+						"%.2f indices a vertex, clock %.3f-%.3f GHz\n",
+				scene.name, hot ? "hot" : "stream", n.fresh, n.old, n.diff, n.error, 100 * n.diff / n.old, 100 * n.error / n.old,
+				static_cast<double>(stream.vertices) / static_cast<double>(stream.chunks.size()),
+				static_cast<double>(indices) / static_cast<double>(stream.vertices), clock0, clock1);
+			std::fflush(stdout);
 		}
 	}
 }
