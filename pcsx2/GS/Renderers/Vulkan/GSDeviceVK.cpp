@@ -60,6 +60,7 @@ namespace
 
 #include "BuildVersion.h"
 #include "Config.h"
+#include "PotatoMode.h"
 #include "Host.h"
 #include "ShaderCacheVersion.h"
 #include <map>
@@ -2097,6 +2098,12 @@ bool GSDeviceVK::CanPresentNow()
 		std::unique_lock lock(m_present_mutex);
 		if (!m_present_cv.wait_for(lock, kWait, [this] { return !m_present_busy; }))
 			return false;
+		// What WaitPresentIdle does: a skipped frame no longer comes through it (DoBeginPresent).
+		if (m_present_thread_resize)
+		{
+			m_present_thread_resize = false;
+			m_resize_requested = true;
+		}
 	}
 	if (!m_swap_chain || m_resize_requested)
 		return false;
@@ -4033,8 +4040,13 @@ void GSDeviceVK::UpdateAutoPresentMode()
 
 GSDevice::PresentResult GSDeviceVK::DoBeginPresent(bool frame_skip)
 {
-	// The swap chain's next image is the present thread's to acquire.
-	WaitPresentIdle();
+	// The swap chain's next image is the present thread's to acquire. A skipped frame wants no image and submits nothing: it
+	// only ends the pass in the command buffer being recorded, and the next submit does its own waiting. In a game that draws
+	// 30 frames a second the repeated vsync follows its picture at once when the back stage is behind, and it stood here for
+	// the whole present (Dragon Ball Z Sparking! Meteor in Potato mode, RG405M held to 1.2 GHz: often 20-46 ms). There
+	// 58.8 -> 59.7 vps, all 4 pairs. Without Potato mode 55.2 / 54.0 and 54.2 / 53.5, so it waits as before.
+	if (!frame_skip || !PotatoMode::IsOn())
+		WaitPresentIdle();
 	EndRenderPass();
 
 	// Check if the device was lost.
