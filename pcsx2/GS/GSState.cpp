@@ -3114,6 +3114,16 @@ void GSState::KickPackedBatchKernel(const GIFPackedReg* RESTRICT r, u32 count)
 	GSVertexKickKernel::Invariants& inv = keep_ready ? m_kick_inv[(prim == GS_SPRITE) ? 1 : 0] : anew;
 	inv.uvfog = uvfog;
 	inv.kick_off = s_kick_off;
+	// The packet was written on another core, so its lines are misses here, and an in-order core stands still for each of
+	// them. A long tag's are asked for ahead: every chunk's beginning here, the rest by the decision pass as it goes.
+	const auto ask_for = [r, count, stride](u32 k) {
+		const u8* const from = reinterpret_cast<const u8*>(r + k * stride);
+		GSVertexKickKernel::AskForLines(from, from + std::min<size_t>((count - k) * stride * sizeof(GIFPackedReg), GSVertexKickKernel::kAskAhead));
+	};
+	const bool ask = count >= GSVertexKickKernel::kAskFromVertices && (s_kick_off & GSVertexKickKernel::kOffPacketAhead) == 0;
+	if (ask)
+		ask_for(0);
+	inv.ask_ahead = ask;
 	// The two clamp masks are read only by the depth-clamp instantiation of pass
 	// one, so on the default path (no title in the corpus enables the hack) they
 	// are two dead stores a call.
@@ -3317,6 +3327,10 @@ void GSState::KickPackedBatchKernel(const GIFPackedReg* RESTRICT r, u32 count)
 		const auto left_over = [this] { return m_vertex->tail - std::min(m_vertex->tail, m_vertex->next + 2); };
 		const u32 left_before = s_kick_stat ? left_over() : 0;
 #endif
+		// The next chunk's beginning comes while this one is worked on.
+		if (ask && count - k > chunk)
+			ask_for(k + chunk);
+
 		const GSVector4i acc_rect = GSVertexKickKernel::RunChunk<prim, layout>(r + k * stride, chunk,
 			m_vertex, m_index, inv, &acc_state, &native_acc_rect);
 #ifdef ARCH_ARM64

@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <type_traits>
@@ -90,7 +91,36 @@ namespace GSVertexKickKernel
 		kOffReady = 16,    // GSState makes the invariants and the decision pass's constants anew for every chunk
 		kOffRingPair = 64, // the ring's two entries are made one after the other
 		kOffTagRepeat = 512, // GSState::Transfer's: a tag that repeats the last is taken apart again
+		// 2048 was a variant that is gone; not to be used again while scripts may still set it.
+		kOffPacketAhead = 4096, // GSState's: a long tag's lines are not asked for before they are read
 	};
+
+	// A tag of this many vertices or more has its lines asked for this many bytes ahead of
+	// the reading; a shorter one does not, its lines are too few to pay for the asking.
+	//
+	// On a Cortex-A55, the front thread over eight dumps of five games against asking for nothing:
+	// from 16 vertices SpongeBob gains 1.5%, God of War II 0.8%, Kingdom Hearts 0.6%, three
+	// of Neo Contra stay at zero and two of Dragon Ball at +0.2%, which is within the error
+	// (0.1 to 0.4%). From 32 only Kingdom Hearts and God of War II gain, from 64 nothing does.
+	// Asking for the lines of every packet gains more in SpongeBob (4.3%) but costs Neo Contra
+	// 0.7 to 0.8%, and with 2 KB or 6 KB instead of 512 bytes it made all eight slower.
+	// In the running game: SpongeBob 0.5 ms of the thread a frame (of 19.5), the other two level.
+	static constexpr u32 kAskFromVertices = 16;
+	static constexpr u32 kAskAhead = 512;
+
+	// The smallest line of the cores this runs on. Where lines are longer some are asked
+	// for twice.
+	static constexpr uintptr_t kAskLine = 64;
+
+	// Asks for every line that holds a byte of [from, to), for reading.
+	// Returns the first line not asked for.
+	__forceinline_odr const u8* AskForLines(const u8* from, const u8* to)
+	{
+		const u8* p = reinterpret_cast<const u8*>(reinterpret_cast<uintptr_t>(from) & ~(kAskLine - 1));
+		for (; p < to; p += kAskLine)
+			__builtin_prefetch(p, 0, 3);
+		return p;
+	}
 
 	// What the decision pass compares with: the class's scissor and offset.
 	struct DecideBounds
@@ -156,6 +186,7 @@ namespace GSVertexKickKernel
 		// Read once per chunk, when the parse constants are built.
 		bool keep_gif_q;
 		u32 kick_off = 0; // KickOff bits
+		bool ask_ahead = false; // the decision pass asks for the chunk's lines ahead of itself
 #ifdef ARCH_ARM64
 		bool decide_ready = false; // `decide` was made from xyof, bounds and grid above
 		DecideReady decide;
@@ -519,9 +550,12 @@ namespace GSVertexKickKernel
 		}
 	}
 
+	// `ask_ahead`: the caller has asked for the first kAskAhead bytes of the records; the
+	// rest of the chunk is asked for here, a group of eight at a time. A line less is taken
+	// as asked for, since the first position stands past its record's first registers.
 	template <u32 n, bool keyed, bool every, class Constants>
 	__noinline void DecideVector(const u8* RESTRICT pxyz, size_t step_bytes, u32 count, u32 period,
-		const Constants& constants, u64* RESTRICT accept, VectorDecided& out)
+		const Constants& constants, u64* RESTRICT accept, VectorDecided& out, bool ask_ahead = false)
 	{
 		const DecideReady& ready = ReadyFor<keyed>(constants);
 		const DecideBounds& kb = ready.kb;
@@ -630,6 +664,8 @@ namespace GSVertexKickKernel
 		// Sixty-four vertices to an accept word, so the word being built stays in
 		// a register.
 		const u8* RESTRICT p = pxyz;
+		const u8* const ask_end = pxyz + count * step_bytes;
+		const u8* ask = ask_ahead ? (pxyz + kAskAhead - kAskLine) : ask_end;
 		u32 left = count;
 		for (u32 w = 0; w < 2; w++)
 		{
@@ -639,6 +675,8 @@ namespace GSVertexKickKernel
 			u32 shift = 0;
 			for (; block >= 8; block -= 8, shift += 8, p += 8 * step_bytes)
 			{
+				if (ask < ask_end)
+					ask = AskForLines(ask, std::min(ask + 8 * step_bytes, ask_end));
 				const u8* const h = p + 4 * step_bytes;
 				const uint32x4_t r0 = quad(ld(p), ld(p + step_bytes), ld(p + 2 * step_bytes), ld(p + 3 * step_bytes));
 				const uint32x4_t r1 = quad(ld(h), ld(h + step_bytes), ld(h + 2 * step_bytes), ld(h + 3 * step_bytes));
@@ -1370,9 +1408,9 @@ namespace GSVertexKickKernel
 			const auto decide = [&](const auto& constants) __attribute__((always_inline))
 			{
 				if (band_shift == 0)
-					DecideVector<n, true, strip>(pxyz, step_bytes, count, period, constants, accept, vd);
+					DecideVector<n, true, strip>(pxyz, step_bytes, count, period, constants, accept, vd, inv.ask_ahead);
 				else
-					DecideVector<n, false, strip>(pxyz, step_bytes, count, period, constants, accept, vd);
+					DecideVector<n, false, strip>(pxyz, step_bytes, count, period, constants, accept, vd, inv.ask_ahead);
 			};
 			if (inv.decide_ready) [[likely]]
 				decide(inv.decide);
