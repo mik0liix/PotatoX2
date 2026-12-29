@@ -757,6 +757,7 @@ set(pcsx2GSHeaders
 	GS/Renderers/Null/GSDeviceNone.h
 	GS/Renderers/Null/GSNullDeviceProfile.h
 	GS/Renderers/Null/GSRendererNull.h
+	GS/Renderers/HW/GSAlphaGrid.h
 	GS/Renderers/HW/GSAlphaKnownBits.h
 	GS/Renderers/HW/GSAlphaKnownRects.h
 	GS/Renderers/HW/GSDepthCoverage.h

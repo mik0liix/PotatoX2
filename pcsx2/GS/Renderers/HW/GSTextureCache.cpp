@@ -8708,6 +8708,40 @@ GSTexture* GSTextureCache::GetNativeTexture(const Source* s)
 	return e->native;
 }
 
+bool GSTextureCache::GetAlphaRangeOfPart(const Source* s, const GIFRegCLAMP& CLAMP, const GSVector4& t_min,
+	const GSVector4& t_max, std::pair<u8, u8>* range)
+{
+	HashCacheEntry* const e = s->m_from_hash_cache;
+	if (!e || e->is_replacement || !e->valid_alpha_minmax || s->m_palette || e->texture->GetMipmapLevels() > 1)
+		return false;
+
+	const int tw = s->m_region.HasX() ? s->m_region.GetWidth() : (1 << s->m_TEX0.TW);
+	const int th = s->m_region.HasY() ? s->m_region.GetHeight() : (1 << s->m_TEX0.TH);
+	if (tw > GSAlphaGrid::MAX_SIZE || th > GSAlphaGrid::MAX_SIZE)
+		return false;
+
+	const GSAlphaGrid::Spans u = GSAlphaGrid::TouchedTexels(t_min.x, t_max.x, s->m_TEX0.TW, CLAMP.WMS, CLAMP.MINU, CLAMP.MAXU);
+	const GSAlphaGrid::Spans v = GSAlphaGrid::TouchedTexels(t_min.y, t_max.y, s->m_TEX0.TH, CLAMP.WMT, CLAMP.MINV, CLAMP.MAXV);
+	if (u.count == 0 || v.count == 0)
+		return false;
+
+	if (!e->alpha_grid.IsBuilt())
+	{
+		// The same texels LookupHashCache uploaded: the source is dropped when local memory under it is written.
+		MaterialiseHeldTexture(s->m_TEX0, nullptr);
+		GSLocalMemory& mem = g_gs_renderer->m_mem;
+		const GSLocalMemory::psm_t& psm = GSLocalMemory::m_psm[s->m_TEX0.PSM];
+		const GSVector4i rect(s->m_region.GetRect(tw, th));
+		const GSVector4i block_rect(rect.ralign<Align_Outside>(psm.bs));
+		const u32 pitch = VectorAlign(static_cast<u32>(block_rect.width()) * sizeof(u32));
+		s_unswizzled_level.valid = false;
+		psm.rtx(mem, mem.GetOffset(s->m_TEX0.TBP0, s->m_TEX0.TBW, s->m_TEX0.PSM), block_rect, s_unswizzle_buffer, pitch, s->m_TEXA);
+		e->alpha_grid.Build(s_unswizzle_buffer + pitch * static_cast<u32>(rect.top - block_rect.top) +
+		                    (static_cast<u32>(rect.left - block_rect.left) << 2), pitch, rect.left, rect.top, tw, th);
+	}
+	return e->alpha_grid.Range(u, v, range);
+}
+
 GSTextureCache::HashCacheMap::iterator GSTextureCache::RemoveFromHashCache(HashCacheMap::iterator it)
 {
 	HashCacheEntry& e = it->second;

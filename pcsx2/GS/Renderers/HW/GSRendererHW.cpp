@@ -57,6 +57,22 @@ static bool HalfFilt2()
 	return !off;
 }
 
+// debug.armsx2.alphapart 0 / DEBUG_ARMSX2_ALPHAPART=0: an alpha test is settled by the range of the whole texture only.
+static bool AlphaRangeByPart()
+{
+	static const bool off = [] {
+		if (const char* e = std::getenv("DEBUG_ARMSX2_ALPHAPART"))
+			return e[0] == '0';
+#ifdef __ANDROID__
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.alphapart", v) > 0)
+			return v[0] == '0';
+#endif
+		return false;
+	}();
+	return !off;
+}
+
 // debug.armsx2.halfltf24 0 / DEBUG_ARMSX2_HALFLTF24=0: a 24-bit texture (AEM off) keeps the 4-read filter. On, its rows
 // are blended by the hardware like a 32-bit one: the alpha is TA0 for every texel, so a lerp of it is TA0 again.
 static bool HalfLtf24()
@@ -5408,7 +5424,23 @@ void GSRendererHW::Draw()
 				             (m_cached_ctx.TEST.ATE && m_cached_ctx.TEST.ATST == ZTST_NEVER && m_cached_ctx.TEST.AFAIL != AFAIL_ZB_ONLY)) ?
 				             0xffffffffu :
 				             0;
-				if (m_cached_ctx.TEST.ATE && GSRenderer::TryAlphaTest(new_fm, new_zm))
+				bool test_settled = m_cached_ctx.TEST.ATE && GSRenderer::TryAlphaTest(new_fm, new_zm);
+				// Still open on a draw that writes depth, so the depth would wait for the shader: ask only about the
+				// texels this draw can read. Under a positive Q they lie between those of the vertices.
+				if (m_cached_ctx.TEST.ATE && !test_settled && new_zm == 0 && AlphaRangeByPart() && m_context->TEX0.TCC &&
+					!PRIM->AA1 && !IsMipMapDraw() && !m_vt.nan.value && (PRIM->FST || m_vt.m_min.t.w > 0.0f))
+				{
+					std::pair<u8, u8> part;
+					if (g_texture_cache->GetAlphaRangeOfPart(src, m_cached_ctx.CLAMP, m_vt.m_min.t, m_vt.m_max.t, &part))
+					{
+						const GSVertexTrace::VertexAlpha whole = m_vt.m_alpha;
+						CalcAlphaMinMax(part.first, part.second);
+						test_settled = GSRenderer::TryAlphaTest(new_fm, new_zm);
+						if (!test_settled)
+							m_vt.m_alpha = whole;
+					}
+				}
+				if (test_settled)
 				{
 					m_cached_ctx.TEST.ATE = false;
 					m_cached_ctx.FRAME.FBMSK = new_fm;

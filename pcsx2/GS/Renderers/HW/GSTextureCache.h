@@ -8,6 +8,7 @@
 #include "GS/Renderers/HW/GSPageList.h"
 #include "GS/Renderers/Common/GSDirtyRect.h"
 #include "GS/Renderers/Common/GSTargetSizePolicy.h"
+#include "GS/Renderers/HW/GSAlphaGrid.h"
 #include "GS/Renderers/HW/GSAlphaKnownBits.h"
 #include "GS/Renderers/HW/GSAlphaKnownRects.h"
 
@@ -193,6 +194,10 @@ public:
 		/// The guest's own texels, uploaded the first time a draw reads this texture as colours
 		/// (GetNativeTexture). Owned by the entry; null until then and for any other entry.
 		GSTexture* native = nullptr;
+
+		/// Alpha range by part of the texture, made the first time the range of the whole does not settle an alpha
+		/// test (GetAlphaRangeOfPart). Empty until then.
+		GSAlphaGrid alpha_grid;
 	};
 
 	using HashCacheMap = std::unordered_map<HashCacheKey, HashCacheEntry, HashCacheKeyHash>;
@@ -1283,6 +1288,11 @@ public:
 	/// when the upload fails. Not valid across a change to the guest's texture or palette: call it
 	/// from the draw that looked the source up.
 	GSTexture* GetNativeTexture(const Source* s);
+
+	/// The lowest and highest alpha of the texels of s that coordinates t_min..t_max (in texels) can read. False when
+	/// it is not known: a texture that is not the guest's own texels, a mipmap, a region repeat, a large texture.
+	bool GetAlphaRangeOfPart(const Source* s, const GIFRegCLAMP& CLAMP, const GSVector4& t_min, const GSVector4& t_max,
+		std::pair<u8, u8>* range);
 };
 
 extern std::unique_ptr<GSTextureCache> g_texture_cache;
