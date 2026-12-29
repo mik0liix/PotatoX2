@@ -73,6 +73,23 @@ static bool AlphaRangeByPart()
 	return !off;
 }
 
+// debug.armsx2.zrepeat 0 / DEBUG_ARMSX2_ZREPEAT=0: a surface drawn again over its own depth writes the depth again.
+// 2: on, and the log says every 1000 draws asked how many it settled.
+static int DepthRepeatMode()
+{
+	static const int mode = [] {
+		if (const char* e = std::getenv("DEBUG_ARMSX2_ZREPEAT"))
+			return e[0] == '0' ? 0 : e[0] == '2' ? 2 : 1;
+#ifdef __ANDROID__
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.zrepeat", v) > 0)
+			return v[0] == '0' ? 0 : v[0] == '2' ? 2 : 1;
+#endif
+		return 1;
+	}();
+	return mode;
+}
+
 // debug.armsx2.halfltf24 0 / DEBUG_ARMSX2_HALFLTF24=0: a 24-bit texture (AEM off) keeps the 4-read filter. On, its rows
 // are blended by the hardware like a 32-bit one: the alpha is TA0 for every texel, so a lerp of it is TA0 again.
 static bool HalfLtf24()
@@ -213,6 +230,7 @@ void GSRendererHW::ReleaseDeviceObjects()
 
 void GSRendererHW::PurgeTextureCache(bool sources, bool targets, bool hash_cache)
 {
+	DepthRepeatForget();
 	CopyRunDisarm();
 	PairRunDisarm();
 	// Queued draw records reach the TC; retire them before mutating it.
@@ -225,6 +243,7 @@ void GSRendererHW::PurgeTextureCache(bool sources, bool targets, bool hash_cache
 
 void GSRendererHW::ReadbackTextureCache()
 {
+	DepthRepeatForget();
 	CopyRunDisarm();
 	PairRunDisarm();
 	DrainBackQueue();
@@ -252,6 +271,7 @@ float GSRendererHW::GetUpscaleMultiplier()
 
 void GSRendererHW::Reset(bool hardware_reset)
 {
+	DepthRepeatForget();
 	m_row_run.open = false;
 	CopyRunDisarm();
 	PairRunDisarm();
@@ -286,6 +306,7 @@ void GSRendererHW::UpdateSettings(const Pcsx2Config::GSOptions& old_config)
 	}
 
 	GSRenderer::UpdateSettings(old_config);
+	DepthRepeatForget();
 	CopyRunDisarm();
 	PairRunDisarm();
 	MaterializeAllDeferredScratchCopies();
@@ -309,6 +330,7 @@ void GSRendererHW::VSync(u32 field, bool registers_written, bool idle_frame)
 			FillSelfTest(std::atoi(s_filltest)); // does not return
 	}
 	m_row_run.open = false;
+	DepthRepeatForget();
 	CopyRunDisarm();
 	PairRunDisarm();
 	BurstMemoEndFrame(idle_frame);
@@ -3142,6 +3164,7 @@ void GSRendererHW::InvalidateLocalMem(const GIFRegBITBLTBUF& BITBLTBUF, const GS
 
 void GSRendererHW::Move()
 {
+	DepthRepeatForget();
 	CopyRunDisarm();
 	PairRunDisarm();
 	MaterializeAllDeferredScratchCopies();
@@ -7038,8 +7061,21 @@ void GSRendererHW::Draw()
 		}
 	}
 
+	// A layer over a surface the draw before it has drawn: its depth is there already, so nothing waits for the alpha test.
+	// Not for a pack's texture, whose alpha is put right only while the test is on (GSReplacementAlphaSnap).
+	if (row_skip && !skip_draw && !is_possible_mem_clear &&
+		!(src && src->m_from_hash_cache && src->m_from_hash_cache->is_replacement) && DepthRepeatSettles(ds))
+	{
+		GL_INS("HW: The depth of draw %lld is there already; depth write and alpha test dropped.", s_n);
+		m_cached_ctx.TEST.ATE = false;
+		m_cached_ctx.ZBUF.ZMSK = true;
+	}
+
 	if (!skip_draw)
+	{
 		DrawPrims(rt, ds, src, tmm);
+		DepthRepeatNote(ds);
+	}
 
 
 	DrawEffect effect;
@@ -7065,6 +7101,72 @@ void GSRendererHW::Draw()
 	m_pair_run.stage = pair_stage;
 	PairRunNote(rt, ds, effect);
 	PairRunCheck(pair_waiting);
+}
+
+// Keeps the triangles of a draw that has written the depth of every pixel it covers, unless something nearer was there.
+// Asked of every draw, so the cheapest tests that turn most games away come first: only a draw whose own registers have
+// the alpha test on, with failing pixels writing colour alone, is kept. The layers of a surface share those registers;
+// the first one's test was settled by the range of its alpha.
+void GSRendererHW::DepthRepeatNote(const GSTextureCache::Target* ds)
+{
+	const GIFRegTEST& test = m_context->TEST;
+	if (!test.ATE || !test.ZTE || test.ZTST != ZTST_GEQUAL || test.GetAFAIL(m_context->FRAME.PSM) != AFAIL_FB_ONLY)
+		return;
+	const HWCachedCtx& c = m_cached_ctx;
+	if (!ds || c.TEST.ATE || c.TEST.DATE || c.ZBUF.ZMSK || PRIM->AA1 || m_draw_env->SCANMSK.MSK != 0 ||
+		m_vt.m_primclass != GS_TRIANGLE_CLASS || m_index->tail > GSDepthRepeat::MAX_INDICES || !m_row_run.open || m_row_run.ds != ds)
+		return;
+	// What the device was handed: the target itself, its depth written, no pixel thrown away.
+	if (!m_draw_color_dispatch_accepted || m_conf.ds != ds->m_texture || !m_conf.depth.zwe || m_conf.depth.ztst == ZTST_NEVER ||
+		m_conf.depth.date || m_conf.ps.date || m_conf.ps.scanmsk || m_conf.stencil_counter.enable ||
+		m_conf.alpha_test != GSHWDrawConfig::AlphaTestMode::NONE)
+		return;
+	// A depth above the format's is clamped, for a flat draw in another place than for the rest.
+	const u32 max_z = 0xFFFFFFFFu >> (GSLocalMemory::m_psm[c.ZBUF.PSM].fmt * 8);
+	if (static_cast<u32>(GSVector4i(m_vt.m_max.p).z) > max_z)
+		return;
+	DepthRepeatState& d = m_depth_repeat;
+	if (DepthRepeatMode() == 0 || !d.mesh.ShouldKeep())
+		return;
+
+	d.mesh.Keep(m_vertex->buff, m_vertex->next, m_index->buff, m_index->tail);
+	d.ds = ds;
+	d.ds_tex = ds->m_texture;
+	d.scissor = m_context->scissor.in;
+	d.xyoffset = m_context->XYOFFSET.U64;
+	d.serial = s_n;
+	d.valid = true;
+}
+
+// Whether the depth this draw would write is in the buffer already, which leaves its alpha test nothing to decide when a
+// failing pixel writes its whole colour (AFAIL FB_ONLY). Every triangle was drawn by the draw before this one, at the same
+// place, and that draw wrote its depth: the buffer holds that depth or a nearer one. GEQUAL lets a pixel of this draw
+// through only where the buffer is not nearer, which is where it holds this very depth.
+// Asked only of a row (RowContinues): the same targets, with nothing uploaded into them since. A move, a purge and a vsync
+// end what is kept (DepthRepeatForget), and any draw in between moves s_n on.
+bool GSRendererHW::DepthRepeatSettles(const GSTextureCache::Target* ds)
+{
+	const HWCachedCtx& c = m_cached_ctx;
+	if (!c.TEST.ATE || c.ZBUF.ZMSK || !c.TEST.ZTE || c.TEST.ZTST != ZTST_GEQUAL || c.TEST.ATST <= ATST_ALWAYS || c.TEST.DATE ||
+		c.TEST.GetAFAIL(c.FRAME.PSM) != AFAIL_FB_ONLY)
+		return false;
+	DepthRepeatState& d = m_depth_repeat;
+	if (!d.valid || d.serial + 1 != s_n || !ds || d.ds != ds || d.ds_tex != ds->m_texture || d.xyoffset != m_context->XYOFFSET.U64 ||
+		!d.scissor.rcontains(m_context->scissor.in) || PRIM->AA1 || m_draw_env->SCANMSK.MSK != 0 ||
+		m_vt.m_primclass != GS_TRIANGLE_CLASS || DepthRepeatMode() == 0)
+		return false;
+
+	const bool settled = d.mesh.Covers(m_vertex->buff, m_index->buff, m_index->tail);
+	if (settled)
+		d.serial = s_n; // it writes no depth: what is kept is as good for the draw after it
+	if (DepthRepeatMode() == 2) [[unlikely]]
+	{
+		static u32 asked, dropped;
+		dropped += settled;
+		if (++asked % 1000 == 0)
+			Console.WriteLn("ZREPEAT asked %u settled %u frame %d", asked, dropped, static_cast<int>(g_perfmon.GetFrame()));
+	}
+	return settled;
 }
 
 const char* GSRendererHW::RowWitness::Tgt::Difference(const Tgt& o) const

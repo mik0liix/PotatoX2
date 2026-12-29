@@ -5,6 +5,7 @@
 
 #include "GSTextureCache.h"
 #include "GS/Renderers/HW/GSBurstMemo.h"
+#include "GS/Renderers/HW/GSDepthRepeat.h"
 #include "GS/Renderers/HW/GSDrawAlphaMask.h"
 #include "GS/Renderers/HW/GSDrawRow.h"
 #include "GS/Renderers/Common/GSBlendCarry.h"
@@ -672,6 +673,23 @@ private:
 	bool ContinuePairRun();
 	void PairRunTail();
 	void PairRunCheck(bool was_waiting);
+	/// The last draw that is known to have written the depth of all its pixels, for the layers drawn over it
+	/// (GSDepthRepeat.h). Good for the very next draw only: any other in between moves s_n on.
+	struct DepthRepeatState
+	{
+		GSDepthRepeat mesh;
+		const GSTextureCache::Target* ds = nullptr;
+		const GSTexture* ds_tex = nullptr;
+		GSVector4i scissor = {};
+		u64 xyoffset = 0;
+		u64 serial = 0;
+		bool valid = false;
+	};
+	DepthRepeatState m_depth_repeat;
+	void DepthRepeatForget() { m_depth_repeat.valid = false; }
+	void DepthRepeatNote(const GSTextureCache::Target* ds);
+	bool DepthRepeatSettles(const GSTextureCache::Target* ds);
+
 	/// Draw()'s draw rectangle (m_r, m_r_no_scissor) from the vertex trace; false when it is empty.
 	bool SetDrawRect();
 

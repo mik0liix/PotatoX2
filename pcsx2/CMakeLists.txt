@@ -761,6 +761,7 @@ set(pcsx2GSHeaders
 	GS/Renderers/HW/GSAlphaKnownBits.h
 	GS/Renderers/HW/GSAlphaKnownRects.h
 	GS/Renderers/HW/GSDepthCoverage.h
+	GS/Renderers/HW/GSDepthRepeat.h
 	GS/Renderers/HW/GSDrawAlphaMask.h
 	GS/Renderers/HW/GSDrawLog.h
 	GS/Renderers/HW/GSHwHack.h
