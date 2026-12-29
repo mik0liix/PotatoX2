@@ -1264,7 +1264,7 @@ static vuaot::MvuEmitEnv mVUbuildEmitEnv(microVU& mVU)
 	e.offVIxgkick = static_cast<s32>(reinterpret_cast<const u8*>(&mVU.VIxgkick) - base);
 	e.offBranch = static_cast<s32>(reinterpret_cast<const u8*>(&mVU.branch) - base);
 	e.offNeonBackup = static_cast<s32>(reinterpret_cast<const u8*>(&mVU.neonBackup[0][0]) - base);
-	e.xgkickFn = reinterpret_cast<const void*>(&mVU_XGKICK_);
+	e.xgkickFn = vuKickLight() ? reinterpret_cast<const void*>(&mVU_XGKICK_light) : reinterpret_cast<const void*>(&mVU_XGKICK_);
 	e.vifTop = &mVU.getVifRegs().top;
 	e.vuState = &mVU.regs();
 	e.vifItop = &mVU.getVifRegs().itop;

@@ -235,6 +235,7 @@ bool SaveStateBase::gifPathFreeze(u32 path)
 			gifPath.RealignPacket(); // May add readAmount which we need to clear on load
 		}
 	}
+	gifPath.ForgetKickLimit();
 	u8* bufferPtr = gifPath.buffer; // Backup current buffer ptr
 	// The struct copy below includes the buffer size and limit; keep this build's instead of the state's.
 	const u32 buffSize = gifPath.buffSize;

@@ -397,6 +397,8 @@ namespace mVUPersist
 			lo ^= 0x9E3779B97F4A7C15ull;
 		if (const u32 off = vuOffBits())
 			hi ^= (off + 1) * 0xC2B2AE3D27D4EB4Full;
+		if (!vuKickLight()) // its callers keep fewer registers
+			lo ^= 0xD6E8FEB86659FD93ull;
 	}
 
 	static u64 BuildTag()

@@ -2473,6 +2473,7 @@ void recMicroVU1::Reset()
 {
 	vu1Thread.WaitVU();
 	vu1Thread.Get_MTVUChanges();
+	gifUnit.gifPath[GIF_PATH_1].ForgetKickLimit();
 	mVUreset(microVU1, true);
 }
 

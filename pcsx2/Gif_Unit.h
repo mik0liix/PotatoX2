@@ -239,6 +239,18 @@ struct Gif_Path_MTVU
 	}
 };
 
+// What mVU_XGKICK_light works from. `limit`: how far path 1's buffer is known to be free for the VU thread's whole
+// packets, asked once for the kicks of many VU runs: appends move the data and what is counted as unread together, and
+// the reader only frees more. 0 = ask. Anything else that moves the buffer's positions, and a reset of VU1's
+// recompiler (after a change of its options), puts it back to 0.
+struct Gif_P1Kick
+{
+	const u8* mem; // VU1's memory
+	void* path;    // the Gif_Path
+	u32 limit;
+};
+inline Gif_P1Kick g_p1Kick = {};
+
 struct Gif_Path
 {
 	std::atomic<int> readAmount; // Amount of data MTGS still needs to read
@@ -268,6 +280,7 @@ struct Gif_Path
 
 	void Reset(bool softReset = false)
 	{
+		ForgetKickLimit();
 		state = GIF_PATH_IDLE;
 		if (softReset)
 		{
@@ -290,6 +303,20 @@ struct Gif_Path
 	}
 
 	bool isMTVU() const { return !idx && THREAD_VU1; }
+	__fi void ForgetKickLimit()
+	{
+		if (idx == GIF_PATH_1)
+			g_p1Kick.limit = 0;
+	}
+	// After a successful AppendWholeGSPacketMTVU: the same question as there, answered for all that still fits.
+	void LearnKickLimit(const u8* vuMem)
+	{
+		const s32 readPos = static_cast<s32>(curOffset - gsPack.size) - getReadAmount();
+		const s32 end = static_cast<s32>(buffLimit) + (readPos < 0 ? readPos - 1 : 0);
+		g_p1Kick.mem = vuMem;
+		g_p1Kick.path = this;
+		g_p1Kick.limit = (s_p1Stat || end < 0) ? 0 : static_cast<u32>(end);
+	}
 	// Where ExecuteGSPacket reads packet data: the buffer, or EE RAM during a zero-copy transfer.
 	__fi u8* dataBase() const { return g_gifZcBase[idx] ? g_gifZcBase[idx] : buffer; }
 	// CopyGSPacketData's room making, without the copy (zero copy). False: no room without moving data.
@@ -329,6 +356,7 @@ struct Gif_Path
 	// Moves packet data to start of buffer
 	void RealignPacket()
 	{
+		ForgetKickLimit();
 		GUNIT_LOG("Path Buffer: Realigning packet!");
 		s32 offset = curOffset - gsPack.size;
 		s32 sizeToAdd = curSize - offset;
@@ -361,6 +389,7 @@ struct Gif_Path
 
 	void CopyGSPacketData(u8* pMem, u32 size, bool aligned = false)
 	{
+		ForgetKickLimit();
 #ifdef PCSX2_RECOMPILER_TESTS
 		if (gif_test_hooks::g_path1_sink && idx == GIF_PATH_1)
 		{
@@ -592,6 +621,7 @@ struct Gif_Path
 	// MTVU: Gets called after VU1 execution on MTVU thread
 	void FinishGSPacketMTVU()
 	{
+		// (g_p1Kick.limit stays: what was counted in gsPack is counted in readAmount from here on, the sum is the same)
 		// Performance note: fetch_add atomic operation might create some stall for atomic
 		// operation in gsPack.push
 		readAmount.fetch_add(gsPack.size + gsPack.readAmount, std::memory_order_acq_rel);

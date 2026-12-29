@@ -3772,6 +3772,12 @@ namespace vuaot
 			if (!(vuOffBits() & 262144))
 			{
 				savedV |= 1u << kPQ; // caller-saved as well
+				if (vuKickLight())
+				{
+					// mVU_XGKICK_light keeps x9-x15 and v8-v31, the clamp limits among them.
+					savedV &= 0xffu;
+					savedG &= 0x301ffu | (1u << 16);
+				}
 				const auto each = [&](bool store) {
 					s32 off = 0;
 					const auto run = [&](u32 m, bool vec) {
@@ -3798,12 +3804,14 @@ namespace vuaot
 					run(savedG, false);
 				};
 				const s32 frame = (__builtin_popcount(savedV) * 16 + __builtin_popcount(savedG) * 4 + 15) & ~15;
-				armAsm->Sub(a64::sp, a64::sp, frame);
+				if (frame)
+					armAsm->Sub(a64::sp, a64::sp, frame);
 				each(true);
 				armEmitCall(env_.xgkickFn);
 				each(false);
-				armAsm->Add(a64::sp, a64::sp, frame);
-				if (env_.clampOverflow)
+				if (frame)
+					armAsm->Add(a64::sp, a64::sp, frame);
+				if (env_.clampOverflow && !vuKickLight())
 					armAsm->Ldp(Q(kCMin), Q(kCMax), a64::MemOperand(xGlob, G(&mVUglob.minvals[0])));
 				return;
 			}

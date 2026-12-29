@@ -161,6 +161,7 @@ add_pcsx2_test(recompiler_tests
 	mvu_cache_exhaustion_tests.cpp
 	mvu_lpstate_invariant_tests.cpp
 	mvu_clear_occupied_tests.cpp
+	mvu_kick_light_tests.cpp
 	mvu_block_list_tests.cpp
 	mvu_empty_field_tests.cpp
 	mvu_vi_backup_tests.cpp

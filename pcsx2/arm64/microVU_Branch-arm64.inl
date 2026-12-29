@@ -1319,7 +1319,127 @@ void mVU_XGKICK_(u32 addr)
 #endif
 	if (!whole || !mVU_XGKICK_whole(addr)) [[unlikely]]
 		mVU_XGKICK_general(addr);
+	else if (vuKickLight() && vuMem1Mirrored)
+		gifUnit.gifPath[GIF_PATH_1].LearnKickLimit(vuRegs[1].Mem);
 }
+
+// mVU_XGKICK_ for the packets that follow one it took whole, in the same VU run or a later one: while they fit where the buffer
+// is known to be free (g_p1Kick.limit, 0 whenever the call above must decide: no MTVU, the XGKICK hack, memory not
+// mirrored, a test's sink), nothing is asked of the GS thread. Keeps x9-x15 and all of v8-v31 for the caller. A
+// tag that is not PACKED takes the call above, with nothing done here, and so does one with A+D among its registers
+// when any quadword of it could name a register the EE hears of (0x60 and up, as mVU_XGKICK_writesAD has it).
+// (By hand: the compiler's preserve_all saves all of them at every call, for the rare one's sake.)
+__attribute__((naked, noinline)) void mVU_XGKICK_light(u32 addr)
+{
+	asm volatile(R"(
+		adrp x8, %[ctx]
+		add x8, x8, :lo12:%[ctx]
+		ldr w7, [x8, %[oLimit]]
+		cbz w7, 9f
+		ldp x6, x5, [x8]
+		ubfiz w1, w0, #4, #10
+		add x6, x6, x1
+		mov x4, #-0x1111111111111112
+		movk x4, #0xeeef
+		mov w1, #0
+	1:	add x2, x6, x1
+		ldp x2, x3, [x2]
+		tst x2, #0x0c00000000000000
+		b.ne 9f
+		ubfiz w16, w2, #4, #15
+		eor x3, x3, #0xeeeeeeeeeeeeeeee
+		add x17, x3, x4
+		bic x17, x17, x3
+		and x3, x17, #0x8888888888888888
+		cmp w16, #0
+		csel x3, x3, xzr, ne
+		lsr x17, x2, #60
+		sub w17, w17, #1
+		and w17, w17, #15
+		madd w17, w16, w17, w16
+		add w8, w1, #16
+		add w1, w8, w17
+		cmp w1, #4, lsl #12
+		b.hs 9f
+		cbnz x3, 7f
+	2:	tbz w2, #15, 1b
+		ldr w2, [x5, %[oSize]]
+		add w3, w2, w1
+		cmp w3, w7
+		b.hi 9f
+		ldr w4, [x5, %[oPacked]]
+		ldr x17, [x5, %[oBuffer]]
+		add w4, w4, w1
+		str w4, [x5, %[oPacked]]
+		str w3, [x5, %[oSize]]
+		str w3, [x5, %[oOffset]]
+		strb wzr, [x5, %[oValid]]
+		add x17, x17, x2
+		tbz w1, #4, 3f
+		ldr q0, [x6], #16
+		str q0, [x17], #16
+	3:	lsr w1, w1, #5
+		cbz w1, 5f
+	4:	ldp q0, q1, [x6], #32
+		subs w1, w1, #1
+		stp q0, q1, [x17], #32
+		b.ne 4b
+	5:	ret
+	7:	add x8, x6, x8
+	8:	ldrb w3, [x8, #8]
+		add x8, x8, #16
+		and w3, w3, #0x7f
+		cmp w3, #0x60
+		b.hs 9f
+		subs w17, w17, #16
+		b.ne 8b
+		b 2b
+	9:	stp x29, x30, [sp, #-464]!
+		mov x29, sp
+		stp x9, x10, [sp, #16]
+		stp x11, x12, [sp, #32]
+		stp x13, x14, [sp, #48]
+		str x15, [sp, #64]
+		stp q8, q9, [sp, #80]
+		stp q10, q11, [sp, #112]
+		stp q12, q13, [sp, #144]
+		stp q14, q15, [sp, #176]
+		stp q16, q17, [sp, #208]
+		stp q18, q19, [sp, #240]
+		stp q20, q21, [sp, #272]
+		stp q22, q23, [sp, #304]
+		stp q24, q25, [sp, #336]
+		stp q26, q27, [sp, #368]
+		stp q28, q29, [sp, #400]
+		stp q30, q31, [sp, #432]
+		bl %[full]
+		ldp x9, x10, [sp, #16]
+		ldp x11, x12, [sp, #32]
+		ldp x13, x14, [sp, #48]
+		ldr x15, [sp, #64]
+		ldp q8, q9, [sp, #80]
+		ldp q10, q11, [sp, #112]
+		ldp q12, q13, [sp, #144]
+		ldp q14, q15, [sp, #176]
+		ldp q16, q17, [sp, #208]
+		ldp q18, q19, [sp, #240]
+		ldp q20, q21, [sp, #272]
+		ldp q22, q23, [sp, #304]
+		ldp q24, q25, [sp, #336]
+		ldp q26, q27, [sp, #368]
+		ldp q28, q29, [sp, #400]
+		ldp q30, q31, [sp, #432]
+		ldp x29, x30, [sp], #464
+		ret
+	)" :: [ctx] "S"(&g_p1Kick), [full] "S"(&mVU_XGKICK_), [oLimit] "i"(__builtin_offsetof(Gif_P1Kick, limit)),
+		[oSize] "i"(__builtin_offsetof(Gif_Path, curSize)), [oOffset] "i"(__builtin_offsetof(Gif_Path, curOffset)),
+		[oPacked] "i"(__builtin_offsetof(Gif_Path, gsPack.size)), [oBuffer] "i"(__builtin_offsetof(Gif_Path, buffer)),
+		[oValid] "i"(__builtin_offsetof(Gif_Path, gifTag.isValid)));
+}
+
+#ifdef PCSX2_RECOMPILER_TESTS
+void* mVUtestKickFn(bool light) { return light ? (void*)&mVU_XGKICK_light : (void*)&mVU_XGKICK_; }
+#endif
 
 // C helper: cycle-counted XGKICK transfer
 void _vuXGKICKTransfermVU(bool flush)
@@ -1386,7 +1506,7 @@ static __fi void mVU_XGKICK_DELAY(mV)
 
 	// Load VIxgkick value as argument and call the C helper
 	mVUldrField(mVU, RWARG1, &mVU.VIxgkick);
-	armEmitCall((void*)mVU_XGKICK_);
+	armEmitCall(vuKickLight() ? (void*)mVU_XGKICK_light : (void*)mVU_XGKICK_);
 
 	mVUrestoreRegs(mVU, true, true);
 }

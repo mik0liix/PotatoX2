@@ -69,6 +69,23 @@ inline u32 vuOffBits()
 	return s_bits;
 }
 
+// debug.armsx2.kicklight 0 (env DEBUG_ARMSX2_KICKLIGHT): every XGKICK the full C call again, not mVU_XGKICK_light,
+// which keeps the caller's registers and asks for room in the GS buffer once for many packets.
+inline bool vuKickLight()
+{
+	static const bool s_on = [] {
+		if (const char* e = std::getenv("DEBUG_ARMSX2_KICKLIGHT"))
+			return std::atoi(e) != 0;
+#if defined(__ANDROID__)
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.kicklight", v) > 0)
+			return std::atoi(v) != 0;
+#endif
+		return true;
+	}();
+	return s_on;
+}
+
 // The fraction bits of ITOFn / FTOIn (n = 0, 4, 12, 15 for k = 0..3), or 0 when the fixed-point
 // conversions are off (bit 1) or k is 0.
 inline int vuFixedPointBits(int k)
