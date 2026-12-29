@@ -212,11 +212,22 @@ namespace
 					WatchWord(s_total, seen);
 					continue;
 				}
-				// Sleep, unless a publication slipped in: the arbiter publishes, fences, then reads s_sleepers. A
-				// post left over from a race only wakes a worker once for nothing.
+				// Sleep, unless a publication slipped in: the arbiter publishes, fences, then reads s_sleepers.
 				s_sleepers.fetch_add(1, std::memory_order_seq_cst);
 				if (s_next.load(std::memory_order_seq_cst) >= s_total.load(std::memory_order_seq_cst) &&
 					!s_exit.load(std::memory_order_seq_cst))
+				{
+					s_wake.Wait();
+					break;
+				}
+				// Not asleep after all: the count is taken back, or, if the arbiter took it first, the post it owes for
+				// it is. Left behind, either would come round for ever: a post for nothing wakes a worker, which counts
+				// itself again, and with every such race there is one more of them.
+				u32 sleepers = s_sleepers.load(std::memory_order_relaxed);
+				while (sleepers != 0 && !s_sleepers.compare_exchange_weak(sleepers, sleepers - 1, std::memory_order_relaxed))
+				{
+				}
+				if (sleepers == 0)
 					s_wake.Wait();
 				break;
 			}
