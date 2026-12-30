@@ -113,6 +113,17 @@ The God of War II numbers come from real play. The last two rows of that table i
 - **Redmi 9:** God of War II runs well, in the words of the friend who plays it there.
 - **The driver is picked for your chip.** On Mali ours is inside. On Snapdragon the first setup offers Turnip; to change it later: Settings, Renderer, "GPU driver".
 
+## What did you run it on?!
+
+People put Doom on a thermometer. We are after the weakest thing that runs a PS2 game.
+
+| Device | Game | How it went |
+|---|---|---|
+| Anbernic RG405M pretending to be a TV box: only its 4 small A55 cores, graphics chip at 384 MHz, Potato mode on | God of War II | over two minutes of a fight at **98.7%** speed, about 25 frames a second |
+| **Your potato** | ? | ? |
+
+**[Show us yours](../../issues/new?template=potato_hall.yaml):** a photo, the device, the game. Slow counts too. A fridge gets a place of honour, if it runs 64-bit Android 10 or newer.
+
 ## Before you install
 
 - Android, 64-bit ARM. You need your **own** PS2 BIOS and games; please do not ask for them here.

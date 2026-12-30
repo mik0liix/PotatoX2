@@ -1,0 +1,53 @@
+name: "What did you run it on?! / На чому ти це запустив?!"
+description: Show the weakest thing you got PotatoX2 running on. / Покажи найслабше залізо, на якому в тебе пішов PotatoX2.
+title: "[Potato] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        No prizes, just respect. Slow counts too: "it started and I saw the menu" is a result.
+        Призів немає, є повага. Повільно теж рахується: «запустилось, і я побачив меню» це вже результат.
+
+        No links to games or BIOS files, please. / Без посилань на ігри та BIOS, будь ласка.
+
+  - type: input
+    id: device
+    attributes:
+      label: Device / Пристрій
+      description: Name, chip and Android version, if you know them. / Назва, чип і версія Android, якщо знаєте.
+      placeholder: "Anbernic RG405M, Unisoc T618, Android 12"
+    validations:
+      required: true
+
+  - type: input
+    id: game
+    attributes:
+      label: Game / Гра
+      placeholder: "God of War II"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: potato
+    attributes:
+      label: Potato mode / «Картоплина»
+      options:
+        - "On / так"
+        - "Off / ні"
+        - "Not sure / не знаю"
+    validations:
+      required: true
+
+  - type: textarea
+    id: result
+    attributes:
+      label: How does it run? / Як воно йде?
+      description: In your own words, or the numbers from the screen. / Своїми словами або цифрами з екрана.
+    validations:
+      required: true
+
+  - type: textarea
+    id: photo
+    attributes:
+      label: Photo / Фото
+      description: Drag it here. It will be public, so check what else is in the picture. / Перетягніть сюди. Фото побачать усі, тож гляньте, що ще є в кадрі.
