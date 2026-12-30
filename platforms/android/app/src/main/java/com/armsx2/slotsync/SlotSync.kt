@@ -84,6 +84,7 @@ object SlotSync {
     /** The app left view: its own listener closes (the background receiver, if on, stays). */
     fun onAppHidden() {
         visible = false
+        SlotSyncDirect.onAppHidden()
         refreshListener()
     }
 
@@ -397,6 +398,7 @@ object SlotSync {
         pairingDevices.value = emptyList()
         pairOffer.value?.reject()
         pairOffer.value = null
+        SlotSyncDirect.close()
         refreshListener()
     }
 
@@ -501,9 +503,10 @@ object SlotSync {
 
     /**
      * Send the slots of the games in [stems] (null: every game) to every paired device found on the
-     * Wi-Fi. Only contents the other device has never had go; progress lands in [status].
+     * Wi-Fi, or with [direct] to each one over a link of its own ([SlotSyncDirect]), which that device
+     * opened to receive. Only contents the other device has never had go; progress lands in [status].
      */
-    fun send(context: Context, stems: Set<String>?) {
+    fun send(context: Context, stems: Set<String>?, direct: Boolean = false) {
         if (sending) return
         val ctx = context.applicationContext
         appContext = ctx
@@ -511,7 +514,7 @@ object SlotSync {
         status.value = SlotSyncStatus.Searching
         thread(name = "slotsync-send", isDaemon = true) {
             Process.setThreadPriority(Process.THREAD_PRIORITY_LOWEST)
-            val result = runCatching { sendAll(ctx, stems) }.getOrElse {
+            val result = runCatching { sendAll(ctx, stems, direct) }.getOrElse {
                 Log.w(TAG, "send failed", it)
                 SlotSyncStatus.Failed(I18n.get("slotsync.send.failed"))
             }
@@ -527,7 +530,7 @@ object SlotSync {
 
     private class Outgoing(val slot: SlotSyncStore.Slot, val sha: String, val version: Int)
 
-    private fun sendAll(ctx: Context, stems: Set<String>?): SlotSyncStatus {
+    private fun sendAll(ctx: Context, stems: Set<String>?, direct: Boolean): SlotSyncStatus {
         val paired = SlotSyncPeers.all(ctx)
         if (paired.isEmpty()) return SlotSyncStatus.Failed(I18n.get("slotsync.send.noPeers"))
         val peers = paired.filter { it.enabled }
@@ -539,6 +542,7 @@ object SlotSync {
             Outgoing(it, SlotSyncStore.hash(ctx, it.file), SlotSyncStore.stateVersion(it.file))
         }
 
+        if (direct) return sendDirect(ctx, peers, outgoing)
         val found = findPeers(ctx, peers.map { it.id }.toSet())
 
         val lines = ArrayList<String>()
@@ -566,6 +570,34 @@ object SlotSync {
         }
         if (lines.isEmpty()) return SlotSyncStatus.Failed(I18n.get("slotsync.send.notFound"))
         return if (reached == 0) SlotSyncStatus.Failed(lines.joinToString("\n")) else SlotSyncStatus.Done(lines.joinToString("\n"))
+    }
+
+    /** To each ticked device over the link it opened to receive: join, send, leave. */
+    private fun sendDirect(ctx: Context, peers: List<SlotSyncPeer>, outgoing: List<Outgoing>): SlotSyncStatus {
+        val lines = ArrayList<String>()
+        var error: String? = null
+        for (peer in peers) {
+            try {
+                if (!SlotSyncDirect.joinPeer(ctx, peer.id)) {
+                    error = SlotSyncDirect.link.value.error ?: error
+                    continue
+                }
+                // The link is up a moment before its address answers. Whoever answers must be this very device.
+                var line: String? = null
+                for (attempt in 0 until 5) {
+                    val device = probe(ctx, 1500)[peer.id] ?: continue
+                    line = runCatching { sendTo(ctx, peer, device, outgoing) }.onFailure {
+                        Log.w(TAG, "direct send to ${peer.name} failed", it)
+                    }.getOrNull()
+                    if (line != null) break
+                }
+                lines += line ?: return SlotSyncStatus.Failed(I18n.get("slotsync.send.failedTo").format(peer.name))
+            } finally {
+                SlotSyncDirect.close()
+            }
+        }
+        if (lines.isEmpty()) return SlotSyncStatus.Failed(I18n.get(error ?: "slotsync.direct.notFound"))
+        return SlotSyncStatus.Done(lines.joinToString("\n"))
     }
 
     private fun sendTo(ctx: Context, peer: SlotSyncPeer, device: SlotSyncDevice, outgoing: List<Outgoing>): String {

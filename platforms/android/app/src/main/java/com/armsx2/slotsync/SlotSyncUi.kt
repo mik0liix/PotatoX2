@@ -3,6 +3,8 @@
 
 package com.armsx2.slotsync
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -58,6 +60,95 @@ fun rememberSlotSend(): (Set<String>?) -> Unit {
             access { granted ->
                 if (granted) SlotSync.send(context, stems)
                 else SlotSync.status.value = SlotSyncStatus.Failed(I18n.get("slotsync.send.noNetwork"))
+            }
+        }
+    }
+}
+
+/** Runs an action after making sure Wi-Fi Direct may be used ([SlotSyncDirect.permissions]); without it, says so. */
+@Composable
+private fun rememberDirectAccess(): (() -> Unit) -> Unit {
+    val context = LocalContext.current
+    val network = rememberLocalNetworkAccess()
+    val waiting = remember { arrayOfNulls<() -> Unit>(1) }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        // Refused: the action still runs and ends in the link's own "no permission" line.
+        waiting[0].also { waiting[0] = null }?.invoke()
+    }
+    return remember(context, launcher, network) {
+        { action ->
+            network { _ ->
+                if (!SlotSyncDirect.supported(context) || SlotSyncDirect.granted(context)) action()
+                else {
+                    waiting[0] = action
+                    launcher.launch(SlotSyncDirect.permissions())
+                }
+            }
+        }
+    }
+}
+
+/** What the direct link is doing; nothing while there is none. */
+@Composable
+private fun DirectLinkLine() {
+    val link = SlotSyncDirect.link.value
+    val key = when (link.state) {
+        SlotSyncDirect.State.OFF -> return
+        SlotSyncDirect.State.OPENING -> "slotsync.direct.opening"
+        SlotSyncDirect.State.WAITING -> "slotsync.direct.waiting"
+        SlotSyncDirect.State.JOINING -> "slotsync.direct.joining"
+        SlotSyncDirect.State.LINKED -> "slotsync.direct.linked"
+        SlotSyncDirect.State.FAILED -> link.error ?: "slotsync.direct.failed"
+    }
+    val color = when (link.state) {
+        SlotSyncDirect.State.LINKED -> Color(0xFF9BE29B)
+        SlotSyncDirect.State.FAILED -> Color(0xFFFFB4A2)
+        else -> Color(0xFF9AA0A6)
+    }
+    Text(str(key), fontSize = 13.sp, color = color)
+    Spacer(Modifier.height(6.dp))
+}
+
+/** Sending and receiving slots with no router: one device receives, the other sends to it. */
+@Composable
+fun SlotSyncDirectOverlay(onClose: () -> Unit) {
+    val context = LocalContext.current
+    val access = rememberDirectAccess()
+    val layer = "slotsync.direct"
+    // A send under way closes its own link; an open door nobody came through closes with the screen.
+    DisposableEffect(Unit) { onDispose { SlotSyncDirect.onAppHidden() } }
+    PadModal(key = layer, onDismiss = onClose, initialFocusId = "$layer.receive") {
+        OverlayCard(str("slotsync.direct.title")) {
+            Column(Modifier.heightIn(max = 420.dp).verticalScroll(rememberScrollState())) {
+                Text(str("slotsync.direct.explain"), fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(10.dp))
+                DirectLinkLine()
+                SlotSyncStatusLine(Modifier.fillMaxWidth())
+                if (SlotSync.peers(context).isEmpty()) {
+                    Text(str("slotsync.send.noPeers"), fontSize = 13.sp, color = Color(0xFFFFB4A2))
+                } else {
+                    val busy = SlotSyncDirect.link.value.state.let { it != SlotSyncDirect.State.OFF && it != SlotSyncDirect.State.FAILED }
+                    if (busy) {
+                        ListButton(str("slotsync.direct.stop"), "$layer.receive") { SlotSyncDirect.close() }
+                    } else {
+                        ListButton(str("slotsync.direct.receive"), "$layer.receive") {
+                            access { SlotSyncDirect.host(context, forPairing = false) }
+                        }
+                        ListButton(str("slotsync.direct.send"), "$layer.send") {
+                            access { SlotSync.send(context, null, direct = true) }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(14.dp))
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    ConfirmButton(
+                        label = str("action.close"),
+                        id = "$layer.close",
+                        onClick = onClose,
+                        container = MaterialTheme.colorScheme.primaryContainer,
+                        content = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                }
             }
         }
     }
@@ -134,6 +225,7 @@ fun SlotSyncPairingOverlay(onClose: () -> Unit) {
         if (allowed == true) SlotSync.openPairing(context)
         onDispose { if (allowed == true) SlotSync.closePairing() }
     }
+    val direct = rememberDirectAccess()
     var peers by remember { mutableStateOf(SlotSync.peers(context)) }
     val notice = SlotSync.pairNotice.value
     LaunchedEffect(notice) { peers = SlotSync.peers(context) }
@@ -159,6 +251,15 @@ fun SlotSyncPairingOverlay(onClose: () -> Unit) {
                         val label = if (d.pairing) d.name else "${d.name} · ${str("slotsync.pair.notOpenShort")}"
                         ListButton(label, "$layer.dev.${d.id}") { SlotSync.pairWith(context, d) }
                     }
+                }
+                Spacer(Modifier.height(10.dp))
+                Text(str("slotsync.direct.pairHint"), fontSize = 12.sp, color = Color(0xFF9AA0A6))
+                DirectLinkLine()
+                ListButton(str("slotsync.direct.create"), "$layer.direct.create") {
+                    direct { SlotSyncDirect.host(context, forPairing = true) }
+                }
+                ListButton(str("slotsync.direct.join"), "$layer.direct.join") {
+                    direct { SlotSyncDirect.joinForPairing(context) }
                 }
                 Spacer(Modifier.height(10.dp))
                 Text(str("slotsync.pair.paired"), fontWeight = FontWeight.SemiBold, fontSize = 14.sp)

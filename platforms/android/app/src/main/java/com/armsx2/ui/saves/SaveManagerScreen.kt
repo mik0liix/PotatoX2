@@ -118,6 +118,7 @@ fun SaveManagerScreen(
     var importFor by remember { mutableStateOf<SaveGameGroup?>(null) }
     // Slot transfer between paired devices (com.armsx2.slotsync).
     var pairingOpen by remember { mutableStateOf(false) }
+    var directOpen by remember { mutableStateOf(false) }
     var batchesFor by remember { mutableStateOf<SaveGameGroup?>(null) }
     val sendSlots = com.armsx2.slotsync.rememberSlotSend()
     val syncStatus = com.armsx2.slotsync.SlotSync.status.value
@@ -152,6 +153,7 @@ fun SaveManagerScreen(
                 leading = { RoundAction("←", str("action.back"), onBack, controllerId = "saves.back") },
                 actions = {
                     RoundAction("🔗", str("slotsync.pair.button"), onClick = { pairingOpen = true }, controllerId = "slotsync.pair.button")
+                    RoundAction("⇄", str("slotsync.direct.title"), onClick = { directOpen = true }, controllerId = "slotsync.direct.button")
                     RoundAction("⇪", str("slotsync.sendAll"), onClick = { sendSlots(null) }, controllerId = "slotsync.sendAll")
                     RoundAction(
                         "🗑",
@@ -247,6 +249,7 @@ fun SaveManagerScreen(
         }
     }
 
+    if (directOpen) com.armsx2.slotsync.SlotSyncDirectOverlay(onClose = { directOpen = false })
     if (pairingOpen) com.armsx2.slotsync.SlotSyncPairingOverlay(onClose = { pairingOpen = false })
     batchesFor?.let { group ->
         val stem = slotStem(group)

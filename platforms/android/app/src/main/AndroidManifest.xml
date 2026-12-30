@@ -13,6 +13,19 @@
     <!-- Remote play: finding hosts on the same Wi-Fi (DNS-SD). Some drivers drop the multicast
          replies unless an app holds a multicast lock. -->
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <!-- Slot sync with no router: a Wi-Fi Direct link between the two devices (SlotSyncDirect.kt). Opening
+         and joining it needs Nearby devices from Android 13, and before that precise location, which is
+         asked for only when the player presses a direct link button and is never used to find a place. -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES"
+        android:usesPermissionFlags="neverForLocation"
+        tools:targetApi="33" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" android:maxSdkVersion="32" />
+    <uses-feature android:name="android.hardware.wifi.direct" android:required="false" />
+    <uses-feature android:name="android.hardware.location" android:required="false" />
+    <uses-feature android:name="android.hardware.location.gps" android:required="false" />
     <!-- Remote play on Android 17, which keeps an app that targets it off the local network
          without this: finding and joining hosts on the same Wi-Fi, and the router port for online
          hosting. A runtime permission in the Nearby devices group, asked for only when remote play
