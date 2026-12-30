@@ -907,6 +907,8 @@ struct alignas(16) GSHWDrawConfig
 				// Set by the Vulkan device, not the renderer: the texture is the open pass's depth buffer, read at the
 				// pixel being drawn, so it comes from tile memory (GSDeviceVK::DrawReadsPassDepth).
 				u32 tex_is_ds : 1;
+				// The alpha written is DitherMatrix[0].x, not the draw's own (GSAlphaLayer.h).
+				u32 layer_alpha : 1;
 			};
 
 			struct
@@ -1668,6 +1670,7 @@ static inline u32 GetVertexAlignment(GSHWDrawConfig::VSExpand expand)
 class GSPassScheduler;
 class GSRowEmitter;
 class GSTwinTargets;
+class GSAlphaLayer;
 
 class GSDevice : public GSAlignedClass<32>
 {
@@ -1894,6 +1897,11 @@ protected:
 	std::unique_ptr<GSTwinTargets> m_twin_targets;
 	int m_twin_targets_on = -1; ///< -1 not read yet
 	bool TwinTargetsTake(const GSHWDrawConfig& config);
+	/// A surface drawn again only for its alpha becomes part of the draw before (GSAlphaLayer.h).
+	std::unique_ptr<GSAlphaLayer> m_alpha_layer;
+	int m_alpha_layer_on = -1; ///< -1 not read yet
+	bool AlphaLayerJoin(const GSHWDrawConfig& config);
+	bool AlphaLayerHold(const GSHWDrawConfig& config);
 	/// The order rows are recorded in, and the last base's twin key (GSRowEmitter.h). Only where the backend says rows
 	/// may wait (m_rows_defer) and the render-pass scheduler is off.
 	std::unique_ptr<GSRowEmitter> m_rows;

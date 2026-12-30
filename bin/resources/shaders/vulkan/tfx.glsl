@@ -2846,6 +2846,10 @@ void main()
 		#if !PS_NO_COLOR1
 			o_col1 = alpha_blend;
 		#endif
+		#if PS_LAYER_ALPHA
+			// The surface is drawn again only to set the alpha (GSAlphaLayer.h): that alpha, scaled as it is stored.
+			o_col0.a = DitherMatrix[0].x;
+		#endif
 
 		#if PS_STENCIL_COUNTER && !PS_NO_COLOR1
 			// Alpha stencil counter (GSFastStencilShadow.h): new A = (Ad * Av) >> 7 with a flat Av of

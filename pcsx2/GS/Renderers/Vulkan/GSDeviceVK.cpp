@@ -8848,6 +8848,7 @@ std::string GSDeviceVK::BuildTFXFragmentSource(const GSHWDrawConfig::PSSelector&
 	AddMacro(ss, "PS_HALF_LTF2", sel.half_ltf2);
 	AddMacro(ss, "PS_HALF_OUT_NB", sel.half_out_nb);
 	AddMacro(ss, "PS_PAIR", sel.pair);
+	AddMacro(ss, "PS_LAYER_ALPHA", sel.layer_alpha);
 	AddMacro(ss, "PS_BLEND_A", sel.blend_a);
 	AddMacro(ss, "PS_BLEND_B", sel.blend_b);
 	AddMacro(ss, "PS_BLEND_C", sel.blend_c);
@@ -9461,7 +9462,7 @@ bool GSDeviceVK::BindDrawPipeline(const PipelineSelector& p)
 // PrimMinTexture under PS_DATE).
 bool GSDeviceVK::RunGroupFits(const PipelineSelector& p, u32& mask) const
 {
-	if (!m_cmd_draw_run || p.ps.pair || !m_use_push_descriptors || UseInputAttachmentDescriptors() ||
+	if (!m_cmd_draw_run || p.ps.pair || p.ps.layer_alpha || !m_use_push_descriptors || UseInputAttachmentDescriptors() ||
 		p.vs.expand != GSHWDrawConfig::VSExpand::None || p.ps.HasColorROV() || p.ps.HasDepthROV())
 		return false;
 	// A draw that declares its feedback loop after its pipeline bind (DeclareDrawFeedbackLoop) records that call
@@ -11451,7 +11452,7 @@ bool GSDeviceVK::DrawReadsPassDepth(const GSHWDrawConfig& config)
 
 	const GSHWDrawConfig::PSSelector& ps = config.ps;
 	if ((ps.depth_fmt != 1 && ps.depth_fmt != 2) || ps.channel || ps.region_rect || ps.wms >= 2 || ps.wmt >= 2 ||
-		ps.tales_of_abyss_hle || ps.urban_chaos_hle || ps.pair || ps.date || ps.sprite_ramp || ps.colclip_hw || ps.tcoffsethack ||
+		ps.tales_of_abyss_hle || ps.urban_chaos_hle || ps.pair || ps.layer_alpha || ps.date || ps.sprite_ramp || ps.colclip_hw || ps.tcoffsethack ||
 		ps.IsFeedbackLoopDepth() || ps.HasColorROV() || ps.HasDepthROV() || !config.vs.fst || !config.vs.tme ||
 		config.alpha_second_pass.enable || config.blend_multi_pass.enable ||
 		config.destination_alpha != GSHWDrawConfig::DestinationAlphaMode::Off || config.tex_hazard != GSHWDrawConfig::TEX_HAZARD_NONE ||

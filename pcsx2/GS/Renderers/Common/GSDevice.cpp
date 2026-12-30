@@ -8,6 +8,7 @@
 #include "GS/Renderers/Common/GSHeadlessPresent.h"
 #include "GS/Renderers/Common/GSPassScheduler.h"
 #include "GS/Renderers/Common/GSRowEmitter.h"
+#include "GS/Renderers/Common/GSAlphaLayer.h"
 #include "GS/Renderers/Common/GSTwinTargets.h"
 #include "GS/Renderers/Common/GSMeasurementOverrides.h"
 #include "GS/GSGL.h"
@@ -335,6 +336,7 @@ std::unique_ptr<GSDevice> g_gs_device;
 GSDevice::GSDevice()
 	: m_pass_scheduler(std::make_unique<GSPassScheduler>())
 	, m_twin_targets(std::make_unique<GSTwinTargets>())
+	, m_alpha_layer(std::make_unique<GSAlphaLayer>())
 	, m_rows(std::make_unique<GSRowEmitter>())
 {
 #ifdef PCSX2_DEVBUILD
@@ -642,6 +644,7 @@ void GSDevice::Destroy()
 	m_strip_fuse.clear();
 	m_pair.open = m_pair.waiting = false;
 	m_twin_targets->Drop();
+	m_alpha_layer->Drop();
 	RowsDrop();
 	m_rows->Clear();
 	m_deferred_draw_count = 0;
@@ -1469,7 +1472,7 @@ void GSDevice::RenderHW(GSHWDrawConfig& config)
 	g_swb_count[0].fetch_add(1, std::memory_order_relaxed);
 	if (GSConfig.CoalesceRenderPasses)
 		g_swb_count[GSPassScheduler::IsDeferrable(config) ? 1 : 2].fetch_add(1, std::memory_order_relaxed);
-	if (TwinTargetsTake(config) || PairTake(config) || StripFuseTake(config))
+	if (AlphaLayerJoin(config) || TwinTargetsTake(config) || PairTake(config) || StripFuseTake(config) || AlphaLayerHold(config))
 		return;
 	if (m_rows_defer)
 		RowsOtherDraw();
@@ -1503,14 +1506,14 @@ void GSDevice::RenderHW(GSHWDrawConfig& config)
 bool GSDevice::DeferredDrawsReference(const GSTexture* tex) const
 {
 	return m_pass_scheduler->References(tex) || m_rows->References(tex) || StripFuseReferences(tex) || PairReferences(tex) ||
-		   m_twin_targets->References(tex);
+		   m_twin_targets->References(tex) || m_alpha_layer->References(tex);
 }
 
 void GSDevice::DrawRow(GSHWDrawConfig& config, GSRowDeviceCache& cache)
 {
 	m_rows_serial++;
 	// A row is drawn like any other draw when held for a pair or strip fusion (the row's device cache only speeds it up).
-	if (TwinTargetsTake(config) || PairTake(config) || StripFuseTake(config))
+	if (AlphaLayerJoin(config) || TwinTargetsTake(config) || PairTake(config) || StripFuseTake(config) || AlphaLayerHold(config))
 		return;
 	// m_flushing: a row drawn while pending rows are recorded. The scheduler holds draws only with coalescing on, and
 	// the two would have to be ordered against each other: rows wait only with it off.
@@ -1582,7 +1585,7 @@ void GSDevice::UpdateDeferredCount()
 {
 	m_deferred_draw_count = m_pass_scheduler->GetCount() + m_rows->Pending() + (RowsOpen() ? 1u : 0u) +
 							static_cast<u32>(m_strip_fuse.size()) + (m_pair.open ? 1u : 0u) +
-							(m_twin_targets->IsOpen() ? 1u : 0u);
+							(m_twin_targets->IsOpen() ? 1u : 0u) + (m_alpha_layer->IsHolding() ? 1u : 0u);
 }
 
 void GSDevice::FlushDeferredDrawsImpl()
@@ -1594,6 +1597,7 @@ void GSDevice::FlushDeferredDrawsImpl()
 	StripFuseEmit();
 	PairEmit(); // likewise: a pair run and a strip run never wait together
 	m_twin_targets->Emit([this](GSHWDrawConfig& config) { DoRenderHW(config); }); // nor does anything with this one
+	m_alpha_layer->Emit([this](GSHWDrawConfig& config) { DoRenderHW(config); }); // nor with this one
 	m_pass_scheduler->Emit(this);
 	RowsEmit();
 	m_rows->Clear();
