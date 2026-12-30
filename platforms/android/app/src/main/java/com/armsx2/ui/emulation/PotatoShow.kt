@@ -49,8 +49,8 @@ object PotatoShow {
     /** Presses in the first moment are those the player was making already. */
     private const val DEAF_MS = 700L
 
-    /** The film is 13 s. One that will not play, or hangs, must not keep the game paused. */
-    private const val LONGEST_MS = 17_000L
+    /** The film is 18 s. One that will not play, or hangs, must not keep the game paused. */
+    private const val LONGEST_MS = 21_000L
 
     /** The game's own volume, 0..1. Settings puts it here from whatever thread applies them. */
     @Volatile
