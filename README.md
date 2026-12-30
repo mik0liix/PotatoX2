@@ -72,16 +72,25 @@ If your game runs well already, leave it off.
 
 ## Against ARMSX2
 
-Pictures per second that reached the screen, **without** Potato mode. Anbernic RG405M at its normal clocks, the same saved fights, the same default settings, each run started from a cooled chip, 27 December 2026:
+Pictures per second that reached the screen, **without** Potato mode. Anbernic RG405M at its normal clocks, the same saved places, the same default settings, each run started from a cooled chip, 30 December 2026:
 
-| | ARMSX2 3.0.1, the version we started from | PotatoX2, the first version (test-1) | |
+| | ARMSX2 3.0.1 | PotatoX2 2.3 | |
 |---|---|---|---|
-| **God of War II**, the game's full rate is 60 | 19.0 / 18.1 / 18.2 = **18.4** | 59.9 / 59.8 / 59.9 = **59.9** | **3.2 times** |
-| **Dragon Ball Z Sparking! Meteor**, full rate 30 | 17.1 / 17.1 / 17.2 = **17.1** | 29.4 / 29.3 / 29.3 = **29.3** | **1.7 times** |
+| **God of War II**, full rate 60 | 18.2 | **59.7** | **3.3 times**, +228% |
+| **Dragon Ball Z Sparking! Meteor**, full rate 30 | 17.2 | **29.2** | **1.7 times**, +70% |
+| **SpongeBob: Battle for Bikini Bottom**, full rate 60 | 4.5 | **51.5** | **11.6 times** |
 
-Dragon Ball cannot make fewer frames by itself, so 17 of 30 there means a fight in slow motion.
+The first two are at or near the game's own full rate, they cannot go higher. So we also slowed the same console down on purpose (big cores to 1.2 GHz, small to 0.6 GHz, the graphics chip to 384 MHz):
 
-Two games, one device, 40 seconds of a fight at a time. In long ordinary play the heavy places of God of War II give 52 to 60. ARMSX2 ran on the device's own Mali driver, ours on the built-in one: the driver is a part of our work.
+| Slowed console | ARMSX2 3.0.1 | PotatoX2 2.3 | |
+|---|---|---|---|
+| **God of War II** | 13.2 | **42.2** | **3.2 times**, +219% |
+| **Dragon Ball Z Sparking! Meteor** | 12.2 | **23.4** | **1.9 times**, +92% |
+| **SpongeBob: Battle for Bikini Bottom** | 3.8 | **25.0** | **6.6 times** |
+
+One run each, 40 seconds at a time, one device; God of War II and Dragon Ball at normal clocks repeat what three runs each showed on 27 December. SpongeBob stands still in one place of a level. Dragon Ball cannot make fewer frames by itself, so 17 of 30 there means a fight in slow motion. In long ordinary play the heavy places of God of War II give 52 to 60.
+
+ARMSX2 ran on the device's own Mali driver, ours on the built-in one: the driver is a part of our work.
 
 ## What we measured in play
 
