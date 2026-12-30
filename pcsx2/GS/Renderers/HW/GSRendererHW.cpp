@@ -73,6 +73,23 @@ static bool AlphaRangeByPart()
 	return !off;
 }
 
+// debug.armsx2.keptcolour 0 / DEBUG_ARMSX2_KEPTCOLOUR=0: a draw whose blend leaves the colour as it is, (A - A) * C + Cd,
+// still reads the colour and writes it back.
+static bool KeptColourIsMasked()
+{
+	static const bool off = [] {
+		if (const char* e = std::getenv("DEBUG_ARMSX2_KEPTCOLOUR"))
+			return e[0] == '0';
+#ifdef __ANDROID__
+		char v[PROP_VALUE_MAX] = {};
+		if (__system_property_get("debug.armsx2.keptcolour", v) > 0)
+			return v[0] == '0';
+#endif
+		return false;
+	}();
+	return !off;
+}
+
 // debug.armsx2.zrepeat 0 / DEBUG_ARMSX2_ZREPEAT=0: a surface drawn again over its own depth writes the depth again.
 // 2: on, and the log says every 1000 draws asked how many it settled.
 static int DepthRepeatMode()
@@ -14039,6 +14056,26 @@ __ri void GSRendererHW::DrawPrims(GSTextureCache::Target* rt, GSTextureCache::Ta
 		m_conf.colclip_native_scale = rt->GetScale();
 	}
 
+	bool writes_nothing = false;
+	// The colour the blend gives back is the target's own: write the other channels only, and there is nothing to read.
+	// A target that keeps more than the GS would (dither, 16-bit steps) is changed by its own colour: not that one.
+	if (m_conf.ps.blend_d == 1 && m_conf.ps.blend_a == m_conf.ps.blend_b && !m_conf.blend.enable && !m_conf.blend_multi_pass.enable &&
+		(m_conf.colormask.wrgba & 0x7) && !m_conf.ps.pabe && !m_conf.ps.dither && !m_conf.ps.quantize_color && !m_conf.ps.colclip &&
+		!m_conf.ps.colclip_hw && m_conf.colclip_mode == GSHWDrawConfig::ColClipMode::NoModify && !m_conf.ps.shuffle && !m_conf.ps.channel &&
+		!m_conf.ps.fbmask && !m_conf.ps.HasColorROV() && !m_conf.ps.a_masked && m_conf.ps.dst_fmt != GSLocalMemory::PSM_FMT_16 &&
+		!m_conf.alpha_second_pass.enable && !m_conf.stencil_counter.enable && KeptColourIsMasked())
+	{
+		// Colour is all it could change: the draw is left out.
+		writes_nothing = !m_conf.colormask.wa && (!m_conf.ds || !m_conf.depth.zwe) && !m_conf.ps.HasDepthROV() &&
+						 m_conf.destination_alpha == GSHWDrawConfig::DestinationAlphaMode::Off;
+		// Only on our own driver: some Adreno drivers ignore the write mask while depth testing is on.
+		if (!writes_nothing && g_gs_device->Features().alpha_test_keeps_tile_depth)
+		{
+			m_conf.ps.blend_a = m_conf.ps.blend_b = m_conf.ps.blend_c = m_conf.ps.blend_d = 0;
+			m_conf.colormask.wrgba &= 0x8;
+		}
+	}
+
 	m_conf.road = DecideDrawRoad(m_conf, g_gs_device->Features());
 
 	// Completes the row opened at the top of Draw() with the backend view, which only
@@ -14047,9 +14084,11 @@ __ri void GSRendererHW::DrawPrims(GSTextureCache::Target* rt, GSTextureCache::Ta
 
 	if (!m_channel_shuffle_width)
 	{
-		m_draw_color_dispatch_accepted = rt && m_conf.rt == rt->m_texture && m_conf.colormask.wrgba != 0;
+		m_draw_color_dispatch_accepted = rt && m_conf.rt == rt->m_texture && m_conf.colormask.wrgba != 0 && !writes_nothing;
 		// A draw whose state came from the table hands the device that entry's cache with it.
-		if (m_draw_entry != GSDrawRows::StateTable::NONE)
+		if (writes_nothing)
+			; // not drawn
+		else if (m_draw_entry != GSDrawRows::StateTable::NONE)
 			g_gs_device->DrawRow(m_conf, m_states.Device(m_draw_entry));
 		else
 			g_gs_device->RenderHW(m_conf);
