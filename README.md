@@ -24,9 +24,18 @@
 
 A changed version of [ARMSX2](https://github.com/ARMSX2/ARMSX2), which is itself built on [PCSX2](https://pcsx2.net). **Most of the code is theirs**; about 34 thousand lines of the emulator's core are new here. Without their years of work this would not exist. Thank you!
 
-This is **version 2.2: stable and final**. The project is finished, there will be no more updates. The code is open: take it and carry on.
+This is **version 2.3**. We called 2.2 the last one, then found more. No further updates are planned. The code is open: take it and carry on.
 
-## What 2.0 adds
+## What 2.3 adds
+
+- **Less work for the graphics chip in heavy games.** The emulator sees for itself where a game draws the same thing twice, and does it once. In recorded scenes Stolen takes 25% less of the chip's time, Colin McRae Rally 2005 13%, Neo Contra 15 to 36% in two scenes of three.
+- **More speed where the processor is weak.** The app finds the best cores for its threads and remembers them for each game.
+- **Saves travel between two devices without a router,** directly over Wi-Fi.
+- **Arsi.** A tabby cat now lives by the warrior's feet in the Potato mode film.
+
+The numbers and what is not checked yet: [Releases](https://github.com/mik0liix/PotatoX2/releases).
+
+## What 2.0 added
 
 - **The game no longer waits for the sound.** A thread of its own works the sound out while the game goes on. Always on, in every game. On a console slowed down on purpose, a fight in Dragon Ball Z Sparking! Meteor ran about 5% faster, and in our check the sound itself was the same as before to the bit.
 - **Fixed:** in games that turn the screen before they draw, Potato mode could hide the fresh frame and show the old one; in Dragon Ball the end of the subtitles went missing with it.
@@ -99,8 +108,8 @@ The God of War II numbers come from real play. The last two rows of that table i
 
 - Android, 64-bit ARM. You need your **own** PS2 BIOS and games; please do not ask for them here.
 - PotatoX2 and ARMSX2 share an internal name and cannot be installed side by side. Removing ARMSX2 may delete its saves: **copy them first**.
-- The project is finished, so fixes are not planned. You can still tell other players what works **[here](../../issues)**: the game, the device, what happened. Please do not write to ARMSX2 about it. "Report a problem" in the app opens that page in the browser; nothing is sent until you send it yourself.
-- Still on 2.0 or test-1? Download 2.2 by hand from [Releases](https://github.com/mik0liix/PotatoX2/releases): "Check for updates" there looks for ARMSX2's versions, and the crash report window sends to a server that is not ours.
+- No further updates are planned, so please do not count on fixes. You can still tell other players what works **[here](../../issues)**: the game, the device, what happened. Please do not write to ARMSX2 about it. "Report a problem" in the app opens that page in the browser; nothing is sent until you send it yourself.
+- Still on 2.0 or test-1? Download 2.3 by hand from [Releases](https://github.com/mik0liix/PotatoX2/releases): "Check for updates" there looks for ARMSX2's versions, and the crash report window sends to a server that is not ours.
 
 ## Who made it
 
