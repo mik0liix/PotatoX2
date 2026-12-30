@@ -1667,6 +1667,7 @@ static inline u32 GetVertexAlignment(GSHWDrawConfig::VSExpand expand)
 
 class GSPassScheduler;
 class GSRowEmitter;
+class GSTwinTargets;
 
 class GSDevice : public GSAlignedClass<32>
 {
@@ -1889,6 +1890,10 @@ protected:
 	/// Render passes are coalesced by holding draws here until something needs to observe
 	/// the target. See GSPassScheduler and FlushDeferredDraws().
 	std::unique_ptr<GSPassScheduler> m_pass_scheduler;
+	/// Pieces drawn twice into two targets over one depth buffer, held to draw them target by target (GSTwinTargets.h).
+	std::unique_ptr<GSTwinTargets> m_twin_targets;
+	int m_twin_targets_on = -1; ///< -1 not read yet
+	bool TwinTargetsTake(const GSHWDrawConfig& config);
 	/// The order rows are recorded in, and the last base's twin key (GSRowEmitter.h). Only where the backend says rows
 	/// may wait (m_rows_defer) and the render-pass scheduler is off.
 	std::unique_ptr<GSRowEmitter> m_rows;

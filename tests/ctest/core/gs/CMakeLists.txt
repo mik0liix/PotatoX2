@@ -95,6 +95,7 @@ add_pcsx2_test(gs_vertex_tests
 	gs_sprite_edge_snap_tests.cpp
 	gs_sprite_pass_order_tests.cpp
 	gs_pass_scheduler_tests.cpp
+	gs_twin_targets_tests.cpp
 	gs_row_emitter_tests.cpp
 	gs_raw_bind_cache_tests.cpp
 	gs_short_run_textures_tests.cpp

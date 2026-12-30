@@ -332,6 +332,7 @@ u64 vuAotDirtyEntries(); // arm64/vuaot/microVU_VuAot-arm64.inl
 extern std::atomic<u32> g_vuSpecRuns, g_vuSpecMade, g_vuSpecMissed; // arm64/vuaot/microVU_Spec-arm64.inl
 #endif
 extern std::atomic<u64> g_pair_draws[3]; // GSPairDraw.cpp
+extern std::atomic<u64> g_twin_draws[3]; // GSTwinTargets.cpp
 extern std::atomic<u64> g_pair_run_draws[2]; // GSRendererHWPairRuns.cpp
 extern std::atomic<int> g_bench_vk_pmode;
 extern std::atomic<u64> g_bench_gsb_spin_ns;
@@ -438,6 +439,16 @@ static void PerfFileAppendWindow(const char* line)
 			s_last_pair[i] = now;
 		}
 		s_perffile_pending += fmt::format(" pair={}/{}/{}", pair[0], pair[1], pair[2]);
+		// Twin targets (GSTwinTargets.h): pairs held / draws they became / first draws that went out without a second.
+		static u64 s_last_twin[3] = {};
+		u64 twin[3];
+		for (int i = 0; i < 3; i++)
+		{
+			const u64 now = g_twin_draws[i].load(std::memory_order_relaxed);
+			twin[i] = now - s_last_twin[i];
+			s_last_twin[i] = now;
+		}
+		s_perffile_pending += fmt::format(" twin={}/{}/{}", twin[0], twin[1], twin[2]);
 #if defined(__aarch64__)
 		// VU1 runs of a program specialised on its list in the window / runs of such an interpreter as it is / programs made since the start.
 		s_perffile_pending += fmt::format(" spec={}/{}/{}", g_vuSpecRuns.exchange(0, std::memory_order_relaxed), g_vuSpecMissed.exchange(0, std::memory_order_relaxed),

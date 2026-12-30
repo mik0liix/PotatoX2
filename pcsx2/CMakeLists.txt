@@ -643,6 +643,7 @@ set(pcsx2GSSources
 	GS/Renderers/Common/GSPassScheduler.cpp
 	GS/Renderers/Common/GSStripFuse.cpp
 	GS/Renderers/Common/GSPairDraw.cpp
+	GS/Renderers/Common/GSTwinTargets.cpp
 	GS/Renderers/Common/GSRenderer.cpp
 	GS/Renderers/Common/GSTexture.cpp
 	GS/Renderers/Common/GSVertexTrace.cpp
@@ -715,6 +716,7 @@ set(pcsx2GSHeaders
 	GS/Renderers/Common/GSBlendConstantPolicy.h
 	GS/Renderers/Common/GSRunsPolicy.h
 	GS/Renderers/Common/GSRowEmitter.h
+	GS/Renderers/Common/GSTwinTargets.h
 	GS/Renderers/Common/GSRawBindCache.h
 	GS/Renderers/Common/GSShortRunTextures.h
 	GS/Renderers/Common/GSBackThreadPolicy.h
