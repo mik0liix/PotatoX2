@@ -2,6 +2,7 @@
 # reads the global SPU2 state, the IOP interrupt registers and the reverb filters.
 add_pcsx2_test(spu2_tests
 	${CMAKE_CURRENT_SOURCE_DIR}/../StubHost.cpp
+	spu2_key_tests.cpp
 	spu2_mixer_current.cpp
 	spu2_mixer_reference.cpp
 	spu2_mixer_tests.cpp

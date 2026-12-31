@@ -666,9 +666,9 @@ namespace
 				vc.adsr.UpdateCache();
 			}
 			else if (off_ >= REG_S_KON && off_ < REG_S_KON + 4)
-				half(on[c], off_ & 2);
+				on[c] |= (off_ & 2) ? (static_cast<u32>(value & 0xff) << 16) : value;
 			else if (off_ >= REG_S_KOFF && off_ < REG_S_KOFF + 4)
-				half(off[c], off_ & 2);
+				off[c] |= (off_ & 2) ? (static_cast<u32>(value & 0xff) << 16) : value;
 			else if (off_ >= REG_VA_SSA && off_ < REG_A_ESA)
 			{
 				const u32 v = (off_ - REG_VA_SSA) / 12, part = ((off_ - REG_VA_SSA) % 12) >> 1;
@@ -1763,6 +1763,18 @@ static void RegWrite_Core(u16 value)
 			thiscore.DryGate.SndR = (vx & 0x400) ? -1 : 0;
 			thiscore.DryGate.SndL = (vx & 0x800) ? -1 : 0;
 			thiscore.Regs.MMIX = value;
+		}
+		break;
+
+		// Keys add up until the next sample takes them: a second write before it does not undo the first.
+		case REG_S_KON:
+		case (REG_S_KON + 2):
+		case REG_S_KOFF:
+		case (REG_S_KOFF + 2):
+		{
+			u32& keys = (omem < REG_S_KOFF) ? thiscore.KeyOn : thiscore.KeyOff;
+			keys |= (omem & 2) ? (static_cast<u32>(value & 0xff) << 16) : value;
+			spu2Ru16(omem | (core << 10)) = value;
 		}
 		break;
 
