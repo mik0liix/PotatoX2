@@ -19,6 +19,7 @@
 #include <cmath>
 
 #if defined(__ANDROID__)
+#include <android/api-level.h>
 #include <sys/system_properties.h>
 #endif
 
@@ -970,7 +971,13 @@ bool VKSwapChain::CreateSwapChain()
 	VkSwapchainKHR old_swap_chain;
 	// RDNA4 experences a 2s delay in the following 2-3 vkAcquireNextImageKHR calls if we pass the old swapchain to the new one.
 	// Instead, pass null. This requires us to have freed the old image, which we already do with the swapchain maintenance extension.
-	if (GSDeviceVK::GetInstance()->IsDeviceAMD() && GSDeviceVK::GetInstance()->GetOptionalExtensions().vk_swapchain_maintenance1)
+	bool free_old_first = GSDeviceVK::GetInstance()->IsDeviceAMD() && GSDeviceVK::GetInstance()->GetOptionalExtensions().vk_swapchain_maintenance1;
+#ifdef __ANDROID__
+	// Android 10's loader, destroying a chain whose presents had display times (VKPacing), uses the chain's window without
+	// a look whether it still has one. A chain handed on to its successor has none: turning the screen would crash.
+	free_old_first |= android_get_device_api_level() < 30;
+#endif
+	if (free_old_first && m_swap_chain != VK_NULL_HANDLE)
 	{
 		VKPacing::ChainDestroying(m_swap_chain);
 		vkDestroySwapchainKHR(GSDeviceVK::GetInstance()->GetDevice(), m_swap_chain, nullptr);
