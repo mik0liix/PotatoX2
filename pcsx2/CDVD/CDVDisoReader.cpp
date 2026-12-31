@@ -323,13 +323,14 @@ static s32 ISOreadSector(u8* tempbuffer, u32 lsn, int mode)
 	if (lsn >= iso.GetBlockCount())
 		return -1;
 
+	iso.ReadSync(cdbuffer, lsn);
+
+	// Never straight into the caller's buffer: an image that keeps the subchannel has 2448 bytes to a sector.
 	if (mode == CDVD_MODE_2352)
 	{
-		iso.ReadSync(tempbuffer, lsn);
+		memcpy(tempbuffer, cdbuffer, 2352);
 		return 0;
 	}
-
-	iso.ReadSync(cdbuffer, lsn);
 
 
 	u8* pbuffer = cdbuffer;

@@ -1801,7 +1801,9 @@ __fi static bool ipuVDEC(u32 val)
 							const int sign = SBITS(1);
 							DUMPBITS(1);
 
-							ipuRegs.cmd.DATA = (((delta ^ sign) - sign) | (tab->len << 16));
+							// The code's length counts its sign bit, and a negative vector keeps to its own 16 bits.
+							const u32 vector = static_cast<u32>((delta ^ sign) - sign) & 0xFFFF;
+							ipuRegs.cmd.DATA = vector | ((static_cast<u32>(tab->len) + 1) << 16);
 						}
 					}
 					break;
