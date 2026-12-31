@@ -30,6 +30,8 @@
 // thread. With GS multi-threading off the seam functions call the Exec*Record
 // bodies directly and no record is built.
 
+class GSDrawTree;
+
 namespace GSBackQueue
 {
 	// One slice of a HOST->LOCAL transfer (today's FlushWrite body, or the
@@ -326,7 +328,7 @@ namespace GSBackQueue
 		// slot to the consumer.
 		SlotT* BeginPush()
 		{
-			const u32 tail = m_tail.load(std::memory_order_relaxed);
+			const u32 tail = m_tail.load(std::memory_order_relaxed) + m_held;
 			// m_cached_head is a shadow of the consumer's cursor that only ever
 			// lags, so a full reading off it is worth re-testing against the
 			// real thing while a not-full reading is always true. That keeps the
@@ -339,6 +341,16 @@ namespace GSBackQueue
 					return nullptr;
 			}
 			return &m_slots[tail & (kCount - 1)];
+		}
+
+		// The slot is filled but the consumer does not see it yet; the producer may still change it. ReleaseHeld publishes
+		// the oldest `n` of these. CommitPush is only for a ring that holds none.
+		void CommitPushHeld() { m_held++; }
+		u32 Held() const { return m_held; }
+		void ReleaseHeld(u32 n)
+		{
+			m_held -= n;
+			m_tail.store(m_tail.load(std::memory_order_relaxed) + n, std::memory_order_release);
 		}
 
 		void CommitPush()
@@ -386,6 +398,7 @@ namespace GSBackQueue
 		u32 m_cached_tail = 0; // consumer's shadow of m_tail
 		alignas(64) std::atomic<u32> m_tail{0}; // producer cursor
 		u32 m_cached_head = 0; // producer's shadow of m_head
+		u32 m_held = 0; // slots filled past m_tail and not published (producer only)
 	};
 
 	// Where the producer sleeps when the ring is full or a pool is empty, and
@@ -559,6 +572,9 @@ namespace GSBackQueue
 		// one empty-waiter slot belongs to the drain).
 		SpaceWait space;
 		u32 stage_pending = 0; // draws pushed without waking the sleeping back thread (MTGS thread only; GSState.h buffer)
+
+		// The draw tree (GSDrawTree.h), or null when it is off. MTGS thread only.
+		GSDrawTree* tree = nullptr;
 
 		// Set while the back thread is running. Read/written only on the MTGS
 		// thread (start/stop/drain all happen there), so a plain bool is enough.

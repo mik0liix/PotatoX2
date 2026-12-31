@@ -1569,6 +1569,13 @@ void GSRendererHW::UpdateRenderFixes()
 	RefreshBurstMemo();
 }
 
+bool GSRendererHW::DrawsMayJoin() const
+{
+	const GSDevice::FeatureSupport f = g_gs_device->Features();
+	return !m_gsc && !m_oi && GSConfig.SkipDrawEnd == 0 && !GSConfig.DumpGSData && !GSConfig.DebugLabels &&
+		(f.framebuffer_fetch_orders_overlap || f.declared_feedback_loop_orders_overlap);
+}
+
 bool GSRendererHW::DrawClearsScanMask() const
 {
 	return m_gsc == &GSHwHack::GSC_IRem;

@@ -607,6 +607,7 @@ set(pcsx2GSSources
 	GS/GSClut.cpp
 	GS/GSDrawingContext.cpp
 	GS/GSDrawingEnvironment.cpp
+	GS/GSDrawTree.cpp
 	GS/GSDump.cpp
 	GS/GSDumpBundle.cpp
 	GS/GSLocalMemory.cpp
@@ -685,6 +686,7 @@ set(pcsx2GSHeaders
 	GS/GSAlignedClass.h
 	GS/GSBlock.h
 	GS/GSBackQueue.h
+	GS/GSDrawTree.h
 	GS/GSCacheFile.h
 	GS/GSClut.h
 	GS/GSCompileQueue.h

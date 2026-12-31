@@ -9,6 +9,7 @@
 #include "GS/GSVertexKick.h"
 #include "GS/GSVertexKickKernel.h"
 #include "GS/GSBackQueue.h"
+#include "GS/GSDrawTree.h"
 #include "GS/GSDrawingContext.h"
 #include "GS/GSDrawingEnvironment.h"
 #include "GS/Renderers/Common/GSVertex.h"
@@ -1073,8 +1074,29 @@ public:
 		static void Tick();
 	};
 
+	/// Publishes the draws the draw tree holds back and ends its window: whatever comes next, no later draw may pass it.
+	void EndDrawTree();
+	void ReleaseHeldRecords(u32 n)
+	{
+		if (n == 0)
+			return;
+		m_chan->ring.ReleaseHeld(n);
+		m_chan->stage_pending = 0;
+		GSStageStats::wakes += m_chan->sema.NotifyOfWork();
+	}
+	/// What the tree needs to know of the draw being flushed. False: no draw may be moved past it.
+	bool DescribeDrawForTree(GSDrawTree& tree, GSDrawTree::Draw& d);
+	/// Adds the draw being flushed to a held record of its state. False: it needs a record of its own.
+	bool JoinDrawTree(GSDrawTree& tree, const GSDrawTree::Draw& d, const GSBackQueue::DrawPrivRegs& priv);
+	void HoldInDrawTree(GSDrawTree& tree, const GSDrawTree::Draw& d, GSBackQueue::DrawRecord* rec);
+	void SetupDrawTree();
+	/// The back object's: no hook of this game counts or looks for single draws, and overlap inside a draw costs nothing extra.
+	virtual bool DrawsMayJoin() const { return false; }
+
 	void FlushStageBuffer()
 	{
+		if (m_chan->tree)
+			EndDrawTree();
 		if (m_chan->stage_pending)
 		{
 			m_chan->stage_pending = 0;
@@ -1090,10 +1112,12 @@ public:
 	// Pushes a record built in place: `fill` writes it straight into the ring slot. A draw record is 1,664 bytes, so
 	// building it on the stack and copying it into the slot cost a third of the record's copying.
 	template <typename T, typename Fill>
-	void PushRecordInPlace(GSBackQueue::RecordType type, Fill&& fill)
+	T* PushRecordInPlace(GSBackQueue::RecordType type, Fill&& fill, bool hold = false)
 	{
 		// One producer: the ring is single-producer, and the MTGS thread is the only one allowed.
 		pxAssert(std::this_thread::get_id() == m_chan->drain_thread);
+		if (!hold && m_chan->tree)
+			EndDrawTree();
 		for (;;)
 		{
 			GSBackQueue::RecordSlot* slot = m_chan->ring.BeginPush();
@@ -1107,6 +1131,12 @@ public:
 				{
 					m_last_rec_serial = slot->As<T>()->draw_serial;
 					m_serial_rec_pushed = true;
+				}
+				if (hold)
+				{
+					m_chan->ring.CommitPushHeld();
+					GSStageStats::Tick();
+					return slot->As<T>();
 				}
 				m_chan->ring.CommitPush();
 				// Buffer (debug.armsx2.stagebatch=N): while the back thread sleeps, let up to N draws pile up before
@@ -1123,7 +1153,7 @@ public:
 					GSStageStats::wakes += m_chan->sema.NotifyOfWork();
 				}
 				GSStageStats::Tick();
-				break;
+				return slot->As<T>();
 			}
 			FlushStageBuffer();
 			// Ring full: sleep until the back has retired a batch.
@@ -1137,9 +1167,9 @@ public:
 	}
 
 	template <typename T>
-	void PushRecord(GSBackQueue::RecordType type, const T& rec)
+	void PushRecord(GSBackQueue::RecordType type, const T& rec, bool hold = false)
 	{
-		PushRecordInPlace<T>(type, [&rec](T& dst) { std::memcpy(&dst, &rec, sizeof(T)); });
+		PushRecordInPlace<T>(type, [&rec](T& dst) { std::memcpy(&dst, &rec, sizeof(T)); }, hold);
 	}
 
 	GSVector4i GetTEX0Rect(GSDrawingContext prev_ctx);

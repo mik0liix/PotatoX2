@@ -82,6 +82,7 @@ add_pcsx2_test(gs_vertex_tests
 	gs_copy_run_tests.cpp
 	gs_deferred_scratch_copy_tests.cpp
 	gs_alpha_grid_tests.cpp
+	gs_draw_tree_tests.cpp
 	gs_depth_repeat_tests.cpp
 	gs_alpha_known_bits_tests.cpp
 	gs_alpha_known_rects_tests.cpp

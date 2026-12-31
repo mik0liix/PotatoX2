@@ -380,6 +380,7 @@ GSFrontState::GSFrontState(GSState* back)
 	// The front parses for the back's engine, so it keeps Q the way that engine reads it.
 	m_keep_gif_q = back->m_keep_gif_q;
 	ResetHandlers();
+	SetupDrawTree();
 }
 
 GSFrontState::~GSFrontState()
@@ -387,6 +388,13 @@ GSFrontState::~GSFrontState()
 	// Pool nodes referenced by in-flight records belong to the back's channel
 	// and outlive us, but drain anyway so teardown never depends on ordering.
 	DrainBackQueue();
+	if (const GSDrawTree* t = m_chan->tree)
+	{
+		Console.WriteLn("DRAWTREE: draws %llu joined %llu blocked %llu windows %llu", static_cast<unsigned long long>(t->stat_draws),
+			static_cast<unsigned long long>(t->stat_joined), static_cast<unsigned long long>(t->stat_blocked), static_cast<unsigned long long>(t->stat_closed));
+	}
+	delete m_chan->tree;
+	m_chan->tree = nullptr;
 	m_back->m_parse_target = m_back;
 }
 
@@ -855,6 +863,7 @@ GSBackQueue::DrawNode* GSState::AcquireDrawNode()
 		if (m_chan->draw_arena.size() < GSBackQueue::Channel::kMaxDrawNodes)
 			break;
 
+		FlushStageBuffer(); // what is held back here holds nodes
 		m_chan->space.Wait([this]() {
 			return m_chan->draw_free.Size() >= GSBackQueue::Channel::kDrawRefill;
 		});
@@ -4893,12 +4902,21 @@ void GSState::FlushPrim()
 		pxAssert((int)unused < GSUtil::GetVertexCount(PRIM->PRIM));
 	}
 
-	// Front side: draw serials are front-assigned — the front decides draw order.
-	s_n++;
-
 	const GSBackQueue::DrawPrivRegs priv = CaptureDrawPrivRegs();
 
-	if (m_back_records)
+	GSDrawTree* const tree = m_back_records ? m_chan->tree : nullptr;
+	GSDrawTree::Draw tree_draw;
+	const bool hold = tree && DescribeDrawForTree(*tree, tree_draw);
+	const bool joined = hold && JoinDrawTree(*tree, tree_draw, priv);
+
+	// Front side: draw serials are front-assigned — the front decides draw order.
+	s_n += !joined;
+
+	if (joined)
+	{
+		// Its vertices are in the held record now; this slot's buffers are free again.
+	}
+	else if (m_back_records)
 	{
 		// Hand the live buffers to a pool node: snapshot the buffer structs into
 		// the node, then exchange heap arrays — the node keeps the draw's data
@@ -4927,7 +4945,7 @@ void GSState::FlushPrim()
 			s_line_draw_frame = g_perfmon.GetFrame();
 		}
 		// The record is written straight into its ring slot; the consumer releases the node after the tail runs.
-		PushRecordInPlace<GSBackQueue::DrawRecord>(GSBackQueue::RecordType::Draw, [&](GSBackQueue::DrawRecord& rec) {
+		GSBackQueue::DrawRecord* const pushed = PushRecordInPlace<GSBackQueue::DrawRecord>(GSBackQueue::RecordType::Draw, [&](GSBackQueue::DrawRecord& rec) {
 			// Only the blocks of the two environments that changed since the last record (section "What the back
 			// thread reads from a draw record" in ExecDrawRecord).
 			if (m_rec_env_valid) [[likely]]
@@ -4967,7 +4985,9 @@ void GSState::FlushPrim()
 			rec.channel_shuffle_finish = m_channel_shuffle_finish;
 			rec.packed_uv_hack_flag = m_isPackedUV_HackFlag;
 			rec.priv = priv;
-		});
+		}, hold);
+		if (hold)
+			HoldInDrawTree(*tree, tree_draw, pushed);
 
 		// m_channel_shuffle_finish is written on BOTH sides: the front's
 		// ApplyTEX0 sets it as a one-shot "abort shuffle skip" message, while
@@ -5699,6 +5719,8 @@ void GSState::SubmitClutLoad(const GIFRegTEX0& TEX0, const GIFRegTEXCLUT& TEXCLU
 {
 	// Front side: the decision state (m_write / m_CBP) must be current before
 	// the next WriteTest, so it updates at submit time, not at record execution.
+	GSDrawTree* const tree = m_back_records ? m_chan->tree : nullptr;
+	const bool hold = tree && tree->PaletteLoad(TEX0, TEXCLUT.U32[0], m_mem.m_clut.IsInvalid() != 0);
 	m_mem.m_clut.WriteDecision(TEX0, TEXCLUT);
 
 	GSBackQueue::ClutLoadRecord rec;
@@ -5706,7 +5728,11 @@ void GSState::SubmitClutLoad(const GIFRegTEX0& TEX0, const GIFRegTEXCLUT& TEXCLU
 	rec.TEXCLUT = TEXCLUT;
 
 	if (m_back_records)
-		PushRecord(GSBackQueue::RecordType::ClutLoad, rec);
+	{
+		PushRecord(GSBackQueue::RecordType::ClutLoad, rec, hold);
+		if (tree)
+			tree->PaletteLoaded(TEX0, TEXCLUT.U32[0]);
+	}
 	else
 		ExecClutLoadRecord(rec);
 }
@@ -5768,6 +5794,9 @@ void GSState::ExecClutLoadRecord(const GSBackQueue::ClutLoadRecord& rec)
 
 void GSState::SubmitPcrtcSync()
 {
+	if (m_back_records && m_chan->tree)
+		m_chan->tree->Frame();
+
 	GSBackQueue::PcrtcSyncRecord rec;
 	std::memcpy(&rec.displays, &PCRTCDisplays, sizeof(rec.displays));
 	rec.scanmask_used = m_scanmask_used;

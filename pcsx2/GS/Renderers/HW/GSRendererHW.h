@@ -836,6 +836,7 @@ public:
 
 	void UpdateRenderFixes() override;
 	bool DrawClearsScanMask() const override;
+	bool DrawsMayJoin() const override;
 	bool HasMoveHook() const override { return m_mv != nullptr; }
 
 	bool CanUpscale() override;
