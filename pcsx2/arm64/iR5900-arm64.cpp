@@ -6643,7 +6643,8 @@ static void recBlockLog(u32 startpc)
 // COP2 in it. A code-cache reset waits for the builds in flight (s_codeMu).
 //
 // debug.armsx2.garland / DEBUG_ARMSX2_GARLAND: 0 off, 1 (default) on the little cluster (only where it
-// has 3+ cores; elsewhere off), 2 on and unpinned (the PC polygon, whose cores are all alike).
+// has 3+ cores; elsewhere 3), 2 on and unpinned (the PC polygon, whose cores are all alike), 3 the small
+// one: a single builder, only ahead of the EE thread, behind the game's own threads for a core.
 // debug.armsx2.garlandoff / DEBUG_ARMSX2_GARLANDOFF, bits (each part can be switched off):
 //   1 leave blocks with COP2 to the EE thread; 2 (test aid) blocks do not end at other blocks' starts;
 //   4 no asks: the EE thread builds a new block itself (EE2's ee2bg=2), builders only ahead;
@@ -6669,8 +6670,17 @@ static int recGarlandMode()
 #endif
 		return 1; // on where there is a little cluster of three or more
 	}();
-	// 1 needs a little cluster of three or more; without one there is no builder.
-	static const int s_effective = (s_mode == 1 && !GSLittleStage::BuilderMask()) ? 0 : s_mode;
+	// 1 needs a little cluster of three or more. Where all cores are alike (a TV box: four A55) no core is spare: the
+	// small garland instead.
+	static const int s_effective = [] {
+		if (s_mode != 1 || GSLittleStage::BuilderMask())
+			return s_mode;
+#if defined(__ANDROID__)
+		return sysconf(_SC_NPROCESSORS_CONF) >= 4 ? 3 : 0;
+#else
+		return 0;
+#endif
+	}();
 	return s_effective;
 }
 
@@ -6686,7 +6696,9 @@ static u32 recGarlandOff()
 #endif
 		return 0u;
 	}();
-	return s_off;
+	// The small garland: the EE thread never waits for the builder, not even for a block with COP2 in it.
+	static const u32 s_all = s_off | (recGarlandMode() == 3 ? (1u | 4u | 32u) : 0u);
+	return s_all;
 }
 
 // May a builder build `startpc`? (What only the EE thread may compile stays there: the ELF entry and
@@ -7152,6 +7164,10 @@ static void recGarlandThread(int index)
 {
 	Threading::SetNameOfCurrentThread(index == 0 ? "EE Builder 0" : "EE Builder");
 	recGarlandPinLittle(GSLittleStage::g_back_cpu.load(std::memory_order_relaxed));
+#if defined(__ANDROID__) || defined(__linux__)
+	if (recGarlandMode() == 3)
+		setpriority(PRIO_PROCESS, gettid(), 10);
+#endif
 	const bool self = (recGarlandOff() & 4) != 0; // EE2's mode 2: no asks, every builder ahead
 	while (!s_bg_stop.load(std::memory_order_relaxed))
 	{
@@ -7264,7 +7280,7 @@ static void recGarlandStartBuilders()
 	const u64 mask = GSLittleStage::BuilderMask();
 	s_little_mask = recGarlandMode() == 1 ? mask : 0;
 	const int gs_back = GSLittleStage::Mask() ? 1 : 0;
-	const int n = mask ? std::clamp(static_cast<int>(__builtin_popcountll(mask)) - gs_back, 1, 7) : kBaseBuilders;
+	const int n = recGarlandMode() == 3 ? 1 : mask ? std::clamp(static_cast<int>(__builtin_popcountll(mask)) - gs_back, 1, 7) : kBaseBuilders;
 	s_bg_count = n;
 	s_bg_stop.store(false, std::memory_order_relaxed);
 	for (int i = 0; i < n; i++)
