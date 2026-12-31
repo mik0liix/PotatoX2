@@ -72,6 +72,7 @@ namespace {
 		// cluster — without pinning, the audio thread can land on a little
 		// core (jitter) or migrate onto EE's core (L2 pollution).
 		std::atomic<bool> m_audio_thread_pinned{false};
+		u64 m_refused_mask = 0; // the mask the system said no to: not asked for again (audio thread)
 	};
 } // namespace
 
@@ -95,7 +96,7 @@ oboe::DataCallbackResult OboeAudioStream::onAudioReady(oboe::AudioStream* p_audi
 	if (!m_audio_thread_pinned.load(std::memory_order_acquire))
 	{
 		const u64 perf_mask = VMManager::Internal::GetPerformanceClusterAffinityMask();
-		if (perf_mask != 0)
+		if (perf_mask != 0 && perf_mask != m_refused_mask)
 		{
 			const pid_t tid = static_cast<pid_t>(syscall(SYS_gettid));
 			cpu_set_t set;
@@ -112,7 +113,8 @@ oboe::DataCallbackResult OboeAudioStream::onAudioReady(oboe::AudioStream* p_audi
 			}
 			else
 			{
-				WARNING_LOG("(Oboe) sched_setaffinity tid={} failed (errno {}) — will retry next callback", tid, errno);
+				WARNING_LOG("(Oboe) sched_setaffinity tid={} failed (errno {}) — left as it is", tid, errno);
+				m_refused_mask = perf_mask;
 			}
 		}
 		// else: pinning not active yet (VM hasn't reached Running). Skip

@@ -652,6 +652,9 @@ void VMManager::UpdateLoggingSettings(SettingsInterface& si)
 {
 #ifdef _DEBUG
 	constexpr LOGLEVEL level = LOGLEVEL_DEBUG;
+#elif defined(ARMSX2_RELEASE)
+	// The app writes EnableVerbose = true into every player's settings; developer lines are for the measuring builds.
+	constexpr LOGLEVEL level = LOGLEVEL_INFO;
 #else
 	const LOGLEVEL level = (IsDevBuild || si.GetBoolValue("Logging", "EnableVerbose", false)) ? LOGLEVEL_DEV : LOGLEVEL_INFO;
 #endif
