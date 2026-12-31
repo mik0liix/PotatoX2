@@ -282,8 +282,11 @@ static __fi bool Sif1EeStep()
 	{
 		if(sif1.fifo.sif_free() > 0 || (sif1.ee.end && sif1ch.qwc == 0))
 		{
+			// The FIFO takes data by the quadword, and a tag's two words may leave less room than that. Such a step moves
+			// nothing: called one that ran, it would be repeated here for ever.
+			const bool stuck = sif1ch.qwc != 0 && sif1.fifo.sif_free() < 4;
 			HandleEETransfer();
-			return true;
+			return !stuck;
 		}
 	}
 	return false;

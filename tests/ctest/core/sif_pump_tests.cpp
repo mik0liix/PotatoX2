@@ -824,15 +824,11 @@ namespace
 					// One packet only: TTE sends 2 + 4 * qwc words, the IOP takes 4 + a multiple of 4 and the
 					// two words left over would be read as the start of the next tag.
 					//
-					// IOP first only. Started from the EE first, the two TTE words leave the FIFO with 2
-					// words free, WriteEEtoFifo then moves 0 quadwords, HandleEETransfer still counts that
-					// as progress, and with the IOP side not started SIF1Dma never returns: the script hangs.
-					if (start == Start::IopFirst)
-					{
-						Script tte = Make(chan, start, {128}, Term::Both, "_tte");
-						tte.tte = true;
-						all.push_back(tte);
-					}
+					// Started from the EE first, the two TTE words leave the FIFO with 2 words free, less than
+					// the quadword the EE's next step needs: it has to wait for the IOP (it once hung here).
+					Script tte = Make(chan, start, {128}, Term::Both, "_tte");
+					tte.tte = true;
+					all.push_back(tte);
 				}
 
 				{
