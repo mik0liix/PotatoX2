@@ -250,7 +250,9 @@ open class MainActivityRuntime : ComponentActivity() {
          *  is when Vulkan::LoadVulkanLibrary reads the pinned path. */
         val customDriverId = mutableStateOf<String?>(null)
 
-        private val eDispatcher = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
+        // 8 MB of stack, of which only what is used costs memory: the VU compilers call themselves once for every block of a
+        // long program, several hundred deep, and Android's usual 1 MB can run out.
+        private val eDispatcher = Executors.newSingleThreadExecutor { r -> Thread(null, r, "EmuMain", 8L * 1024 * 1024) }.asCoroutineDispatcher()
         private val eScope = CoroutineScope(eDispatcher)
 
         /**
