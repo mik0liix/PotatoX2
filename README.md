@@ -24,7 +24,11 @@
 
 A changed version of [ARMSX2](https://github.com/ARMSX2/ARMSX2), which is itself built on [PCSX2](https://pcsx2.net). **Most of the code is theirs**; about 34 thousand lines of the emulator's core are new here. Without their years of work this would not exist. Thank you!
 
-This is **version 2.3**. We called 2.2 the last one, then found more. No further updates are planned. The code is open: take it and carry on.
+This is **version 2.3.1**. We called 2.2 the last one, then found more. No further updates are planned. The code is open: take it and carry on.
+
+## What 2.3.1 adds
+
+- **Draws of one kind go together.** A game sends its picture in thousands of small pieces. The emulator now joins the pieces that look alike, where the order cannot be seen. Recorded scenes played in the app: Colin McRae Rally 2005 from 6.0 to 8.7 frames per second, World Rally Championship from 10.0 to 11.9. God of War II, Dragon Ball Z Sparking! Meteor and SpongeBob gain nothing from it.
 
 ## What 2.3 adds
 
@@ -129,7 +133,7 @@ People put Doom on a thermometer. We are after the weakest thing that runs a PS2
 - Android, 64-bit ARM. You need your **own** PS2 BIOS and games; please do not ask for them here.
 - PotatoX2 and ARMSX2 share an internal name and cannot be installed side by side. Removing ARMSX2 may delete its saves: **copy them first**.
 - No further updates are planned, so please do not count on fixes. You can still tell other players what works **[here](../../issues)**: the game, the device, what happened. Please do not write to ARMSX2 about it. "Report a problem" in the app opens that page in the browser; nothing is sent until you send it yourself.
-- Still on 2.0 or test-1? Download 2.3 by hand from [Releases](https://github.com/mik0liix/PotatoX2/releases): "Check for updates" there looks for ARMSX2's versions, and the crash report window sends to a server that is not ours.
+- Still on 2.0 or test-1? Download 2.3.1 by hand from [Releases](https://github.com/mik0liix/PotatoX2/releases): "Check for updates" there looks for ARMSX2's versions, and the crash report window sends to a server that is not ours.
 
 ## Who made it
 
