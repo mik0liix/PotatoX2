@@ -3948,6 +3948,7 @@ void GSState::GIFRegHandlerTEX0(const GIFReg* RESTRICT r)
 	if (m_env.CTXT[i].TEX1.MTBA && TEX0.TW >= 5 && TEX0.TW <= maxTex && (TEX0.PSM & 0x30) != 0x30)
 	{
 		GIFRegMIPTBP1& mip_tbp1 = m_env.CTXT[i].MIPTBP1;
+		m_env_marks.Env(GS_CTX_BLOCK(i, MIPTBP1)); // here: ApplyTEX0 may flush before it marks the block
 		// NOTE 1: TEX1.MXL must not be automatically set to 3 here and it has no effect on MTBA.
 		// NOTE 2: Mipmap levels are packed with a minimum distance between them of 1 block, even down at 4bit textures under 16x16.
 		// NOTE 3: Everything is derrived from the width of the texture, TBW and TH are completely ignored (useful for handling non-rectangular ones)
