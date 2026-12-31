@@ -325,7 +325,8 @@ static void DecideDrop()
 {
 	static u64 shown[2];
 	static u32 still = 0, held = 0;
-	static bool work = false;
+	static bool work = false, behind = false;
+	static float least = 3.0f; // the least late vsync since the last picture
 	const int level = g_drop_level.load(std::memory_order_relaxed);
 	const u64 now[2] = {*reinterpret_cast<u64*>(PS2MEM_GS + 0x70), *reinterpret_cast<u64*>(PS2MEM_GS + 0x90)};
 	const bool flip = now[0] != shown[0] || now[1] != shown[1];
@@ -336,10 +337,15 @@ static void DecideDrop()
 	// way. Half a frame must not be dropped, the other half would be seen alone. (Not for ever: a channel may never rest.)
 	const bool on_its_way = !flip && level > 0 && held < 3 && (vif1ch.chcr.STR || gifch.chcr.STR);
 	held = on_its_way ? held + 1 : 0;
+	least = std::min(least, g_limiter_late);
 	if ((flip || still > 8) && !on_its_way)
 	{
-		// Never two in a row; level 3 only when the game is behind its time.
-		work = level > 0 && !work && (level < 3 || g_limiter_late > 0.0f);
+		// Never two in a row; level 3 only when the game is behind its time: from half a frame, until it has caught up. A
+		// picture that takes several vsyncs has its work in one of them, so what counts is the best of them. (By any delay at
+		// the picture's end, a game at full speed lost every other picture: 30 a second were 15.)
+		behind = least > (behind ? 0.0f : 0.5f);
+		least = 3.0f;
+		work = level > 0 && !work && (level < 3 || behind);
 		g_drop_frames.fetch_add(1, std::memory_order_relaxed);
 		g_drop_dropped.fetch_add(work, std::memory_order_relaxed);
 	}
